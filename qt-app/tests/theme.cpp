@@ -41,6 +41,34 @@ int main(int argc, char** argv) {
         require(app.palette().color(QPalette::Window) == QColor(Qt::black), "original black field");
         require(app.styleSheet() == appStyleSheet(), "dark stylesheet unchanged");
         std::cout << "PASS: saved mode and live application palette\n";
+        require(accentColor() == QColor("#2672c8"), "default blue accent");
+        QLabel accentLabel;
+        const QString accentSource = QStringLiteral("color: #8ec8ff; background: rgba(38, 114, 200, 90);");
+        accentLabel.setStyleSheet(accentSource);
+        accentLabel.ensurePolished();
+        const auto orange = accents[0];
+        setAccent(orange);
+        require(app.palette().color(QPalette::Highlight) == QColor::fromRgb(orange.fill),
+                "accent colors the live application selection");
+        require(accentLabel.styleSheet().contains(QColor::fromRgb(orange.bright).name())
+                && accentLabel.styleSheet().contains("rgba(185, 74, 10, 90)"),
+                "existing controls use the bright foreground and retain selection opacity");
+        setThemeMode(ThemeMode::Light);
+        require(accentLabel.styleSheet().contains(QColor::fromRgb(orange.fill).name()),
+                "light surface receives dark accent text");
+        require(app.styleSheet().contains("background: #b94a0a;"), "primary action fill follows accent");
+        require(QSettings().value("appearance/accent").toString() == "Orange", "named accent saved");
+        QSettings().setValue("appearance/accent", "Bad value");
+        initializeTheme(app);
+        require(accentColor() == QColor("#2672c8"), "invalid accent uses default");
+        QSettings().setValue("appearance/accent", "Orange");
+        initializeTheme(app);
+        require(accentColor() == QColor::fromRgb(orange.fill), "saved accent restored at startup");
+        setAccent(accents[1]);
+        setThemeMode(ThemeMode::Dark);
+        require(accentLabel.styleSheet() == accentSource && app.styleSheet() == appStyleSheet(),
+                "blue restores exact original rules");
+        std::cout << "PASS: persisted accents and live contrast across modes\n";
         const QString source = QStringLiteral("QLabel#ffffff { color: #FFFFFF; background: #1c1c1e; border: 1px solid rgba(255, 255, 255, 28); } QPushButton[primary=\"true\"] { color: white; background: #3390ec; }");
         setThemeMode(ThemeMode::Light);
         const QString converted = themedStyleSheet(source);

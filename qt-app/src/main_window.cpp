@@ -4,6 +4,9 @@
 #include "videovault/app/sync_page.hpp"
 #include "videovault/app/glass.hpp"
 #include "videovault/app/main_window.hpp"
+#include "videovault/app/gallery_preview.hpp"
+#include "videovault/app/library_explorer.hpp"
+#include "videovault/app/tag_marker.hpp"
 
 #include "videovault/app/caps_lock.hpp"
 #include "videovault/app/icons.hpp"
@@ -108,6 +111,7 @@
 #include <QPropertyAnimation>
 #include <QScopedValueRollback>
 #include <QTimer>
+#include <QtMath>
 #include <QRandomGenerator>
 #include <QAbstractSlider>
 #include <QUrl>
@@ -799,12 +803,12 @@ const QPixmap& folderPixmap() {
         QPainterPath tab;
         tab.addRoundedRect(QRectF(left, top - size * 0.11, width * 0.44, size * 0.22),
             radius, radius);
-        painter.fillPath(tab, QColor(0x2F, 0x74, 0xC0));
+        painter.fillPath(tab, QColor(0xe0, 0x9b, 0x36));
         QPainterPath body;
         body.addRoundedRect(QRectF(left, top, width, height), radius, radius);
         QLinearGradient shade(0, top, 0, top + height);
-        shade.setColorAt(0.0, QColor(0x63, 0xB4, 0xF7));
-        shade.setColorAt(1.0, QColor(0x33, 0x84, 0xD2));
+        shade.setColorAt(0.0, QColor(0xff, 0xdb, 0x75));
+        shade.setColorAt(1.0, QColor(0xf1, 0xb4, 0x42));
         painter.fillPath(body, shade);
         painter.setPen(QPen(QColor(255, 255, 255, 30), size * 0.008));
         painter.drawPath(body);
@@ -888,8 +892,10 @@ void layoutInstagramGrid(QListWidget* list) {
     // Phone tiles are about a third of a narrow screen. On the desktop that
     // same size means more columns, not three giant squares.
     const int width = std::max(1, list->viewport()->width());
-    const int columns = std::max(5, width / 124);
-    const int cell = std::max(72, width / columns);
+    const bool explorer = list->property("explorerLayout").toBool();
+    const int columns = explorer ? std::max(2, (width + 80) / 180) : std::max(5, width / 124);
+    // Qt reserves an extra edge pixel when wrapping icon cells at exact multiples.
+    const int cell = std::max(72, (width - 1) / columns);
     if (list->gridSize() == QSize(cell, cell)) {
         return;
     }
@@ -1026,7 +1032,11 @@ public:
         if (index.data(kCutDimRole).toBool()) {
             painter->setOpacity(0.45);
         }
-        const QRect tile = option.rect.adjusted(1, 1, -2, -2);
+        const QRect tile = option.rect.adjusted(1, 1, -1, -1);
+        painter->setRenderHint(QPainter::Antialiasing);
+        QPainterPath outline;
+        outline.addRoundedRect(tile, 5, 5);
+        painter->setClipPath(outline, Qt::IntersectClip);
         painter->fillRect(tile, isDarkTheme() ? QColor(22, 22, 24) : option.palette.color(QPalette::AlternateBase));
         const QPixmap source = index.data(Qt::UserRole + 4).value<QPixmap>();
         const int tileKind = index.data(Qt::UserRole + 12).toInt();
@@ -1073,9 +1083,9 @@ public:
         }
         if (selected) {
             painter->fillRect(tile, QColor(0, 0, 0, 70));
-            painter->setPen(QPen(QColor(38, 114, 200), 3));
+            painter->setPen(QPen(option.palette.color(QPalette::Highlight), 3));
             painter->setBrush(Qt::NoBrush);
-            painter->drawRect(tile.adjusted(1, 1, -2, -2));
+            painter->drawRoundedRect(QRectF(tile).adjusted(1.5, 1.5, -1.5, -1.5), 4, 4);
         }
         if (folderTile) {
             const QString name = index.data(Qt::UserRole + 1).toString();
@@ -1257,13 +1267,19 @@ class CaptionButton final : public QAbstractButton {
 public:
     explicit CaptionButton(const CaptionGlyph glyph, QWidget* parent = nullptr)
         : QAbstractButton(parent), glyph_(glyph) {
-        setFixedSize(46, 32);
+        setFixedSize(34, 44);
+        setGlyph(glyph);
         setCursor(Qt::ArrowCursor);
         setFocusPolicy(Qt::NoFocus);
     }
 
     void setGlyph(const CaptionGlyph glyph) {
         glyph_ = glyph;
+        const QString label = glyph == CaptionGlyph::Close ? tr("Close")
+            : glyph == CaptionGlyph::Minimize ? tr("Minimize")
+            : glyph == CaptionGlyph::Maximize ? tr("Maximize") : tr("Restore");
+        setAccessibleName(label);
+        setToolTip(label);
         update();
     }
 
@@ -1274,19 +1290,23 @@ protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
         const bool close = glyph_ == CaptionGlyph::Close;
+        painter.setRenderHint(QPainter::Antialiasing);
         if (underMouse()) {
-            painter.fillRect(rect(), close ? QColor(232, 17, 35)
-                : (isDarkTheme() ? QColor(255, 255, 255, 24) : QColor(0, 0, 0, 18)));
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(close ? QColor(212, 46, 56) : QColor(138, 139, 148, isDown() ? 70 : 42));
+            painter.drawRoundedRect(rect().adjusted(1, 6, -1, -6), 6, 6);
         }
-        painter.setPen(QPen(close && underMouse() ? QColor(Qt::white) : palette().color(QPalette::WindowText), 1.0));
+        QColor ink = palette().color(QPalette::WindowText);
+        ink.setAlpha(underMouse() ? 255 : 195);
+        painter.setPen(QPen(close && underMouse() ? QColor(Qt::white) : ink, 1.15));
         painter.setBrush(Qt::NoBrush);
-        const QPointF center(width() / 2.0, height() / 2.0);
+        const QPointF center(width() / 2.0 + 0.5, height() / 2.0 + 0.5);
         switch (glyph_) {
         case CaptionGlyph::Minimize:
             painter.drawLine(QPointF(center.x() - 5, center.y()), QPointF(center.x() + 5, center.y()));
             break;
         case CaptionGlyph::Maximize:
-            painter.drawRoundedRect(QRectF(center.x() - 5, center.y() - 5, 10, 10), 1.5, 1.5);
+            painter.drawRoundedRect(QRectF(center.x() - 4, center.y() - 4, 8, 8), 1.5, 1.5);
             break;
         case CaptionGlyph::Restore: {
             painter.drawRoundedRect(QRectF(center.x() - 5, center.y() - 2, 8, 8), 1.2, 1.2);
@@ -1305,6 +1325,35 @@ private:
     CaptionGlyph glyph_;
 };
 
+// Paint behind the scroll area so the artwork stays still on short screens.
+class VaultEntryPage final : public QWidget {
+public:
+    using QWidget::QWidget;
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.fillRect(rect(), palette().color(QPalette::Window).lightness() < 128
+            ? QColor(13, 20, 33) : QColor(243, 246, 251));
+        const QColor accent = palette().color(QPalette::Highlight);
+        QColor wash = accent;
+        wash.setAlpha(palette().color(QPalette::Window).lightness() < 128 ? 54 : 26);
+        QLinearGradient backdrop(rect().topLeft(), rect().bottomRight());
+        backdrop.setColorAt(0, wash);
+        backdrop.setColorAt(0.58, Qt::transparent);
+        backdrop.setColorAt(1, wash);
+        painter.fillRect(rect(), backdrop);
+        wash.setAlpha(28);
+        painter.setPen(QPen(wash, 1));
+        const int radius = std::max(width(), height()) / 4;
+        for (int i = 0; i < 5; ++i) {
+            const int r = radius + i * 18;
+            painter.drawEllipse(QPoint(0, height()), r, r);
+            painter.drawEllipse(QPoint(width(), 0), r, r);
+        }
+    }
+};
+
 QLabel* heading(const QString& text, QWidget* parent) {
     auto* label = new QLabel(text, parent);
     label->setObjectName(QStringLiteral("pageTitle"));
@@ -1319,6 +1368,38 @@ QLabel* description(const QString& text, QWidget* parent) {
     label->setObjectName(QStringLiteral("description"));
     label->setWordWrap(true);
     return label;
+}
+void addEntryHeader(QVBoxLayout* layout, const QString& title, const QString& hint) {
+    auto* card = layout->parentWidget();
+    layout->setContentsMargins(34, 28, 34, 30);
+    layout->setSpacing(10);
+    auto* brand = new QHBoxLayout;
+    auto* mark = new QLabel(card);
+    mark->setPixmap(QIcon(QStringLiteral(":/icons/app.png")).pixmap(28, 28));
+    brand->addWidget(mark);
+    auto* name = new QLabel(QStringLiteral("Mega Vault Protect"), card);
+    name->setObjectName(QStringLiteral("vaultBrand"));
+    brand->addWidget(name, 1);
+    layout->addLayout(brand);
+    layout->addWidget(heading(title, card));
+    layout->addWidget(description(hint, card));
+}
+
+void addFieldLabel(QVBoxLayout* layout, QWidget* field, const QString& text) {
+    auto* label = new QLabel(text, layout->parentWidget());
+    label->setObjectName(QStringLiteral("fieldLabel"));
+    label->setBuddy(field);
+    field->setAccessibleName(text);
+    auto* entry = qobject_cast<QLineEdit*>(field);
+    if (entry && entry->echoMode() == QLineEdit::Password) {
+        auto* row = new QHBoxLayout;
+        row->addWidget(label);
+        row->addStretch();
+        addCapsLockHint(entry, row);
+        layout->addLayout(row);
+    } else {
+        layout->addWidget(label);
+    }
 }
 
 // Height a labelled control needs once the stylesheet's border, padding and the
@@ -1336,6 +1417,11 @@ void configureAuthRow(QWidget* row, QLineEdit* field, QPushButton* browse) {
     if (row == nullptr || field == nullptr || browse == nullptr) {
         return;
     }
+    // Show the root of a remembered path without moving the caret during edits.
+    QObject::connect(field, &QLineEdit::textChanged, field, [field](const QString& path) {
+        field->setToolTip(path);
+        if (!field->isModified()) field->setCursorPosition(0);
+    });
     const int height = authControlHeight(field->fontMetrics());
     field->setMinimumHeight(height);
     field->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
@@ -1357,6 +1443,22 @@ QFrame* cardFor(QWidget* page) {
     auto* card = new QFrame(page);
     card->setObjectName(QStringLiteral("card"));
     card->setMaximumWidth(620);
+    // Keep the entry form independent from the library's glass controls.
+    card->setStyleSheet(QStringLiteral(R"(
+        QFrame#card { background: #151f30; border: 1px solid #304159; border-radius: 12px; }
+        QLabel#pageTitle { font-size: 24px; }
+        QLabel#vaultBrand { color: #83baff; font-size: 14px; font-weight: 600; }
+        QLabel#description { color: #a9bad0; }
+        QLabel#fieldLabel { color: #d3deef; font-weight: 600; padding-top: 3px; }
+        QLineEdit, QComboBox { background: #101a2a; border: 1px solid #495e7a; border-radius: 7px; }
+        QLineEdit:focus, QComboBox:focus { border-color: #83baff; }
+        QPushButton { border-radius: 7px; }
+        QPushButton:focus { border-color: #83baff; }
+        QPushButton[primary="true"]:focus { border-color: palette(highlighted-text); }
+        QPushButton[primary="true"] { color: palette(highlighted-text); background: #2672c8; }
+        QPushButton[primary="true"]:hover { background: #2168b8; }
+        QPushButton[primary="true"]:disabled { background: #1d5b96; color: #9a9aa0; }
+    )"));
     return card;
 }
 
@@ -1391,7 +1493,8 @@ public:
         }
         if (auto* title = card_->findChild<QLabel*>(QStringLiteral("pageTitle"))) {
             const int titleWidth = title->fontMetrics().horizontalAdvance(title->text());
-            const int neededWidth = titleWidth + 4 + 84; // card margins, both sides
+            const auto margins = layout->contentsMargins();
+            const int neededWidth = std::max(500, titleWidth + 4 + margins.left() + margins.right());
             // One line for the heading whenever the window can hold it; below
             // that the title wraps and the card scrolls vertically.
             card_->setMinimumWidth(pageWidth == 0 || pageWidth >= neededWidth + 96
@@ -1480,7 +1583,7 @@ void placeCard(QWidget* page, QFrame* card) {
     host->setObjectName(QStringLiteral("authHost"));
     host->setStyleSheet(QStringLiteral("QWidget#authHost { background: transparent; }"));
     auto* inner = new QVBoxLayout(host);
-    inner->setContentsMargins(48, 48, 48, 48);
+    inner->setContentsMargins(48, 20, 48, 20);
     inner->addStretch();
     inner->addWidget(card, 0, Qt::AlignHCenter);
     inner->addStretch();
@@ -1497,7 +1600,7 @@ void placeCard(QWidget* page, QFrame* card) {
     page->installEventFilter(fitter);
     fitter->apply();
     const QSize cardMinimum = card->minimumSizeHint();
-    page->setMinimumSize(QSize(cardMinimum.width() + 96, cardMinimum.height() + 48));
+    page->setMinimumWidth(cardMinimum.width() + 96);
 }
 
 core::Argon2Parameters selectedParameters(const int profile) {
@@ -2198,13 +2301,7 @@ void MainWindow::changeEvent(QEvent* event) {
         if (pluginFolder_) rebuildPluginFolder();
     }
     if (event->type() == QEvent::WindowStateChange) {
-        if (captionBar_ != nullptr) {
-            captionBar_->setVisible(!isFullScreen());
-        }
-        if (captionMax_ != nullptr) {
-            static_cast<CaptionButton*>(captionMax_)->setGlyph(
-                isMaximized() ? CaptionGlyph::Restore : CaptionGlyph::Maximize);
-        }
+        updateCaption();
         if (isMinimized() && musicWindow_ != nullptr) {
             musicWindow_->showWhileMinimized();
         }
@@ -2252,34 +2349,45 @@ bool MainWindow::nativeEvent(const QByteArray& eventType, void* message, long* r
             return true;
         }
         if (msg->message == WM_NCHITTEST) {
-            const QPoint global(GET_X_LPARAM(msg->lParam), GET_Y_LPARAM(msg->lParam));
-            const QPoint pos = mapFromGlobal(global);
+            // Native screen coordinates are physical pixels. Convert relative
+            // to this HWND first, including on monitors with a different scale.
+            POINT point{GET_X_LPARAM(msg->lParam), GET_Y_LPARAM(msg->lParam)};
+            if (!ScreenToClient(msg->hwnd, &point)) return false;
+            const qreal scale = devicePixelRatioF();
+            const QPoint pos(qFloor(point.x / scale), qFloor(point.y / scale));
             const bool zoomed = IsZoomed(msg->hwnd);
-            // Buttons win over the resize border, or the close control cannot be clicked.
-            if (captionBar_ != nullptr) {
-                const QPoint inCaption = captionBar_->mapFromGlobal(global);
-                if (captionBar_->rect().contains(inCaption)) {
-                    QWidget* child = captionBar_->childAt(inCaption);
-                    if (qobject_cast<QAbstractButton*>(child) != nullptr) {
+            QWidget* caption = explorerCaption_ && explorerCaption_->isVisible()
+                ? explorerCaption_ : captionBar_;
+            const bool movable = caption && caption->isVisible() && !isFullScreen()
+                && caption->rect().contains(caption->mapFrom(this, pos));
+            if (movable) {
+                // A native caption must never steal a click or text selection.
+                QWidget* hit = caption->childAt(caption->mapFrom(this, pos));
+                for (; hit && hit != caption; hit = hit->parentWidget()) {
+                    if (qobject_cast<QAbstractButton*>(hit) || qobject_cast<QLineEdit*>(hit)) {
                         *result = HTCLIENT;
-                    } else if (!zoomed && inCaption.y() < 4) {
-                        *result = HTTOP;
-                    } else {
-                        *result = HTCAPTION;
+                        return true;
                     }
-                    return true;
                 }
             }
-            if (!zoomed) {
+            if (!zoomed && !isFullScreen()) {
                 constexpr int border = 6;
                 const bool left = pos.x() < border;
                 const bool right = pos.x() >= width() - border;
                 const bool bottom = pos.y() >= height() - border;
+                if (pos.y() < border) {
+                    *result = left ? HTTOPLEFT : right ? HTTOPRIGHT : HTTOP;
+                    return true;
+                }
                 if (bottom && left) { *result = HTBOTTOMLEFT; return true; }
                 if (bottom && right) { *result = HTBOTTOMRIGHT; return true; }
                 if (left) { *result = HTLEFT; return true; }
                 if (right) { *result = HTRIGHT; return true; }
                 if (bottom) { *result = HTBOTTOM; return true; }
+            }
+            if (movable) {
+                *result = HTCAPTION;
+                return true;
             }
         }
         if (msg->message == WM_GETMINMAXINFO) {
@@ -2291,6 +2399,36 @@ bool MainWindow::nativeEvent(const QByteArray& eventType, void* message, long* r
     }
 #endif
     return QMainWindow::nativeEvent(eventType, message, result);
+}
+
+void MainWindow::addCaptionButtons(QWidget* host, QHBoxLayout* row) {
+    auto* minimize = new CaptionButton(CaptionGlyph::Minimize, host);
+    auto* maximize = new CaptionButton(CaptionGlyph::Maximize, host);
+    auto* closeButton = new CaptionButton(CaptionGlyph::Close, host);
+    minimize->setObjectName(QStringLiteral("captionMinimize"));
+    maximize->setObjectName(QStringLiteral("captionMaximize"));
+    closeButton->setObjectName(QStringLiteral("captionClose"));
+    for (auto* button : {minimize, maximize, closeButton}) row->addWidget(button);
+    connect(minimize, &QAbstractButton::clicked, this, &QWidget::showMinimized);
+    connect(maximize, &QAbstractButton::clicked, this, [this] {
+        if (isMaximized()) showNormal();
+        else showMaximized();
+    });
+    connect(closeButton, &QAbstractButton::clicked, this, &QWidget::close);
+}
+
+void MainWindow::updateCaption() {
+    if (!captionBar_) return;
+    const bool explorerPage = explorerCaption_ && unlockedPage_
+        && pages_->currentWidget() == unlockedPage_ && contentStack_->currentWidget() == pages_
+        && !explorerCaption_->isHidden();
+    captionBar_->setVisible(!isFullScreen() && !explorerPage);
+    for (QWidget* host : {captionBar_, explorerCaption_}) {
+        if (!host) continue;
+        auto* button = host->findChild<QAbstractButton*>(QStringLiteral("captionMaximize"));
+        if (button) static_cast<CaptionButton*>(button)->setGlyph(
+            isMaximized() ? CaptionGlyph::Restore : CaptionGlyph::Maximize);
+    }
 }
 
 void MainWindow::buildInterface() {
@@ -2328,7 +2466,7 @@ void MainWindow::buildInterface() {
 
 #ifdef Q_OS_WIN
     captionBar_ = new QWidget(shell);
-    captionBar_->setFixedHeight(32);
+    captionBar_->setFixedHeight(44);
     captionBar_->setObjectName(QStringLiteral("captionBar"));
     captionBar_->setAttribute(Qt::WA_StyledBackground, true);
     captionBar_->setStyleSheet(QStringLiteral(
@@ -2336,6 +2474,11 @@ void MainWindow::buildInterface() {
     auto* captionLayout = new QHBoxLayout(captionBar_);
     captionLayout->setContentsMargins(14, 0, 0, 0);
     captionLayout->setSpacing(0);
+    auto* mark = new QLabel(captionBar_);
+    mark->setPixmap(QIcon(QStringLiteral(":/icons/app.png")).pixmap(18,18));
+    mark->setAttribute(Qt::WA_TransparentForMouseEvents);
+    captionLayout->addWidget(mark);
+    captionLayout->addSpacing(10);
     auto* captionTitle = new QLabel(QStringLiteral("Mega Vault Protect"), captionBar_);
     captionTitle->setAttribute(Qt::WA_TransparentForMouseEvents, true);
     QFont captionFont(QStringLiteral("Segoe UI"));
@@ -2344,21 +2487,7 @@ void MainWindow::buildInterface() {
     captionTitle->setStyleSheet(QStringLiteral("color: rgba(255, 255, 255, 210); background: transparent;"));
     captionLayout->addWidget(captionTitle);
     captionLayout->addStretch(1);
-    auto* minimize = new CaptionButton(CaptionGlyph::Minimize, captionBar_);
-    captionMax_ = new CaptionButton(CaptionGlyph::Maximize, captionBar_);
-    auto* closeButton = new CaptionButton(CaptionGlyph::Close, captionBar_);
-    captionLayout->addWidget(minimize);
-    captionLayout->addWidget(captionMax_);
-    captionLayout->addWidget(closeButton);
-    connect(minimize, &QAbstractButton::clicked, this, [this] { showMinimized(); });
-    connect(captionMax_, &QAbstractButton::clicked, this, [this] {
-        if (isMaximized()) {
-            showNormal();
-        } else {
-            showMaximized();
-        }
-    });
-    connect(closeButton, &QAbstractButton::clicked, this, &QWidget::close);
+    addCaptionButtons(captionBar_, captionLayout);
     shellLayout->addWidget(captionBar_);
 #endif
 
@@ -2373,18 +2502,18 @@ void MainWindow::buildInterface() {
     contentStack_->addWidget(pages_);
     shellLayout->addWidget(contentStack_, 1);
     setCentralWidget(shell);
+    connect(pages_, &QStackedWidget::currentChanged, this, &MainWindow::updateCaption);
+    connect(contentStack_, &QStackedWidget::currentChanged, this, &MainWindow::updateCaption);
+    updateCaption();
 }
 
 QWidget* MainWindow::buildSetupPage() {
-    auto* page = new QWidget(this);
+    auto* page = new VaultEntryPage(this);
     auto* card = cardFor(page);
     auto* layout = new QVBoxLayout(card);
-    layout->setContentsMargins(42, 38, 42, 40);
-    layout->setSpacing(14);
-    layout->addWidget(heading(QStringLiteral("Create your encrypted vault"), card));
-    layout->addWidget(description(
-        QStringLiteral("Choose a private storage location and a strong password. "
-                       "The password is never stored."), card));
+    addEntryHeader(layout, QStringLiteral("Create your vault"),
+        QStringLiteral("Choose a folder and a strong password. Keep your password safe. "
+                       "It cannot be recovered."));
 
     auto* locationHost = new QWidget(card);
     auto* locationRow = new QHBoxLayout(locationHost);
@@ -2398,6 +2527,7 @@ QWidget* MainWindow::buildSetupPage() {
     locationRow->addWidget(setupLocation_, 1);
     locationRow->addWidget(browse);
     configureAuthRow(locationHost, setupLocation_, browse);
+    addFieldLabel(layout, setupLocation_, QStringLiteral("Vault folder"));
     layout->addWidget(locationHost);
 
     setupPassword_ = new QLineEdit(card);
@@ -2406,15 +2536,15 @@ QWidget* MainWindow::buildSetupPage() {
     setupConfirmation_ = new QLineEdit(card);
     setupConfirmation_->setEchoMode(QLineEdit::Password);
     setupConfirmation_->setPlaceholderText(QStringLiteral("Confirm password"));
+    addFieldLabel(layout, setupPassword_, QStringLiteral("Password"));
     layout->addWidget(setupPassword_);
-    addCapsLockHint(setupPassword_, layout);
+    addFieldLabel(layout, setupConfirmation_, QStringLiteral("Confirm password"));
     layout->addWidget(setupConfirmation_);
-    addCapsLockHint(setupConfirmation_, layout);
 
     securityProfile_ = new QComboBox(card);
     securityProfile_->addItem(QStringLiteral("Balanced — 256 MiB, 3 iterations"));
     securityProfile_->addItem(QStringLiteral("High security — 512 MiB, 4 iterations"));
-    layout->addWidget(description(QStringLiteral("Encryption strength"), card));
+    addFieldLabel(layout, securityProfile_, QStringLiteral("Encryption strength"));
     layout->addWidget(securityProfile_);
 
     setupError_ = errorLabel(card);
@@ -2438,14 +2568,11 @@ QWidget* MainWindow::buildSetupPage() {
 }
 
 QWidget* MainWindow::buildLoginPage() {
-    auto* page = new QWidget(this);
+    auto* page = new VaultEntryPage(this);
     auto* card = cardFor(page);
     auto* layout = new QVBoxLayout(card);
-    layout->setContentsMargins(42, 38, 42, 40);
-    layout->setSpacing(14);
-    layout->addWidget(heading(QStringLiteral("Unlock Mega Vault Protect"), card));
-    layout->addWidget(description(
-        QStringLiteral("Enter the vault password to unlock the encrypted database."), card));
+    addEntryHeader(layout, QStringLiteral("Unlock your vault"),
+        QStringLiteral("Choose your vault folder and enter its password."));
 
     loginLocationRow_ = new QWidget(card);
     auto* locationRow = new QHBoxLayout(loginLocationRow_);
@@ -2459,14 +2586,7 @@ QWidget* MainWindow::buildLoginPage() {
     locationRow->addWidget(loginLocation_, 1);
     locationRow->addWidget(browse);
     configureAuthRow(loginLocationRow_, loginLocation_, browse);
-    // The remembered vault path is longer than this field, and a line edit that
-    // keeps the caret at the end shows only "...\scratch\ux-vault", which reads
-    // as a clipped control. Show the start of the path and keep the whole value
-    // in a tooltip.
-    QObject::connect(loginLocation_, &QLineEdit::textChanged, loginLocation_, [this] {
-        loginLocation_->setCursorPosition(0);
-        loginLocation_->setToolTip(loginLocation_->text());
-    });
+    addFieldLabel(layout, loginLocation_, QStringLiteral("Vault folder"));
     layout->addWidget(loginLocationRow_);
 
     cloudFields_ = new QWidget(card);
@@ -2496,8 +2616,8 @@ QWidget* MainWindow::buildLoginPage() {
     loginPassword_ = new QLineEdit(card);
     loginPassword_->setEchoMode(QLineEdit::Password);
     loginPassword_->setPlaceholderText(QStringLiteral("Password"));
+    addFieldLabel(layout, loginPassword_, QStringLiteral("Password"));
     layout->addWidget(loginPassword_);
-    addCapsLockHint(loginPassword_, layout);
     // Every auth field keeps a font-derived floor. A squeezed card must scroll
     // (placeCard puts the card in a scroll area) instead of compressing a field
     // below the height its border, padding and glyphs need.
@@ -2529,7 +2649,9 @@ QWidget* MainWindow::buildLoginPage() {
     privacyLayout->setSpacing(6);
     privacyBannerText_ = new QLabel(privacyBanner_);
     privacyBannerText_->setWordWrap(true);
+    privacyBannerText_->setTextFormat(Qt::PlainText);
     privacyBannerText_->setProperty("problem", true);
+    privacyBannerText_->setObjectName(QStringLiteral("errorLabel"));
     privacyLockButton_ = new QPushButton(
         QStringLiteral("Lock the vault now and stop sharing"), privacyBanner_);
     icons::withText(privacyLockButton_, QStringLiteral("lock"));
@@ -2537,7 +2659,8 @@ QWidget* MainWindow::buildLoginPage() {
     privacyLayout->addWidget(privacyBannerText_);
     privacyLayout->addWidget(privacyLockButton_);
     privacyBanner_->hide();
-    layout->addWidget(privacyBanner_);
+    // Keep active sharing and the hard lock visible even on short screens.
+    layout->insertWidget(3, privacyBanner_);
     connect(privacyLockButton_, &QPushButton::clicked, this, [this] {
         privacyScreenActive_ = false;
         lockVault();
@@ -2645,9 +2768,14 @@ QWidget* MainWindow::buildUnlockedPage() {
     libraryTitle->setForegroundRole(QPalette::WindowText);
     titleRow->addWidget(libraryTitle);
     titleRow->addStretch(1);
-    titleRow->addWidget(updateButton_);
-    titleRow->addWidget(importButton_);
-    titleRow->addWidget(shareButton_);
+    auto* commandHost = new QWidget(toolbar);
+    auto* commands = new QHBoxLayout(commandHost);
+    commands->setContentsMargins(0, 0, 0, 0);
+    commands->setSpacing(4);
+    titleRow->addWidget(commandHost);
+    commands->addWidget(updateButton_);
+    titleRow->insertWidget(3, importButton_);
+    commands->addWidget(shareButton_);
     auto* syncButton = new QPushButton(QStringLiteral("Sync"), toolbar);
     icons::withText(syncButton, QStringLiteral("refresh-cw"));
     syncButton->setObjectName(QStringLiteral("syncSection"));
@@ -2664,7 +2792,7 @@ QWidget* MainWindow::buildUnlockedPage() {
     syncButton->setToolTip(QStringLiteral("Encrypted sync: sign in to your account, pick a vault, "
                                          "and let it sync lazily in both directions"));
     connect(syncButton, &QPushButton::clicked, this, &MainWindow::openSync);
-    titleRow->addWidget(syncButton);
+    commands->addWidget(syncButton);
     pluginMusicButton_ = new QPushButton(QStringLiteral("Music"), toolbar);
     pluginMusicButton_->setObjectName(QStringLiteral("musicSection"));
     pluginMusicButton_->setStyleSheet(syncButton->styleSheet());
@@ -2677,7 +2805,7 @@ QWidget* MainWindow::buildUnlockedPage() {
     Q_UNUSED(musicEnabled);
     pluginMusicButton_->setVisible(true);
     connect(pluginMusicButton_, &QPushButton::clicked, this, [this] { openMusicLibrary(); });
-    titleRow->addWidget(pluginMusicButton_);
+    commands->addWidget(pluginMusicButton_);
     extensionToolsButton_ = new QPushButton(QStringLiteral("Tools"), toolbar);
     extensionToolsButton_->setObjectName(QStringLiteral("toolsSection"));
     extensionToolsButton_->setStyleSheet(syncButton->styleSheet());
@@ -2686,9 +2814,9 @@ QWidget* MainWindow::buildUnlockedPage() {
     for(const auto& manifest:pluginHost_->manifests()) toolsEnabled |= manifest.protocol=="megavault-actions-v1" && pluginHost_->enabled(manifest.id);
     extensionToolsButton_->setVisible(toolsEnabled);
     connect(extensionToolsButton_,&QPushButton::clicked,this,[this]{openExtensionTools();});
-    titleRow->addWidget(extensionToolsButton_);
-    titleRow->addWidget(settingsButton_);
-    titleRow->addWidget(lockButton);
+    commands->addWidget(extensionToolsButton_);
+    commands->addWidget(settingsButton_);
+    commands->addWidget(lockButton);
     toolbarLayout->addLayout(titleRow);
 
     searchEdit_->setPlaceholderText(QStringLiteral("Search names or tags"));
@@ -2763,6 +2891,7 @@ QWidget* MainWindow::buildUnlockedPage() {
     detailsTree_ = galleryTree;
     detailsTree_->setObjectName(QStringLiteral("gallery"));
     detailsTree_->setColumnCount(7);
+    detailsTree_->setItemDelegateForColumn(5, new TagMarkerDelegate(detailsTree_));
     detailsTree_->setHeaderLabels({
         QStringLiteral("Name"), QStringLiteral("Size"), QStringLiteral("Duration"),
         QStringLiteral("Resolution"), QStringLiteral("Codec"), QStringLiteral("Tags"),
@@ -3121,8 +3250,11 @@ QWidget* MainWindow::buildUnlockedPage() {
     if (sortKey_ < 0 || sortKey_ > 6) {
         sortKey_ = 0;
     }
+    galleryPreview_ = new GalleryPreview(detailsTree_, iconList_, galleryStack_, page);
+    explorer_ = new LibraryExplorer(*this, page, galleryPreview_, QIcon(folderPixmap()), libraryTitle, modeHost, appMark, commandHost);
+    rebuildBreadcrumb();
     updateSortButton();
-    const int saved_view = settings.value(QStringLiteral("gallery/viewMode"), 1).toInt();
+    const int saved_view = settings.value(QStringLiteral("gallery/viewMode"), explorer_->isEnabled() ? 0 : 1).toInt();
     viewModeCombo_->setCurrentIndex(saved_view);
     setViewMode(saved_view);
     layoutLibraryChrome();
@@ -3155,7 +3287,8 @@ void MainWindow::layoutLibraryChrome() {
     const bool details = galleryStack_->currentWidget() == detailsTree_;
     const bool paneVisible = folderPane_ != nullptr && folderPane_->isVisibleTo(page);
     const int paneWidth = paneVisible ? (folderPaneCollapsed_ ? 34 : 208) : 0;
-    const int galleryWidth = std::max(0, page->width() - paneWidth);
+    const int rightWidth = explorer_ ? explorer_->arrange(paneWidth, topHeight, bottomHeight) : 0;
+    const int galleryWidth = std::max(0, page->width() - paneWidth - rightWidth);
     if (paneVisible) {
         // Keep the pane off the window border: flush at x=0 clipped the
         // "Folders" header and let its labels paint over the window edge.
@@ -3220,7 +3353,7 @@ void MainWindow::setViewMode(const int index) {
         iconList_->setUniformItemSizes(false);
     }
     if (sortButton_ != nullptr) {
-        sortButton_->setVisible(index != 0);
+        sortButton_->setVisible(index != 0 || (explorer_ && explorer_->isEnabled()));
     }
     if (viewModeGroup_ != nullptr) {
         if (QAbstractButton* button = viewModeGroup_->button(index)) {
@@ -3254,6 +3387,13 @@ void MainWindow::updateSortButton() {
         QStringLiteral("Resolution"), QStringLiteral("Codec"), QStringLiteral("Tags"),
         QStringLiteral("Imported")};
     const int key = std::clamp(sortKey_, 0, labels.size() - 1);
+    if (explorer_ && explorer_->isEnabled()) {
+        sortButton_->setText({});
+        sortButton_->setToolTip(QStringLiteral("Sort by %1 (%2)").arg(labels.at(key),
+            sortAscending_ ? QStringLiteral("ascending") : QStringLiteral("descending")));
+        return;
+    }
+    sortButton_->setToolTip(QStringLiteral("Sort files"));
     sortButton_->setText(QStringLiteral("%1  %2")
         .arg(sortAscending_ ? QStringLiteral("↑") : QStringLiteral("↓"), labels.at(key)));
 }
@@ -3732,6 +3872,106 @@ void MainWindow::finishEditTags() {
     }));
 }
 
+namespace {
+// Keep the gallery's compact action strip on the same popup surface and
+// dismissal path as the other command menus.
+class GalleryMenu final {
+public:
+    explicit GalleryMenu(QWidget* parent) : popup_(parent) {
+        rows_ = static_cast<QVBoxLayout*>(popup_.layout());
+        // The popup layout uses SetFixedSize; size the layout itself so Qt
+        // does not clamp a short command list back to the longest label.
+        rows_->addStrut(232);
+        rows_->setContentsMargins(8, 8, 8, 8);
+        popup_.setStyleSheet(QStringLiteral(R"(
+            QDialog#commandPopup { background: transparent; border: none; }
+            QPushButton#menuCommand, QPushButton#menuDanger, QToolButton {
+                color: palette(text); background: transparent; border: none;
+                border-radius: 6px; font-size: 10pt;
+            }
+            QPushButton#menuCommand, QPushButton#menuDanger {
+                min-height: 32px; text-align: left; padding: 0 8px;
+            }
+            QToolButton { font-size: 9pt; padding: 4px; min-height: 44px; }
+            QPushButton#menuCommand:hover, QPushButton#menuCommand:focus,
+            QToolButton:hover, QToolButton:focus { background: rgba(130, 134, 142, 35); }
+            QPushButton#menuDanger, QToolButton#menuDanger { color: #ff6b6b; }
+            QPushButton#menuDanger:hover, QToolButton#menuDanger:hover,
+            QPushButton#menuDanger:focus, QToolButton#menuDanger:focus {
+                background: rgba(255, 69, 58, 36);
+            }
+        )"));
+    }
+
+    void quick(const QString& text, int result, const QString& icon, const QString& shortcut,
+               bool danger = false) {
+        if (!strip_) {
+            strip_ = new QHBoxLayout;
+            strip_->setSpacing(2);
+            rows_->addLayout(strip_);
+        }
+        auto* button = new QToolButton(&popup_);
+        button->setText(text);
+        button->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
+        button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        strip_->addWidget(button, 1);
+        configure(button, result, icon, shortcut, danger);
+    }
+
+    void row(const QString& text, int result, const QString& icon,
+             const QString& shortcut = {}, bool danger = false) {
+        auto* button = new QPushButton(text, &popup_);
+        button->setAutoDefault(false);
+        configure(button, result, icon, shortcut, danger);
+        if (!shortcut.isEmpty()) {
+            auto* hint = new QLabel(shortcut, button);
+            hint->setAttribute(Qt::WA_TransparentForMouseEvents);
+            hint->setStyleSheet(QStringLiteral("background: transparent; color: palette(mid); font-size: 9pt;"));
+            auto* layout = new QHBoxLayout(button);
+            layout->setContentsMargins(0, 0, 10, 0);
+            layout->addStretch();
+            layout->addWidget(hint);
+            button->setMinimumWidth(button->sizeHint().width() + hint->sizeHint().width() + 16);
+        }
+        rows_->addWidget(button);
+    }
+
+    void divider() {
+        auto* line = new QWidget(&popup_);
+        line->setFixedHeight(1);
+        line->setAttribute(Qt::WA_StyledBackground);
+        line->setStyleSheet(QStringLiteral("background: rgba(128, 128, 128, 45);"));
+        rows_->addSpacing(2);
+        rows_->addWidget(line);
+        rows_->addSpacing(2);
+    }
+
+    int execAt(const QPoint& position) {
+        placePopup(&popup_, position);
+        return popup_.exec();
+    }
+
+private:
+    void configure(QAbstractButton* button, int result, const QString& icon,
+                   const QString& shortcut, bool danger) {
+        button->setObjectName(danger ? QStringLiteral("menuDanger") : QStringLiteral("menuCommand"));
+        button->setCursor(Qt::PointingHandCursor);
+        button->setFocusPolicy(Qt::StrongFocus);
+        button->setIconSize(QSize(16, 16));
+        icons::apply(button, icon);
+        if (!shortcut.isEmpty()) {
+            button->setShortcut(QKeySequence(shortcut));
+            button->setToolTip(QStringLiteral("%1 (%2)").arg(button->text(), shortcut));
+        }
+        QObject::connect(button, &QAbstractButton::clicked, &popup_, [this, result] { popup_.done(result); });
+    }
+
+    CommandPopup popup_;
+    QVBoxLayout* rows_;
+    QHBoxLayout* strip_ = nullptr;
+};
+} // namespace
+
 void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
     qlonglong role = -1;
     int kind = 0;
@@ -3764,7 +4004,7 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
         }
     }
 
-    CommandPopup menu(this);
+    GalleryMenu menu(this);
     // Provider rows are not vault items: rename/move/delete would act on a
     // synthetic id. Their own rows carry open and download instead.
     if (pluginFolder_ && (kind == kKindPluginBack || kind == kKindPluginAlbum
@@ -3772,12 +4012,10 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
         return;
     }
     if (on_item && kind == kKindPhone) {
-        menu.addCommand(QStringLiteral("Open"), 1);
-        menu.addCommand(QStringLiteral("Disconnect phone"), 2, true);
-        if (menu.empty()) { return; }
-        if (menu.empty()) { return; }
-    placePopup(&menu, global_position);
-        switch (menu.exec()) {
+        menu.row(QStringLiteral("Open"), 1, QStringLiteral("smartphone"), QStringLiteral("Enter"));
+        menu.divider();
+        menu.row(QStringLiteral("Disconnect phone"), 2, QStringLiteral("unplug"), {}, true);
+        switch (menu.execAt(global_position)) {
         case 1:
             openPeerBrowser();
             break;
@@ -3792,18 +4030,16 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
         return;
     }
     if (!on_item || kind == 2) {
-        menu.addCommand(QStringLiteral("New folder"), 1);
-        menu.addCommand(QStringLiteral("New note"), 2);
-        menu.addCommand(QStringLiteral("New record"), 3);
-        menu.addCommand(QStringLiteral("New from template…"), 4);
-        menu.addCommand(QStringLiteral("Import package…"), 5);
+        menu.row(QStringLiteral("New folder"), 1, QStringLiteral("folder-plus"));
+        menu.row(QStringLiteral("New note"), 2, QStringLiteral("square-pen"));
+        menu.row(QStringLiteral("New record"), 3, QStringLiteral("plus"));
+        menu.row(QStringLiteral("New from template…"), 4, QStringLiteral("copy"));
+        menu.divider();
+        menu.row(QStringLiteral("Import package…"), 5, QStringLiteral("download"));
         if (!cutItems_.empty()) {
-            menu.addCommand(QStringLiteral("Paste"), 6);
+            menu.row(QStringLiteral("Paste"), 6, QStringLiteral("copy"), QStringLiteral("Ctrl+V"));
         }
-        if (menu.empty()) { return; }
-        if (menu.empty()) { return; }
-    placePopup(&menu, global_position);
-        switch (menu.exec()) {
+        switch (menu.execAt(global_position)) {
         case 1:
             beginNewFolder();
             break;
@@ -3829,19 +4065,18 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
     }
     if (kind == 1) {
         const qlonglong folder_id = -role;
-        menu.addCommand(QStringLiteral("Open"), 1);
-        menu.addCommand(QStringLiteral("Rename"), 2);
-        menu.addCommand(QStringLiteral("Cut"), 6);
+        menu.quick(QStringLiteral("Cut"), 6, QStringLiteral("arrow-right"), QStringLiteral("Ctrl+X"));
         if (!cutItems_.empty()) {
-            menu.addCommand(QStringLiteral("Paste"), 7);
+            menu.quick(QStringLiteral("Paste"), 7, QStringLiteral("copy"), QStringLiteral("Ctrl+V"));
         }
-        menu.addCommand(QStringLiteral("Move to…"), 3);
-        menu.addCommand(QStringLiteral("Export as package…"), 5);
-        menu.addCommand(QStringLiteral("Remove folder"), 4, true);
-        if (menu.empty()) { return; }
-        if (menu.empty()) { return; }
-    placePopup(&menu, global_position);
-        switch (menu.exec()) {
+        menu.quick(QStringLiteral("Rename"), 2, QStringLiteral("pencil"), QStringLiteral("F2"));
+        menu.quick(QStringLiteral("Remove"), 4, QStringLiteral("trash"), QStringLiteral("Del"), true);
+        menu.divider();
+        menu.row(QStringLiteral("Open"), 1, QStringLiteral("folder-open"), QStringLiteral("Enter"));
+        menu.row(QStringLiteral("Move to…"), 3, QStringLiteral("folder"));
+        menu.divider();
+        menu.row(QStringLiteral("Export as package…"), 5, QStringLiteral("external-link"));
+        switch (menu.execAt(global_position)) {
         case 1:
             openFolder(folder_id);
             break;
@@ -3880,30 +4115,26 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
         ? QStringLiteral(" %1 items").arg(count)
         : QString();
 
-    menu.addCommand(QStringLiteral("Open"), 1);
-    menu.addCommand(count > 1
-        ? QStringLiteral("Edit tags")
-        : QStringLiteral("Edit tags…"), 2);
-    if (count == 1) {
-        menu.addCommand(QStringLiteral("Rename"), 3);
-    }
-    menu.addCommand(count > 1
-        ? QStringLiteral("Move") + countText + QStringLiteral("…")
-        : QStringLiteral("Move to…"), 4);
-    menu.addCommand(QStringLiteral("Cut"), 8);
+    menu.quick(QStringLiteral("Cut"), 8, QStringLiteral("arrow-right"), QStringLiteral("Ctrl+X"));
     if (!cutItems_.empty()) {
-        menu.addCommand(QStringLiteral("Paste"), 9);
+        menu.quick(QStringLiteral("Paste"), 9, QStringLiteral("copy"), QStringLiteral("Ctrl+V"));
     }
-    menu.addCommand(count > 1
-        ? QStringLiteral("Restore") + countText
-        : QStringLiteral("Restore to folder…"), 5);
-    menu.addCommand(QStringLiteral("Export as package…"), 7);
-    menu.addCommand(count > 1
-        ? QStringLiteral("Remove") + countText
-        : QStringLiteral("Remove"), 6, true);
-    if (menu.empty()) { return; }
-    placePopup(&menu, global_position);
-    switch (menu.exec()) {
+    if (count == 1) {
+        menu.quick(QStringLiteral("Rename"), 3, QStringLiteral("pencil"), QStringLiteral("F2"));
+    }
+    menu.quick(QStringLiteral("Remove") + countText, 6, QStringLiteral("trash"), QStringLiteral("Del"), true);
+    menu.divider();
+    menu.row(QStringLiteral("Open"), 1, QStringLiteral("folder-open"), QStringLiteral("Enter"));
+    menu.row(count > 1 ? QStringLiteral("Edit tags") : QStringLiteral("Edit tags…"),
+             2, QStringLiteral("bookmark-plus"));
+    menu.divider();
+    menu.row(count > 1 ? QStringLiteral("Move") + countText + QStringLiteral("…")
+                       : QStringLiteral("Move to…"), 4, QStringLiteral("folder"));
+    menu.row(count > 1 ? QStringLiteral("Restore") + countText
+                       : QStringLiteral("Restore to folder…"), 5, QStringLiteral("undo-2"));
+    menu.divider();
+    menu.row(QStringLiteral("Export as package…"), 7, QStringLiteral("external-link"));
+    switch (menu.execAt(global_position)) {
     case 1:
         beginPlayback(video_id);
         break;
@@ -5108,6 +5339,7 @@ void MainWindow::openSettings() {
         });
         connect(page, &SettingsDialog::appearanceChanged, this, [this] {
             setThemeMode(savedThemeMode());
+            if (explorer_) explorer_->applyColors();
             update();
         });
         connect(page, &SettingsDialog::updateCheckRequested, this, [this] { beginUpdateCheck(true); });
@@ -6291,6 +6523,7 @@ void MainWindow::rebuildFolderTree() {
     }
     auto* root = new QTreeWidgetItem(folderTree_);
     root->setText(0, QStringLiteral("Vault"));
+    root->setIcon(0, QIcon(folderPixmap()));
     root->setData(0, Qt::UserRole, static_cast<qlonglong>(0));
     root->setToolTip(0, QStringLiteral("Vault"));
     std::function<void(QTreeWidgetItem*, std::int64_t)> fill =
@@ -6310,6 +6543,7 @@ void MainWindow::rebuildFolderTree() {
             auto* item = new QTreeWidgetItem(parentItem);
             const QString name = QString::fromStdString(folder->name);
             item->setText(0, name);
+            item->setIcon(0, QIcon(folderPixmap()));
             item->setToolTip(0, name);
             item->setData(0, Qt::UserRole, static_cast<qlonglong>(folder->id));
             fill(item, folder->id);
@@ -6550,6 +6784,8 @@ void MainWindow::dropEvent(QDropEvent* event) {
 }
 
 void MainWindow::openFolder(const std::int64_t folder_id) {
+    if (pluginFolder_) return;
+    if (explorer_) explorer_->visit(std::max<std::int64_t>(0, folder_id));
     currentFolderId_ = folder_id < 0 ? 0 : folder_id;
     refreshGallery();
 }
@@ -6570,11 +6806,13 @@ void MainWindow::rebuildBreadcrumb() {
     if (crumbLayout_ == nullptr) {
         return;
     }
+    const bool compact = explorer_ && explorer_->isEnabled();
+    if (explorer_) explorer_->sync();
     while (QLayoutItem* item = crumbLayout_->takeAt(0)) {
         delete item->widget();
         delete item;
     }
-    auto addButton = [this](const QString& text, const std::int64_t id, const bool current) {
+    auto addButton = [this, compact](const QString& text, const std::int64_t id, const bool current) {
         auto* button = new QPushButton(text, crumbHost_);
         button->setFlat(true);
         button->setCursor(Qt::PointingHandCursor);
@@ -6587,7 +6825,20 @@ void MainWindow::rebuildBreadcrumb() {
         // setStyleSheet(). Replacing the stylesheet of a live button changes its size hint:
         // the header then shrinks and clips the path bar. The explicit min-height keeps the
         // row's height independent of whether an application-level rule survives a restyle.
-        button->setStyleSheet(kCrumbStyle);
+        button->setStyleSheet(compact ? QStringLiteral(
+            "QPushButton { background: transparent; padding: 2px 6px; min-height: 24px;"
+            " color: palette(text); border: none; border-radius: 5px; }"
+            "QPushButton[crumbCurrent=\"true\"] { font-weight: 600; }"
+            "QPushButton:hover { background: rgba(140,140,150,30); }"
+            "QPushButton[dropTarget=\"true\"] { background: palette(highlight); color: palette(highlighted-text); }")
+            : kCrumbStyle);
+        button->setToolTip(text);
+        if (compact) {
+            button->setText(button->fontMetrics().elidedText(text, Qt::ElideMiddle, 145)
+                .replace(QStringLiteral("&"), QStringLiteral("&&")));
+            button->setMinimumWidth(0);
+            button->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+        }
         connect(button, &QPushButton::clicked, this, [this, id] { openFolder(id); });
         crumbLayout_->addWidget(button);
     };
@@ -6608,8 +6859,23 @@ void MainWindow::rebuildBreadcrumb() {
         id = found->parent_id;
     }
     addButton(QStringLiteral("Library"), 0, chain.empty());
-    for (int index = static_cast<int>(chain.size()) - 1; index >= 0; --index) {
-        auto* slash = new QLabel(QStringLiteral("/"), crumbHost_);
+    const int count = compact ? std::min<int>(chain.size(), 2) : static_cast<int>(chain.size());
+    if (count < static_cast<int>(chain.size())) {
+        auto* more = new QPushButton(QStringLiteral("…"), crumbHost_);
+        more->setToolTip(QStringLiteral("Show parent folders"));
+        more->setStyleSheet(QStringLiteral("QPushButton { border:none; min-height:24px; padding:0 4px; background:transparent; }"));
+        connect(more, &QPushButton::clicked, this, [this, chain, count, more] {
+            QMenu menu(this);
+            for (int i = static_cast<int>(chain.size()) - 1; i >= count; --i) {
+                menu.addAction(chain[i].second)->setData(qlonglong(chain[i].first));
+            }
+            if (auto* chosen = menu.exec(more->mapToGlobal(QPoint(0, more->height()))))
+                openFolder(chosen->data().toLongLong());
+        });
+        crumbLayout_->addWidget(more);
+    }
+    for (int index = count - 1; index >= 0; --index) {
+        auto* slash = new QLabel(compact ? QStringLiteral("›") : QStringLiteral("/"), crumbHost_);
         slash->setStyleSheet(QStringLiteral("color: #8e8e93; background: transparent;"));
         crumbLayout_->addWidget(slash);
         addButton(chain[static_cast<std::size_t>(index)].second,
@@ -7218,6 +7484,7 @@ void MainWindow::placeVideoRow(const qlonglong id, const QString& name, const ql
     treeItem->setData(3, Qt::UserRole, static_cast<qlonglong>(0));
     treeItem->setText(6, QDateTime::fromSecsSinceEpoch(importedAt).toLocalTime().toString("yyyy-MM-dd HH:mm:ss"));
     treeItem->setData(0, Qt::UserRole, id);
+    treeItem->setData(0, Qt::UserRole + 6, size);
     treeItem->setData(0, Qt::UserRole + 12, 0);
     treeItem->setToolTip(0, iconItem->toolTip());
     detailsTree_->insertTopLevelItem(std::min(index, detailsTree_->topLevelItemCount()), treeItem);
@@ -7294,10 +7561,11 @@ QString MainWindow::selectionFooterText() const {
             continue;
         }
         visitedRows.insert(index.row());
-        const int kind = index.data(Qt::UserRole + 12).toInt();
+        const auto first = index.sibling(index.row(), 0);
+        const int kind = first.data(Qt::UserRole + 12).toInt();
         if (kind == 0) {
             ++files;
-            bytes += index.data(Qt::UserRole + 6).toLongLong();
+            bytes += first.data(Qt::UserRole + 6).toLongLong();
         } else if (kind == 1) {
             ++folders;
         }
@@ -7731,6 +7999,8 @@ void MainWindow::paintGalleryBatch() {
         treeItem->setText(3, QString());
         treeItem->setData(3, Qt::UserRole, static_cast<qlonglong>(0));
         treeItem->setText(5, video.tags);
+        treeItem->setToolTip(5, video.tags);
+        treeItem->setData(0, Qt::UserRole + 6, static_cast<qlonglong>(video.size));
         treeItem->setText(6, created);
         treeItem->setData(0, Qt::UserRole, static_cast<qlonglong>(video.id));
         treeItem->setData(0, Qt::UserRole + 12, 0);
@@ -8016,6 +8286,7 @@ void MainWindow::refreshGallery() {
             }
         }
         pendingFolders_.clear();
+        if (explorer_) explorer_->populate(videos);
         int folderCount = 0;
         if (openId != 0) {
             addLibraryEntry(iconList_, detailsTree_, parentOfOpen, 2,
@@ -8285,11 +8556,11 @@ void MainWindow::restoreGalleryFocus() {
     view->setFocus(Qt::OtherFocusReason);
 }
 
-void MainWindow::beginPlayback(const std::int64_t video_id) {
+void MainWindow::beginPlayback(const std::int64_t video_id, const QString& fallbackTitle) {
     if (!vault_ || !vault_->is_unlocked() || video_id < 0) {
         return;
     }
-    QString title = QStringLiteral("Video");
+    QString title = fallbackTitle;
     int index = 0;
     int count = 0;
     bool hasPrevious = false;
@@ -8817,7 +9088,7 @@ void MainWindow::showSetup() {
 void MainWindow::showLogin(const std::filesystem::path& path) {
     setError(loginError_, {});
     if (!path.empty()) {
-        loginLocation_->setText(textFromPath(path));
+        loginLocation_->setText(QDir::toNativeSeparators(textFromPath(path)));
     }
     if (privacyBanner_ != nullptr) {
         // A privacy screen is not a lock. Say so, name who still has access,
@@ -9857,6 +10128,12 @@ void MainWindow::lockVault() {
     searchText_.clear();
     currentFolderId_ = 0;
     folders_.clear();
+    if (explorer_) explorer_->clear();
+    if (galleryPreview_) galleryPreview_->clear();
+    if (folderTree_) folderTree_->clear();
+    searchEdit_->clear();
+    searchTimer_->stop();
+    rebuildBreadcrumb();
 
     if (keepSharing && vault_ && vault_->is_unlocked()) {
         enterPrivacyScreen(root);

@@ -24,6 +24,9 @@
 #include <QDir>
 #include <QDialog>
 #include <QSettings>
+#include <QSlider>
+#include <QCompleter>
+#include "videovault/app/glass.hpp"
 #include <QTemporaryDir>
 #include <iostream>
 #include <algorithm>
@@ -165,6 +168,33 @@ int main(int argc, char** argv) {
             check(QSettings().value("appearance/theme").toString() == theme, "appearance saved");
         }
         check(appearanceChanges == 3 && libraryChanges == 0, "appearance isolated signal");
+        auto* orange = child.operator()<QPushButton>("accent_orange");
+        auto* blue = child.operator()<QPushButton>("accent_blue");
+        check(blue->isChecked(), "default blue swatch");
+        check(blue->height() >= 40 && child.operator()<QPushButton>("theme_dark")->height() >= 90,
+              "theme previews and swatches retain their height after stylesheet polish");
+        orange->click();
+        check(orange->isChecked() && !blue->isChecked()
+              && QSettings().value("appearance/accent").toString() == "Orange",
+              "swatches select and persist the accent");
+        check(child.operator()<QPushButton>("theme_dark")->isChecked(), "accent keeps selected theme");
+        blue->click();
+        auto* glass = child.operator()<QSlider>("glassTransparency");
+        auto* resetGlass = child.operator()<QPushButton>("resetGlass");
+        check(glass->value() == 50 && videovault::app::glassVeilAlpha(true) == 140
+              && videovault::app::glassVeilAlpha(false) == 195, "default glass matches library");
+        glass->setValue(80);
+        check(resetGlass->isEnabled() && videovault::app::glassVeilAlpha(true) == 110,
+              "slider updates the shared glass");
+        resetGlass->click();
+        check(glass->value() == 50 && !resetGlass->isEnabled()
+              && QSettings().value("appearance/glassTransparency").toInt() == 50, "restore original glass");
+        auto* find = child.operator()<QLineEdit>("settingsSearch");
+        find->completer()->setCompletionPrefix(QStringLiteral("auto-lock"));
+        check(find->completer()->completionCount() == 1, "search locates settings by control name");
+        find->completer()->activated(find->completer()->currentCompletion());
+        app.processEvents();
+        check(nav->currentItem()->text() == "Security", "search navigates to matching category");
         stageMark("appearance section");
         check(select("Extensions"), "extensions page reached by name");
         check(page.findChild<QWidget*>("pluginManager") != nullptr, "real data-only plugin manager");

@@ -80,6 +80,9 @@ set(MVP_APP_SOURCES
     third_party/qrcodegen/qrcodegen.cpp
     include/videovault/app/app_update.hpp
     include/videovault/app/main_window.hpp
+    include/videovault/app/library_explorer.hpp
+    include/videovault/app/gallery_preview.hpp
+    include/videovault/app/tag_marker.hpp
     include/videovault/app/media_decoder.hpp
     include/videovault/app/player_window.hpp
     include/videovault/app/music_window.hpp

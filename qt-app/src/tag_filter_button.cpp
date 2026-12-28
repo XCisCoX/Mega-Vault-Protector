@@ -1,5 +1,5 @@
 #include "videovault/app/tag_filter_button.hpp"
-#include "videovault/app/theme.hpp"
+#include "videovault/app/tag_marker.hpp"
 
 #include <QApplication>
 #include <QGuiApplication>
@@ -21,6 +21,7 @@
 
 namespace videovault::app {
 namespace {
+constexpr int TagRowHeight = 36;
 constexpr int CountRole = Qt::UserRole + 1;
 
 QColor withAlpha(QColor color, int alpha) {
@@ -60,7 +61,7 @@ protected:
         painter.setRenderHint(QPainter::Antialiasing);
         painter.setPen(withAlpha(palette().color(QPalette::WindowText), 35));
         painter.setBrush(palette().color(QPalette::Button));
-        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 16, 16);
+        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 11, 11);
     }
 };
 
@@ -70,7 +71,7 @@ class TagRowDelegate final : public QStyledItemDelegate {
 public:
     explicit TagRowDelegate(QObject* parent) : QStyledItemDelegate(parent) {}
     QSize sizeHint(const QStyleOptionViewItem&, const QModelIndex&) const override {
-        return QSize(240, 38);
+        return QSize(210, TagRowHeight);
     }
     bool editorEvent(QEvent*, QAbstractItemModel*, const QStyleOptionViewItem&,
                      const QModelIndex&) override { return false; }
@@ -79,15 +80,18 @@ public:
         painter->save();
         painter->setRenderHint(QPainter::Antialiasing);
         const QRect row = option.rect.adjusted(0, 1, 0, -1);
-        const bool current = option.state.testFlag(QStyle::State_Selected);
+        const bool current = option.state.testFlag(QStyle::State_HasFocus);
+        const bool checked = index.data(Qt::CheckStateRole).toInt() == Qt::Checked;
         const bool hovered = option.state.testFlag(QStyle::State_MouseOver);
-        if (current || hovered) {
+        if (current || hovered || checked) {
             painter->setPen(Qt::NoPen);
-            painter->setBrush(withAlpha(option.palette.color(current ? QPalette::Highlight : QPalette::WindowText), current ? 45 : 14));
+            painter->setBrush(withAlpha(option.palette.color(checked ? QPalette::Highlight : QPalette::WindowText), checked ? 42 : 14));
             painter->drawRoundedRect(row, 8, 8);
         }
-        if (index.data(Qt::CheckStateRole).toInt() == Qt::Checked) {
-            const QPointF c(row.left() + 17, row.center().y());
+        paintTagMarker(*painter, QPointF(row.left() + 13, row.center().y()),
+                       index.data().toString(), darkPaletteField(option.palette));
+        if (checked) {
+            const QPointF c(row.right() - 13, row.center().y());
             QPainterPath check;
             check.moveTo(c.x() - 4, c.y());
             check.lineTo(c.x() - 1, c.y() + 3);
@@ -99,15 +103,15 @@ public:
         painter->setFont(option.font);
         const QString count = index.data(CountRole).toString();
         const int countWidth = option.fontMetrics.horizontalAdvance(count);
-        const QRect countRect(row.right() - countWidth - 12, row.top(), countWidth, row.height());
+        const QRect countRect(row.right() - countWidth - 28, row.top(), countWidth, row.height());
         painter->setPen(secondaryColor(option.palette));
         painter->drawText(countRect, Qt::AlignRight | Qt::AlignVCenter, count);
-        const QRect nameRect(row.left() + 34, row.top(),
-                             std::max(0, countRect.left() - row.left() - 46), row.height());
+        const QRect nameRect(row.left() + 26, row.top(),
+                             std::max(0, countRect.left() - row.left() - 36), row.height());
         painter->setPen(option.palette.color(QPalette::Text));
         painter->drawText(nameRect, Qt::AlignLeft | Qt::AlignVCenter,
                           option.fontMetrics.elidedText(index.data().toString(), Qt::ElideRight, nameRect.width()));
-        if (option.state.testFlag(QStyle::State_HasFocus)) {
+        if (current) {
             painter->setPen(QPen(withAlpha(option.palette.color(QPalette::Highlight), 150), 1));
             painter->setBrush(Qt::NoBrush);
             painter->drawRoundedRect(QRectF(row).adjusted(0.5, 0.5, -0.5, -0.5), 8, 8);
@@ -122,7 +126,8 @@ TagFilterButton::TagFilterButton(QWidget* parent) : QPushButton(parent) {
     setAccessibleName(tr("Filter by tags"));
     setAccessibleDescription(tr("Choose one or more tags. No selection shows all items."));
     setText(tr("All items"));
-    setMinimumSize(120, 36);
+    setMinimumSize(120, 32);
+    setCursor(Qt::PointingHandCursor);
     setMouseTracking(true);
     setFocusPolicy(Qt::StrongFocus);
     setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
@@ -179,7 +184,7 @@ void TagFilterButton::refreshSelection(const QStringList& previous) {
 }
 
 QSize TagFilterButton::sizeHint() const {
-    return QSize(std::max(120, fontMetrics().horizontalAdvance(text()) + 56), 38);
+    return QSize(std::max(120, fontMetrics().horizontalAdvance(text()) + 74), 34);
 }
 
 void TagFilterButton::paintEvent(QPaintEvent*) {
@@ -190,10 +195,25 @@ void TagFilterButton::paintEvent(QPaintEvent*) {
                                     : withAlpha(palette().color(QPalette::WindowText), 28));
     painter.setBrush(underMouse() && isEnabled() ? hoverColor(palette())
                                               : palette().color(QPalette::Button));
-    painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 14, 14);
+    painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 7, 7);
     painter.setPen(isEnabled() ? palette().color(QPalette::Text) : disabledColor(palette()));
     painter.setFont(font());
-    const QRect labelRect = rect().adjusted(14, 0, -34, 0);
+    int left = 15;
+    if (selected_.isEmpty()) {
+        painter.setBrush(secondaryColor(palette()));
+        painter.setPen(Qt::NoPen);
+        for (int i = 0; i < 3; ++i)
+            painter.drawEllipse(QPointF(left + i * 5, height() / 2.0), 1.4, 1.4);
+        left += 21;
+    } else {
+        for (int i = 0; i < std::min(3, static_cast<int>(selected_.size())); ++i) {
+            paintTagMarker(painter, QPointF(left, height() / 2.0), selected_[i], darkPaletteField(palette()));
+            left += 11;
+        }
+        left += 2;
+    }
+    painter.setPen(isEnabled() ? palette().color(QPalette::Text) : disabledColor(palette()));
+    const QRect labelRect = rect().adjusted(left, 0, -29, 0);
     painter.drawText(labelRect, Qt::AlignLeft | Qt::AlignVCenter,
                      fontMetrics().elidedText(text(), Qt::ElideRight, labelRect.width()));
     const QPointF c(width() - 19, height() / 2.0);
@@ -222,7 +242,7 @@ void TagFilterButton::showPopup() {
             QLineEdit#tagSearch {
                 color: palette(text); background: palette(alternate-base);
                 border: 1px solid palette(midlight);
-                border-radius: 9px; min-height: 32px; padding: 0 10px;
+                border-radius: 7px; min-height: 30px; padding: 0 10px;
                 selection-background-color: palette(highlight);
                 selection-color: palette(highlighted-text);
             }
@@ -240,20 +260,21 @@ void TagFilterButton::showPopup() {
             QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
         )"));
         auto* layout = new QVBoxLayout(popup_);
-        layout->setContentsMargins(12, 10, 12, 12);
-        layout->setSpacing(8);
+        layout->setContentsMargins(7, 7, 7, 6);
+        layout->setSpacing(4);
         auto* header = new QHBoxLayout;
         auto* heading = new QLabel(tr("Tags"), popup_);
         heading->setObjectName(QStringLiteral("tagHeading"));
+        heading->setIndent(8);
         header->addWidget(heading);
         header->addStretch();
-        clear_ = new QPushButton(tr("Clear"), popup_);
+        clear_ = new QPushButton(tr("Clear filter"), popup_);
         clear_->setObjectName(QStringLiteral("clearTagFilter"));
         clear_->setAccessibleName(tr("Clear tag filter"));
         clear_->setCursor(Qt::PointingHandCursor);
         clear_->installEventFilter(this);
         header->addWidget(clear_);
-        layout->addLayout(header);
+
         search_ = new QLineEdit(popup_);
         search_->setObjectName(QStringLiteral("tagSearch"));
         search_->setPlaceholderText(tr("Search tags\u2026"));
@@ -269,6 +290,7 @@ void TagFilterButton::showPopup() {
         list_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         list_->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
         list_->setMouseTracking(true);
+        list_->viewport()->setCursor(Qt::PointingHandCursor);
         list_->setUniformItemSizes(true);
         list_->installEventFilter(this);
         layout->addWidget(list_, 1);
@@ -277,6 +299,12 @@ void TagFilterButton::showPopup() {
         empty_->setAlignment(Qt::AlignCenter);
         empty_->setMinimumHeight(64);
         layout->addWidget(empty_, 1);
+        auto* divider = new QWidget(popup_);
+        divider->setAttribute(Qt::WA_StyledBackground);
+        divider->setFixedHeight(1);
+        divider->setStyleSheet(QStringLiteral("background: rgba(128, 128, 128, 45);"));
+        layout->addWidget(divider);
+        layout->addLayout(header);
         QWidget::setTabOrder(search_, list_);
         QWidget::setTabOrder(list_, clear_);
         connect(search_, &QLineEdit::textChanged, this, &TagFilterButton::filterRows);
@@ -350,8 +378,8 @@ void TagFilterButton::positionPopup() {
     if (!screen) screen = QGuiApplication::primaryScreen();
     if (!screen) return;
     const QRect available = screen->availableGeometry().adjusted(4, 4, -4, -4);
-    const int width = std::min(available.width(), std::max(280, std::min(this->width(), 360)));
-    const int height = std::min(available.height(), 106 + std::min(8, std::max(2, tags_.size())) * 38);
+    const int width = std::min(available.width(), std::max(244, std::min(this->width(), 360)));
+    const int height = std::min(available.height(), 92 + std::clamp(static_cast<int>(tags_.size()), 2, 8) * TagRowHeight);
     popup_->resize(width, height);
     int y = below.y();
     if (y + height > available.bottom() + 1) y = mapToGlobal(QPoint(0, -6)).y() - height;

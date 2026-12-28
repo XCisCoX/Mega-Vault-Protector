@@ -11,6 +11,7 @@
 #include <QPainter>
 #include <QPointer>
 #include <QScrollBar>
+#include <QSettings>
 #include <QShowEvent>
 #include <QTimer>
 #include <QWidget>
@@ -109,6 +110,18 @@ inline QImage frost(const QImage& source) {
     return image;
 }
 
+// All frosted surfaces share one preference. The midpoint preserves the
+// original library glass. Avoid reading the registry on every paint.
+inline int& glassTransparency() {
+    static int value = std::clamp(QSettings().value(
+        QStringLiteral("appearance/glassTransparency"), 50).toInt(), 0, 100);
+    return value;
+}
+
+inline int glassVeilAlpha(bool dark) {
+    return (dark ? 140 : 195) + (50 - glassTransparency());
+}
+
 // Samples the gallery under this bar (or the matching edge) and keeps the
 // blur updating while the bar is visible.
 class FrostedBar final : public QWidget {
@@ -180,7 +193,7 @@ protected:
             painter.fillRect(rect(), dark ? QColor(12, 12, 16) : palette().color(QPalette::Window));
         }
         QColor veil = dark ? QColor(8, 8, 12) : palette().color(QPalette::Base);
-        veil.setAlpha(dark ? 140 : 195);
+        veil.setAlpha(glassVeilAlpha(dark));
         painter.fillRect(rect(), veil);
         QColor line = dark ? QColor(Qt::white) : palette().color(QPalette::WindowText);
         line.setAlpha(32);
