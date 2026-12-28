@@ -97,9 +97,6 @@ QColor playerAccent() { return QApplication::palette().color(QPalette::Highlight
 // Light/Dark palette. These used to be dark literals (a black bar, white labels,
 // a #1c1c1e popup card), which left the whole music player dark inside a light
 // theme. Every one of them is read at paint time, so a theme switch repaints.
-QColor playerBar() {
-    return QApplication::palette().color(QPalette::Window);
-}
 QColor playerCard() {
     return QApplication::palette().color(QPalette::Base);
 }
@@ -289,14 +286,16 @@ protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing, true);
-        if (isEnabled() && (ripple_.state() == QAbstractAnimation::Running || hasFocus())) {
-            const auto progress = ripple_.currentValue().toReal();
-            auto color = playerAccent();
-            color.setAlpha(hasFocus() ? 20 : int(32 * (1. - progress)));
+        const bool animating = ripple_.state() == QAbstractAnimation::Running;
+        if (isEnabled() && (underMouse() || animating || hasFocus())) {
+            QColor fill = playerHover();
+            if (isDown() || animating) {
+                fill = playerAccent();
+                fill.setAlpha(isDown() ? 51 : int(32 * (1. - ripple_.currentValue().toReal())));
+            }
             painter.setPen(hasFocus() ? QPen(playerAccent(), 1.) : QPen(Qt::NoPen));
-            painter.setBrush(color);
-            const auto radius = hasFocus() ? 12. : 12. * progress;
-            painter.drawEllipse(QPointF(width()/2., 17.), radius, radius);
+            painter.setBrush(fill);
+            painter.drawRoundedRect(rect().adjusted(1, 1, -1, -1), 8, 8);
         }
         painter.setPen(Qt::NoPen);
         painter.setBrush(ink());
@@ -2624,7 +2623,7 @@ void MusicWindow::resizeEvent(QResizeEvent* event) {
 
 void MusicWindow::paintEvent(QPaintEvent*) {
     QPainter painter(this);
-    painter.fillRect(rect(), playerBar());
+    painter.fillRect(rect(), playerCard());
     painter.fillRect(0, 0, width(), 1, playerHairline());
 }
 

@@ -1,3 +1,4 @@
+#include "videovault/app/icons.hpp"
 #include "videovault/app/plugin_tools.hpp"
 #include "videovault/extensions/runtime.hpp"
 #include <QComboBox>
@@ -14,8 +15,75 @@
 namespace videovault::app {
 namespace { std::atomic_int activeCommands{0}; }
 ExtensionToolsPage::ExtensionToolsPage(PluginHost* host,QWidget* parent):QWidget(parent),host_(host) {
- setObjectName("extensionToolsPage");auto* layout=new QVBoxLayout(this);layout->setContentsMargins(20,16,20,16);auto* top=new QHBoxLayout;auto* back=new QPushButton("‹ Library",this);back->setObjectName("extensionBack");top->addWidget(back);auto* heading=new QLabel("Extension tools",this);auto font=heading->font();font.setPointSize(17);font.setBold(true);heading->setFont(font);top->addWidget(heading,1);extensions_=new QComboBox(this);extensions_->setObjectName("extensionProvider");extensions_->setAccessibleName("Enabled extension");top->addWidget(extensions_);layout->addLayout(top);connect(back,&QPushButton::clicked,this,&ExtensionToolsPage::closed);
- notice_=new QLabel(this);notice_->setWordWrap(true);notice_->setTextFormat(Qt::PlainText);layout->addWidget(notice_);commands_=new QComboBox(this);commands_->setObjectName("extensionCommand");commands_->setAccessibleName("Extension command");layout->addWidget(commands_);inputLabel_=new QLabel("Input text",this);inputLabel_->setTextFormat(Qt::PlainText);layout->addWidget(inputLabel_);input_=new QPlainTextEdit(this);input_->setObjectName("extensionInput");input_->setAccessibleName("Text submitted to the extension");input_->setPlaceholderText("Only this submitted text and your extension preferences are passed to the sandbox.");layout->addWidget(input_,1);auto* actions=new QHBoxLayout;run_=new QPushButton("Run command",this);run_->setObjectName("extensionRun");actions->addWidget(run_);auto* clear=new QPushButton("Clear",this);actions->addWidget(clear);actions->addStretch();layout->addLayout(actions);status_=new QLabel("Choose an enabled extension and command.",this);status_->setObjectName("extensionStatus");status_->setTextFormat(Qt::PlainText);status_->setWordWrap(true);layout->addWidget(status_);resultTitle_=new QLabel("Result",this);resultTitle_->setObjectName("extensionResultTitle");resultTitle_->setTextFormat(Qt::PlainText);layout->addWidget(resultTitle_);output_=new QPlainTextEdit(this);output_->setObjectName("extensionOutput");output_->setReadOnly(true);output_->setAccessibleName("Plain-text extension result");layout->addWidget(output_,1);
+    setObjectName("extensionToolsPage");
+    setStyleSheet(QStringLiteral(
+        "QPlainTextEdit { background: palette(base); color: palette(text); padding: 8px; "
+        " border: 1px solid palette(midlight); border-radius: 6px; }"
+        "QPlainTextEdit:focus { border-color: palette(highlight); }"
+        "QLabel#extensionResultTitle { font-weight: 600; }"));
+    auto* layout=new QVBoxLayout(this);
+    layout->setContentsMargins(16,12,16,12);
+    layout->setSpacing(8);
+    auto* top=new QHBoxLayout;
+    auto* back=new QPushButton("Library",this);
+    icons::apply(back, QStringLiteral("arke/arrow-left"));
+    back->setObjectName("extensionBack");
+    top->addWidget(back);
+    auto* heading=new QLabel("Extension tools",this);
+    auto font=heading->font();
+    font.setPixelSize(16);
+    font.setBold(true);
+    heading->setFont(font);
+    top->addWidget(heading,1);
+    extensions_=new QComboBox(this);
+    extensions_->setObjectName("extensionProvider");
+    extensions_->setAccessibleName("Enabled extension");
+    top->addWidget(extensions_);
+    layout->addLayout(top);
+    connect(back,&QPushButton::clicked,this,&ExtensionToolsPage::closed);
+
+ notice_=new QLabel(this);
+    notice_->setWordWrap(true);
+    notice_->setTextFormat(Qt::PlainText);
+    layout->addWidget(notice_);
+    commands_=new QComboBox(this);
+    commands_->setObjectName("extensionCommand");
+    commands_->setAccessibleName("Extension command");
+    auto* commandRow=new QHBoxLayout();
+    commandRow->addWidget(new QLabel("Command",this));
+    commandRow->addWidget(commands_,1);
+    layout->addLayout(commandRow);
+    inputLabel_=new QLabel("Input text",this);
+    inputLabel_->setTextFormat(Qt::PlainText);
+    layout->addWidget(inputLabel_);
+    input_=new QPlainTextEdit(this);
+    input_->setObjectName("extensionInput");
+    input_->setAccessibleName("Text submitted to the extension");
+    input_->setPlaceholderText("Only this submitted text and your extension preferences are passed to the sandbox.");
+    layout->addWidget(input_,1);
+    auto* actions=new QHBoxLayout;
+    run_=new QPushButton("Run command",this);
+    icons::apply(run_, QStringLiteral("arke/bolt"));
+    run_->setObjectName("extensionRun");
+    actions->addWidget(run_);
+    auto* clear=new QPushButton("Clear",this);
+    actions->addWidget(clear);
+    actions->addStretch();
+    layout->addLayout(actions);
+    status_=new QLabel("Choose an enabled extension and command.",this);
+    status_->setObjectName("extensionStatus");
+    status_->setTextFormat(Qt::PlainText);
+    status_->setWordWrap(true);
+    layout->addWidget(status_);
+    resultTitle_=new QLabel("Result",this);
+    resultTitle_->setObjectName("extensionResultTitle");
+    resultTitle_->setTextFormat(Qt::PlainText);
+    layout->addWidget(resultTitle_);
+    output_=new QPlainTextEdit(this);
+    output_->setObjectName("extensionOutput");
+    output_->setReadOnly(true);
+    output_->setAccessibleName("Plain-text extension result");
+    layout->addWidget(output_,1);
  connect(run_,&QPushButton::clicked,this,&ExtensionToolsPage::run);connect(clear,&QPushButton::clicked,this,&ExtensionToolsPage::stopAndClear);connect(input_,&QPlainTextEdit::textChanged,this,[this]{const bool bounded=input_->toPlainText().toUtf8().size()<=65536;run_->setEnabled(!busy_&&!selected().id.isEmpty()&&bounded);if(!bounded)status_->setText("Input exceeds the 64 KiB limit. Shorten it to run the command.");});
  connect(extensions_,qOverload<int>(&QComboBox::currentIndexChanged),this,[this]{stopAndClear();selectCommand();});connect(commands_,qOverload<int>(&QComboBox::currentIndexChanged),this,[this]{++generation_;busy_=false;output_->clear();const auto m=selected();int index=commands_->currentIndex();if(index>=0&&index<m.commands.size())inputLabel_->setText(m.commands[index].inputLabel);run_->setEnabled(!m.id.isEmpty()&&input_->toPlainText().toUtf8().size()<=65536);});
  connect(host_,&PluginHost::changed,this,[this](const QString& id){if(extensions_->currentData().toString()==id)stopAndClear();refresh();});refresh();

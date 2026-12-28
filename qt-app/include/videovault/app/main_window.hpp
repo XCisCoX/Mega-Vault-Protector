@@ -251,7 +251,7 @@ private:
     SoundCloudPage* soundCloud_{nullptr};
     MusicLibraryPage* musicLibrary_{nullptr};
     PluginTrackDownloader* pluginDownloads_{nullptr};
-    QPushButton* pluginMusicButton_{nullptr};
+    QToolButton* pluginMusicButton_{nullptr};
     ExtensionToolsPage* extensionTools_{nullptr};
     QPushButton* extensionToolsButton_{nullptr};
     void openSync();
@@ -395,7 +395,7 @@ private:
     std::vector<core::FolderInfo> folders_;
     QPushButton* settingsButton_{nullptr};
     SettingsDialog* settingsPage_{nullptr};
-    QPushButton* shareButton_{nullptr};
+    QToolButton* shareButton_{nullptr};
     // Update offer: the release GitHub reported, shown as an icon in the library
     // bar only once a newer version exists. updatePayload_ holds the unpacked
     // folder while the user decides whether to restart into it.

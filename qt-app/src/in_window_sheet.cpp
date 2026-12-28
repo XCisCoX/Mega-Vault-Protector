@@ -42,12 +42,12 @@ InWindowSheet::InWindowSheet(QWidget* host)
     setStyleSheet(QStringLiteral(
         "InWindowSheet { background: transparent; }"
         "QFrame#inWindowCard { background: palette(base); border: 1px solid palette(midlight);"
-        "  border-radius: 16px; }"
+        "  border-radius: 12px; }"
         "QFrame#inWindowCard QLabel { color: palette(window-text); background: transparent; }"
         "QFrame#inWindowCard QLineEdit, QFrame#inWindowCard QComboBox {"
         "  color: palette(text); background: palette(base);"
-        "  border: 1px solid palette(midlight); border-radius: 8px;"
-        "  min-height: 36px; padding: 0 10px; }"
+        "  border: 1px solid palette(midlight); border-radius: 6px;"
+        "  min-height: 32px; padding: 0 10px; }"
         "QFrame#inWindowCard QLineEdit:focus, QFrame#inWindowCard QComboBox:focus {"
         "  border-color: palette(highlight); }"
         "QFrame#inWindowCard QComboBox QAbstractItemView {"
@@ -57,17 +57,18 @@ InWindowSheet::InWindowSheet(QWidget* host)
         "  color: palette(window-text); background: transparent; }"
         "QFrame#inWindowCard QListWidget {"
         "  color: palette(text); background: palette(alternate-base); border: none;"
-        "  border-radius: 8px; outline: none; }"
+        "  border-radius: 6px; outline: none; }"
         "QFrame#inWindowCard QListWidget::item { padding: 6px 8px; }"
         "QFrame#inWindowCard QListWidget::item:selected {"
         "  background: palette(highlight); color: palette(highlighted-text); }"
         "QPushButton[sheetPrimary='true'] {"
         "  color: palette(highlighted-text); background: palette(highlight); border: none;"
-        "  border-radius: 10px; min-height: 36px; padding: 0 16px; font-weight: 600; }"
+        "  border-radius: 6px; min-height: 32px; padding: 0 16px; font-weight: 600; }"
         "QPushButton[sheetSecondary='true'] {"
         "  color: palette(button-text); background: palette(alternate-base);"
-        "  border: 1px solid palette(midlight); border-radius: 10px;"
-        "  min-height: 36px; padding: 0 16px; }"
+        "  border: 1px solid palette(midlight); border-radius: 6px;"
+        "  min-height: 32px; padding: 0 16px; }"
+        "QPushButton[sheetPrimary='true']:hover { border: 1px solid palette(highlighted-text); }"
         "QPushButton[sheetSecondary='true']:hover { background: palette(midlight); }"
         // Keyboard focus and the Enter default are visible, so a keyboard user
         // can see which action a press will run.
@@ -83,11 +84,11 @@ InWindowSheet::InWindowSheet(QWidget* host)
     card_->setObjectName(QStringLiteral("inWindowCard"));
     card_->setFixedWidth(420);
     auto* column = new QVBoxLayout(card_);
-    column->setContentsMargins(22, 18, 22, 18);
+    column->setContentsMargins(20, 20, 20, 20);
     column->setSpacing(12);
 
     title_ = new QLabel(card_);
-    title_->setStyleSheet(QStringLiteral("font: 600 16px \"Segoe UI\";"));
+    title_->setStyleSheet(QStringLiteral("font: 600 17px \"Segoe UI\";"));
     message_ = new QLabel(card_);
     message_->setWordWrap(true);
     message_->hide();
@@ -302,9 +303,7 @@ QPushButton* InWindowSheet::addButton(const QString& label, const int result, co
             // in both themes rather than following ButtonText.
             button->setIcon(icons::lucideSolid(icon, QColor(0xff, 0xff, 0xff)));
         } else {
-            // The sheet paints a dark card in both themes, so a palette-tinted icon
-            // would go invisible in the light theme.
-            button->setIcon(icons::lucideSolid(icon, QColor(0xf2, 0xf2, 0xf7)));
+            icons::apply(button, icon);
         }
     }
     addButtonWidget(button);

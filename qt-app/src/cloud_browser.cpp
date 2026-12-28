@@ -437,35 +437,46 @@ QList<QByteArray> identityHeaders(const QString& model, const QString& speed, bo
 
 CloudBrowser::CloudBrowser(QWidget* parent) : QWidget(parent) {
     auto* layout = new QVBoxLayout(this);
-    layout->setContentsMargins(16, 16, 16, 16);
+    layout->setContentsMargins(16, 12, 16, 12);
+    auto* toolbar = new QHBoxLayout();
+    toolbar->setSpacing(10);
+    auto* badge = new QLabel(this);
+    badge->setPixmap(QIcon(QStringLiteral(":/arke/place-cloud.png")).pixmap(24, 24));
+    toolbar->addWidget(badge);
     layout->setSpacing(8);
     auto* title = new QLabel(QStringLiteral("Cloud"), this);
     QFont titleFont = title->font();
-    titleFont.setPointSize(16);
+    titleFont.setPixelSize(16);
+    titleFont.setWeight(QFont::DemiBold);
     title->setFont(titleFont);
-    layout->addWidget(title);
+    toolbar->addWidget(title, 1);
+    layout->addLayout(toolbar);
     people_ = new QLabel(QStringLiteral("Connecting…"), this);
     people_->setWordWrap(true);
     layout->addWidget(people_);
-    auto* speedRow = new QHBoxLayout();
-    speedRow->addWidget(new QLabel(QStringLiteral("Sync"), this));
+    toolbar->addWidget(new QLabel(QStringLiteral("Sync"), this));
     speedBox_ = new QComboBox(this);
     speedBox_->addItem(QStringLiteral("Slow"), QStringLiteral("slow"));
     speedBox_->addItem(QStringLiteral("Normal"), QStringLiteral("normal"));
     speedBox_->addItem(QStringLiteral("Fast"), QStringLiteral("fast"));
     speedBox_->setCurrentIndex(1);
-    speedRow->addWidget(speedBox_, 1);
-    layout->addLayout(speedRow);
+    toolbar->addWidget(speedBox_);
     status_ = new QLabel(this);
     status_->setWordWrap(true);
     layout->addWidget(status_);
     list_ = new QListWidget(this);
+    list_->setStyleSheet(QStringLiteral(
+        "QListWidget { background: palette(base); border: 1px solid palette(midlight);"
+        " border-radius: 6px; padding: 4px; }"
+        "QListWidget::item { padding: 6px 8px; border-radius: 4px; }"
+        "QListWidget::item:hover:!selected { background: palette(alternate-base); }"));
     layout->addWidget(list_, 1);
     auto* buttons = new QHBoxLayout();
     auto* remove = new QPushButton(QStringLiteral("Delete"), this);
-    icons::withText(remove, QStringLiteral("trash"));
+    icons::withText(remove, QStringLiteral("arke/trash"));
     auto* leave = new QPushButton(QStringLiteral("Leave"), this);
     icons::withText(leave, QStringLiteral("log-out"));
+    buttons->addStretch();
     buttons->addWidget(remove);
     buttons->addWidget(leave);
     layout->addLayout(buttons);
@@ -672,13 +683,14 @@ void CloudBrowser::showFolder(std::int64_t folderId) {
             if (row.folder && row.id == folderId) parent = row.parent;
         }
         auto* up = new QListWidgetItem(QStringLiteral(".."), list_);
+        up->setIcon(icons::lucide(QStringLiteral("arke/arrow-up")));
         up->setData(Qt::UserRole, static_cast<qlonglong>(parent));
         up->setData(Qt::UserRole + 1, true);
         up->setData(Qt::UserRole + 2, true);
     }
     for (const CloudRow& row : rows_) {
         if (!row.folder || row.parent != folderId) continue;
-        auto* item = new QListWidgetItem(row.name, list_);
+        auto* item = new QListWidgetItem(QIcon(QStringLiteral(":/arke/folder-color.png")), row.name, list_);
         item->setData(Qt::UserRole, static_cast<qlonglong>(row.id));
         item->setData(Qt::UserRole + 1, true);
     }

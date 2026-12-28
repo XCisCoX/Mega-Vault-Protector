@@ -90,13 +90,12 @@ inline void gaussianBlur(QImage& image) {
     }
 }
 
-inline QImage frost(const QImage& source) {
+inline QImage frost(const QImage& source, int maxEdge = 640) {
     if (source.isNull() || source.width() < 2 || source.height() < 2) {
         return {};
     }
     int width = std::max(32, source.width() / 2);
     int height = std::max(16, source.height() / 2);
-    constexpr int maxEdge = 640;
     const int longEdge = std::max(width, height);
     if (longEdge > maxEdge) {
         const double scale = static_cast<double>(maxEdge) / static_cast<double>(longEdge);
@@ -126,7 +125,7 @@ inline int glassVeilAlpha(bool dark) {
 // blur updating while the bar is visible.
 class FrostedBar final : public QWidget {
 public:
-    enum class Band { Top, Bottom };
+    enum class Band { Top, Bottom, Sidebar };
 
     explicit FrostedBar(const Band band, QWidget* parent = nullptr)
         : QWidget(parent), band_(band) {
@@ -151,6 +150,8 @@ public:
             return;
         }
         area_ = area;
+        blurred_ = {};
+        update();
         if (scrollConnection_) {
             disconnect(scrollConnection_);
             scrollConnection_ = {};
@@ -172,6 +173,7 @@ protected:
 
     void hideEvent(QHideEvent* event) override {
         timer_->stop();
+        blurred_ = {};
         QWidget::hideEvent(event);
     }
 
@@ -187,18 +189,27 @@ protected:
         QPainter painter(this);
         painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
         const bool dark = palette().color(QPalette::Window).lightness() < 128;
+        if (band_ == Band::Sidebar && !area_) {
+            painter.fillRect(rect(), palette().color(QPalette::Window));
+            return;
+        }
         if (!blurred_.isNull()) {
             painter.drawImage(rect(), blurred_);
         } else {
             painter.fillRect(rect(), dark ? QColor(12, 12, 16) : palette().color(QPalette::Window));
         }
         QColor veil = dark ? QColor(8, 8, 12) : palette().color(QPalette::Base);
-        veil.setAlpha(glassVeilAlpha(dark));
+        // The tall sidebar carries text over the mirrored edge. Give it
+        // a little more contrast than the short command bars.
+        if (band_ == Band::Sidebar && dark) veil = QColor(26, 26, 29);
+        veil.setAlpha(std::min(255, glassVeilAlpha(dark) + (band_ == Band::Sidebar ? 26 : 0)));
         painter.fillRect(rect(), veil);
         QColor line = dark ? QColor(Qt::white) : palette().color(QPalette::WindowText);
         line.setAlpha(32);
         painter.setPen(line);
-        if (band_ == Band::Top) {
+        if (band_ == Band::Sidebar) {
+            painter.drawLine(width() - 1, 0, width() - 1, height());
+        } else if (band_ == Band::Top) {
             painter.drawLine(0, height() - 1, width(), height() - 1);
         } else {
             painter.drawLine(0, 0, width(), 0);
@@ -212,7 +223,9 @@ private:
             return;
         }
         QRect grab;
-        if (QWidget* host = parentWidget()) {
+        if (band_ == Band::Sidebar) {
+            grab = QRect(0, 0, std::min(144, source->width()), source->height());
+        } else if (QWidget* host = parentWidget()) {
             const QPoint origin = source->mapFrom(host, geometry().topLeft());
             grab = QRect(origin, size()).intersected(source->rect());
         }
@@ -231,7 +244,8 @@ private:
             QPainter target(&image);
             source->render(&target, QPoint(0, 0), QRegion(grab));
         }
-        const QImage next = frost(image);
+        const QImage next = band_ == Band::Sidebar
+            ? frost(image.mirrored(true, false), 100) : frost(image);
         if (!next.isNull()) {
             blurred_ = next;
             update();

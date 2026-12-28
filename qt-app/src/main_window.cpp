@@ -111,6 +111,8 @@
 #include <QPropertyAnimation>
 #include <QScopedValueRollback>
 #include <QTimer>
+#include <QShortcut>
+#include <QToolButton>
 #include <QtMath>
 #include <QRandomGenerator>
 #include <QAbstractSlider>
@@ -787,40 +789,13 @@ QListWidgetItem* findListItemById(QListWidget* list, const std::int64_t video_id
 }
 
 const QPixmap& folderPixmap() {
-    static const QPixmap pix = [] {
-        // Drawn as vector paths, not the old bitmap resource: tinting and
-        // stretching a small PNG left visibly aliased edges at row size.
-        constexpr int size = 256;
-        QPixmap image(size, size);
-        image.fill(Qt::transparent);
-        QPainter painter(&image);
-        painter.setRenderHint(QPainter::Antialiasing, true);
-        const qreal width = size * 0.84;
-        const qreal height = size * 0.62;
-        const qreal left = (size - width) / 2.0;
-        const qreal top = (size - height) / 2.0 + size * 0.06;
-        const qreal radius = size * 0.055;
-        QPainterPath tab;
-        tab.addRoundedRect(QRectF(left, top - size * 0.11, width * 0.44, size * 0.22),
-            radius, radius);
-        painter.fillPath(tab, QColor(0xe0, 0x9b, 0x36));
-        QPainterPath body;
-        body.addRoundedRect(QRectF(left, top, width, height), radius, radius);
-        QLinearGradient shade(0, top, 0, top + height);
-        shade.setColorAt(0.0, QColor(0xff, 0xdb, 0x75));
-        shade.setColorAt(1.0, QColor(0xf1, 0xb4, 0x42));
-        painter.fillPath(body, shade);
-        painter.setPen(QPen(QColor(255, 255, 255, 30), size * 0.008));
-        painter.drawPath(body);
-        painter.end();
-        return image;
-    }();
+    static const QPixmap pix(QStringLiteral(":/arke/folder-color.png"));
     return pix;
 }
 
-// The swapped phone's library uses the same folder as the phone app.
 const QPixmap& phoneFolderPixmap() {
-    return folderPixmap();
+    static const QPixmap phone(QStringLiteral(":/arke/place-phone.png"));
+    return phone;
 }
 
 void updateIconItemText(QListWidgetItem* item);
@@ -889,9 +864,12 @@ void layoutInstagramGrid(QListWidget* list) {
     if (list == nullptr || list->viewMode() != QListView::IconMode) {
         return;
     }
-    // Phone tiles are about a third of a narrow screen. On the desktop that
-    // same size means more columns, not three giant squares.
-    const int width = std::max(1, list->viewport()->width());
+    // Qt can reserve room for a scroll bar while wrapping items, before
+    // the viewport actually shrinks. Sizing from the live viewport then
+    // makes the last column wrap and unwrap on every scroll bar change.
+    const int gutter = list->verticalScrollBarPolicy() == Qt::ScrollBarAsNeeded
+        ? list->verticalScrollBar()->sizeHint().width() : 0;
+    const int width = std::max(1, list->maximumViewportSize().width() - gutter);
     const bool explorer = list->property("explorerLayout").toBool();
     const int columns = explorer ? std::max(2, (width + 80) / 180) : std::max(5, width / 124);
     // Qt reserves an extra edge pixel when wrapping icon cells at exact multiples.
@@ -1037,10 +1015,38 @@ public:
         QPainterPath outline;
         outline.addRoundedRect(tile, 5, 5);
         painter->setClipPath(outline, Qt::IntersectClip);
-        painter->fillRect(tile, isDarkTheme() ? QColor(22, 22, 24) : option.palette.color(QPalette::AlternateBase));
+        const bool sidebar = view->property("explorerLayout").toBool();
         const QPixmap source = index.data(Qt::UserRole + 4).value<QPixmap>();
         const int tileKind = index.data(Qt::UserRole + 12).toInt();
         const bool folderTile = tileKind == 1 || tileKind == 2 || tileKind == kKindPhone;
+        if (folderTile && sidebar) {
+            const bool selected = option.state.testFlag(QStyle::State_Selected);
+            const bool hovered = option.state.testFlag(QStyle::State_MouseOver);
+            if (selected || hovered) {
+                QColor shade = option.palette.color(selected ? QPalette::Highlight : QPalette::Text);
+                shade.setAlpha(selected ? 62 : 14);
+                painter->fillPath(outline, shade);
+            }
+            const auto title = index.data(Qt::UserRole + 1).toString();
+            QFont label(QStringLiteral("Segoe UI"));
+            label.setPixelSize(13);
+            painter->setFont(label);
+            const QFontMetrics metrics(label);
+            const int extent = std::min({124, tile.width() * 2 / 3, tile.height() - metrics.height() - 10});
+            const int y = tile.top() + (tile.height() - extent - metrics.height() - 5) / 2;
+            painter->drawPixmap(QRect(tile.center().x() - extent / 2, y, extent, extent), source);
+            painter->setPen(option.palette.color(QPalette::Text));
+            painter->drawText(QRect(tile.x() + 6, y + extent + 5, tile.width() - 12, metrics.height()),
+                Qt::AlignCenter, metrics.elidedText(title, Qt::ElideMiddle, tile.width() - 12));
+            if (option.state.testFlag(QStyle::State_HasFocus)) {
+                painter->setBrush(Qt::NoBrush);
+                painter->setPen(QPen(option.palette.color(QPalette::Highlight), 1.5));
+                painter->drawRoundedRect(tile.adjusted(1,1,-1,-1), 5, 5);
+            }
+            painter->restore();
+            return;
+        }
+        painter->fillRect(tile, isDarkTheme() ? QColor(22, 22, 24) : option.palette.color(QPalette::AlternateBase));
         const bool kindTile = !index.data(Qt::UserRole + 15).toString().isEmpty()
             && index.data(Qt::UserRole + 16).toInt() == 0;
         if (!source.isNull()) {
@@ -1298,27 +1304,12 @@ protected:
         }
         QColor ink = palette().color(QPalette::WindowText);
         ink.setAlpha(underMouse() ? 255 : 195);
-        painter.setPen(QPen(close && underMouse() ? QColor(Qt::white) : ink, 1.15));
-        painter.setBrush(Qt::NoBrush);
-        const QPointF center(width() / 2.0 + 0.5, height() / 2.0 + 0.5);
-        switch (glyph_) {
-        case CaptionGlyph::Minimize:
-            painter.drawLine(QPointF(center.x() - 5, center.y()), QPointF(center.x() + 5, center.y()));
-            break;
-        case CaptionGlyph::Maximize:
-            painter.drawRoundedRect(QRectF(center.x() - 4, center.y() - 4, 8, 8), 1.5, 1.5);
-            break;
-        case CaptionGlyph::Restore: {
-            painter.drawRoundedRect(QRectF(center.x() - 5, center.y() - 2, 8, 8), 1.2, 1.2);
-            painter.drawLine(QPointF(center.x() - 2, center.y() - 4), QPointF(center.x() + 5, center.y() - 4));
-            painter.drawLine(QPointF(center.x() + 5, center.y() - 4), QPointF(center.x() + 5, center.y() + 3));
-            break;
-        }
-        case CaptionGlyph::Close:
-            painter.drawLine(QPointF(center.x() - 5, center.y() - 5), QPointF(center.x() + 5, center.y() + 5));
-            painter.drawLine(QPointF(center.x() + 5, center.y() - 5), QPointF(center.x() - 5, center.y() + 5));
-            break;
-        }
+        const auto icon = glyph_ == CaptionGlyph::Minimize ? QStringLiteral("arke/win-min")
+            : glyph_ == CaptionGlyph::Maximize ? QStringLiteral("arke/win-max")
+            : glyph_ == CaptionGlyph::Restore ? QStringLiteral("arke/win-restore")
+            : QStringLiteral("arke/win-close");
+        icons::lucideSolid(icon, close && underMouse() ? QColor(Qt::white) : ink)
+            .paint(&painter, QRect((width() - 16) / 2, (height() - 16) / 2, 16, 16));
     }
 
 private:
@@ -1326,31 +1317,28 @@ private:
 };
 
 // Paint behind the scroll area so the artwork stays still on short screens.
+// The first-run and unlock screens share a title, a path field and a
+// centered form. Keep the backdrop independent of the unlocked gallery.
 class VaultEntryPage final : public QWidget {
 public:
     using QWidget::QWidget;
 protected:
     void paintEvent(QPaintEvent*) override {
-        QPainter painter(this);
-        painter.setRenderHint(QPainter::Antialiasing);
-        painter.fillRect(rect(), palette().color(QPalette::Window).lightness() < 128
-            ? QColor(13, 20, 33) : QColor(243, 246, 251));
-        const QColor accent = palette().color(QPalette::Highlight);
-        QColor wash = accent;
-        wash.setAlpha(palette().color(QPalette::Window).lightness() < 128 ? 54 : 26);
-        QLinearGradient backdrop(rect().topLeft(), rect().bottomRight());
-        backdrop.setColorAt(0, wash);
-        backdrop.setColorAt(0.58, Qt::transparent);
-        backdrop.setColorAt(1, wash);
-        painter.fillRect(rect(), backdrop);
-        wash.setAlpha(28);
-        painter.setPen(QPen(wash, 1));
-        const int radius = std::max(width(), height()) / 4;
-        for (int i = 0; i < 5; ++i) {
-            const int r = radius + i * 18;
-            painter.drawEllipse(QPoint(0, height()), r, r);
-            painter.drawEllipse(QPoint(width(), 0), r, r);
-        }
+        QPainter paint(this);
+        const bool dark = palette().color(QPalette::Window).lightness() < 128;
+        paint.fillRect(rect(), dark ? QColor(25, 25, 28) : QColor(241, 242, 245));
+        const int tint = 255 - glassVeilAlpha(dark);
+        auto glow = [&](QPoint center, QColor color, int alpha) {
+            QRadialGradient light(center, std::max(width(),height()) * 0.86);
+            color.setAlpha(tint * alpha / 255);
+            light.setColorAt(0, color);
+            color.setAlpha(0);
+            light.setColorAt(1, color);
+            paint.fillRect(rect(), light);
+        };
+        glow(QPoint(width() / 4, -20), QColor(221, 130, 54), 84);
+        glow(QPoint(width(), height()), palette().color(QPalette::Highlight), 128);
+        glow(QPoint(0, height()), QColor(120, 94, 183), 75);
     }
 };
 
@@ -1371,15 +1359,19 @@ QLabel* description(const QString& text, QWidget* parent) {
 }
 void addEntryHeader(QVBoxLayout* layout, const QString& title, const QString& hint) {
     auto* card = layout->parentWidget();
-    layout->setContentsMargins(34, 28, 34, 30);
-    layout->setSpacing(10);
+    layout->setContentsMargins(28, 24, 28, 24);
+    layout->setSpacing(9);
     auto* brand = new QHBoxLayout;
-    auto* mark = new QLabel(card);
-    mark->setPixmap(QIcon(QStringLiteral(":/icons/app.png")).pixmap(28, 28));
-    brand->addWidget(mark);
+    brand->setSpacing(8);
+    auto* folder = new QLabel(card);
+    folder->setPixmap(QIcon(QStringLiteral(":/arke/folder-color.png")).pixmap(22,22));
+    brand->addWidget(folder);
     auto* name = new QLabel(QStringLiteral("Mega Vault Protect"), card);
     name->setObjectName(QStringLiteral("vaultBrand"));
     brand->addWidget(name, 1);
+    auto* lock = new QLabel(card);
+    lock->setPixmap(icons::lucide(QStringLiteral("arke/lock"), icons::Tone::Quiet).pixmap(16,16));
+    brand->addWidget(lock);
     layout->addLayout(brand);
     layout->addWidget(heading(title, card));
     layout->addWidget(description(hint, card));
@@ -1387,6 +1379,30 @@ void addEntryHeader(QVBoxLayout* layout, const QString& title, const QString& hi
 
 void addFieldLabel(QVBoxLayout* layout, QWidget* field, const QString& text) {
     auto* label = new QLabel(text, layout->parentWidget());
+    if (auto* password = qobject_cast<QLineEdit*>(field)) {
+        if (password->echoMode() == QLineEdit::Password) {
+            auto* reveal = password->addAction(icons::lucide(QStringLiteral("eye")), QLineEdit::TrailingPosition);
+            reveal->setVisible(!password->text().isEmpty());
+            reveal->setText(QStringLiteral("Show password"));
+            reveal->setToolTip(reveal->text());
+            QObject::connect(reveal, &QAction::triggered, password, [password, reveal] {
+                const bool hidden = password->echoMode() == QLineEdit::Password;
+                password->setEchoMode(hidden ? QLineEdit::Normal : QLineEdit::Password);
+                reveal->setText(hidden ? QStringLiteral("Hide password") : QStringLiteral("Show password"));
+                reveal->setToolTip(reveal->text());
+                reveal->setIcon(icons::lucide(hidden ? QStringLiteral("eye-off") : QStringLiteral("eye")));
+            });
+            QObject::connect(password, &QLineEdit::textChanged, password, [password, reveal](const QString& value) {
+                if (value.isEmpty()) {
+                    password->setEchoMode(QLineEdit::Password);
+                    reveal->setText(QStringLiteral("Show password"));
+                    reveal->setToolTip(reveal->text());
+                    reveal->setIcon(icons::lucide(QStringLiteral("eye")));
+                }
+                reveal->setVisible(!value.isEmpty());
+            });
+        }
+    }
     label->setObjectName(QStringLiteral("fieldLabel"));
     label->setBuddy(field);
     field->setAccessibleName(text);
@@ -1442,22 +1458,23 @@ QLabel* errorLabel(QWidget* parent) {
 QFrame* cardFor(QWidget* page) {
     auto* card = new QFrame(page);
     card->setObjectName(QStringLiteral("card"));
-    card->setMaximumWidth(620);
-    // Keep the entry form independent from the library's glass controls.
+    card->setMaximumWidth(514);
     card->setStyleSheet(QStringLiteral(R"(
-        QFrame#card { background: #151f30; border: 1px solid #304159; border-radius: 12px; }
-        QLabel#pageTitle { font-size: 24px; }
-        QLabel#vaultBrand { color: #83baff; font-size: 14px; font-weight: 600; }
-        QLabel#description { color: #a9bad0; }
-        QLabel#fieldLabel { color: #d3deef; font-weight: 600; padding-top: 3px; }
-        QLineEdit, QComboBox { background: #101a2a; border: 1px solid #495e7a; border-radius: 7px; }
-        QLineEdit:focus, QComboBox:focus { border-color: #83baff; }
-        QPushButton { border-radius: 7px; }
-        QPushButton:focus { border-color: #83baff; }
+        QFrame#card { background: palette(button); border: 1px solid rgba(135,135,145,54); border-radius: 12px; }
+        QLabel#pageTitle { font: 600 23px "Segoe UI"; color: palette(text); }
+        QLabel#vaultBrand { color: palette(text); font: 600 13px "Segoe UI"; }
+        QLabel#description { color: #aeaeb2; font-size: 13px; }
+        QLabel#fieldLabel { color: palette(text); font: 600 13px "Segoe UI"; padding-top: 3px; }
+        QLineEdit, QComboBox { background: rgba(135,135,145,19); color: palette(text);
+            border: 1px solid rgba(135,135,145,52); border-radius: 6px; padding-left: 9px; }
+        QLineEdit:focus, QComboBox:focus { border-color: palette(highlight); }
+        QPushButton { border-radius: 6px; font: 13px "Segoe UI"; }
+        QPushButton:focus { border-color: palette(highlight); }
         QPushButton[primary="true"]:focus { border-color: palette(highlighted-text); }
-        QPushButton[primary="true"] { color: palette(highlighted-text); background: #2672c8; }
-        QPushButton[primary="true"]:hover { background: #2168b8; }
-        QPushButton[primary="true"]:disabled { background: #1d5b96; color: #9a9aa0; }
+        QPushButton[primary="true"] { color: palette(highlighted-text); font-weight: 600; background: palette(highlight); }
+        QPushButton[quiet="true"] { color: palette(text); background: transparent; }
+        QPushButton[quiet="true"]:hover { background: rgba(140,140,150,28); }
+        QPushButton[primary="true"]:disabled { background: palette(mid); color: palette(button-text); }
     )"));
     return card;
 }
@@ -1627,7 +1644,7 @@ public:
         border_ = card_.lightness() < 128 ? QColor(255, 255, 255, 30) : QColor(0, 0, 0, 20);
         setAttribute(Qt::WA_TranslucentBackground);
         setObjectName(QStringLiteral("commandPopup"));
-        setMinimumWidth(210);
+        setMinimumWidth(236);
         auto* layout = new QVBoxLayout(this);
         layout->setContentsMargins(8, 8, 8, 8);
         layout->setSpacing(2);
@@ -1642,9 +1659,9 @@ public:
             "QDialog#commandPopup { background: transparent; border: none; }"
             "QPushButton#menuCommand, QPushButton#menuDanger {"
             "  color: #f2f2f7; background: transparent; border: none;"
-            "  border-radius: 10px; text-align: left; padding: 0 16px;"
+            "  border-radius: 5px; text-align: left; padding: 0 11px;"
             "  min-height: 36px; font-size: 10pt; }"
-            "QPushButton#menuCommand:hover { background: #2672c8; color: #ffffff; }"
+            "QPushButton#menuCommand:hover, QPushButton#menuCommand:focus { background: rgba(144,144,154,40); color: palette(text); }"
             "QPushButton#menuDanger { color: #ff453a; }"
             "QPushButton#menuDanger:hover { background: rgba(255, 69, 58, 42); }"));
     }
@@ -1665,7 +1682,7 @@ public:
             ? QStringLiteral("menuDanger")
             : QStringLiteral("menuCommand"));
         button->setCursor(Qt::PointingHandCursor);
-        button->setFocusPolicy(Qt::NoFocus);
+        button->setFocusPolicy(Qt::StrongFocus);
         button->setAutoDefault(false);
         button->setDefault(false);
         layout->addWidget(button);
@@ -1683,7 +1700,7 @@ protected:
         painter.setRenderHint(QPainter::Antialiasing, true);
         painter.setPen(QPen(border_));
         painter.setBrush(card_);
-        painter.drawRoundedRect(rect().adjusted(1, 1, -2, -2), 14, 14);
+        painter.drawRoundedRect(rect().adjusted(1, 1, -2, -2), 9, 9);
     }
 
 private:
@@ -1768,13 +1785,15 @@ class TextPage final : public QWidget {
 public:
     explicit TextPage(QWidget* parent = nullptr)
         : QWidget(parent) {
-        setStyleSheet(QStringLiteral("background: #101014;"));
+        setObjectName(QStringLiteral("textPage"));
+        setAttribute(Qt::WA_StyledBackground);
+        setStyleSheet(QStringLiteral("QWidget#textPage { background:palette(window); }"));
         auto* column = new QVBoxLayout(this);
         column->setContentsMargins(18, 14, 18, 16);
         column->setSpacing(10);
         auto* bar = new QHBoxLayout();
         back_ = new QPushButton(QStringLiteral("Back"), this);
-        icons::withText(back_, QStringLiteral("arrow-left"));
+        icons::withText(back_, QStringLiteral("arke/arrow-left"));
         back_->setCursor(Qt::PointingHandCursor);
         back_->setStyleSheet(QStringLiteral(
             "QPushButton { color: #2672c8; background: transparent; border: none;"
@@ -1800,10 +1819,56 @@ public:
         editor_->setPlaceholderText(QStringLiteral("Start writing…"));
         editor_->setLineWrapMode(QPlainTextEdit::WidgetWidth);
         editor_->setStyleSheet(QStringLiteral(
-            "QPlainTextEdit { background: #161618; color: #f2f2f7; border: none; border-radius: 12px;"
+            "QPlainTextEdit { background: palette(base); color: palette(text); border: 1px solid rgba(135,135,150,45); border-radius: 8px;"
             " font: 13px \"Cascadia Mono\", Consolas, monospace; padding: 16px;"
             " selection-background-color: #2672c8; }"));
         column->addWidget(editor_, 1);
+        editor_->setAccessibleName(tr("Document text"));
+        mode_ = new QLabel(this);
+        mode_->setStyleSheet(QStringLiteral("background:transparent; color:#aeaeb2; font:12px 'Segoe UI';"));
+        bar->insertWidget(3, mode_);
+        find_ = new QLineEdit(this);
+        find_->setPlaceholderText(tr("Find in document"));
+        find_->setAccessibleName(tr("Find in document"));
+        find_->addAction(icons::lucide(QStringLiteral("arke/search")), QLineEdit::LeadingPosition);
+        find_->setClearButtonEnabled(true);
+        find_->hide();
+        column->insertWidget(1, find_);
+        auto* findButton = new QPushButton(this);
+        icons::apply(findButton, QStringLiteral("arke/search"));
+        findButton->setToolTip(tr("Find in document (Ctrl+F)"));
+        findButton->setAccessibleName(findButton->toolTip());
+        findButton->setProperty("quiet", true);
+        bar->insertWidget(4, findButton);
+        auto* search = new QShortcut(QKeySequence::Find, this);
+        search->setContext(Qt::WidgetWithChildrenShortcut);
+        connect(search, &QShortcut::activated, findButton, &QPushButton::click);
+        connect(findButton, &QPushButton::clicked, this, [this] {
+            find_->show();
+            find_->setFocus();
+            find_->selectAll();
+        });
+        auto* escape = new QShortcut(QKeySequence(Qt::Key_Escape), find_);
+        escape->setContext(Qt::WidgetShortcut);
+        connect(escape, &QShortcut::activated, this, [this] {
+            find_->hide();
+            editor_->setFocus();
+        });
+        connect(find_, &QLineEdit::returnPressed, this, [this] {
+            if (find_->text().isEmpty()) return;
+            if (!editor_->find(find_->text())) {
+                const auto previous = editor_->textCursor();
+                editor_->moveCursor(QTextCursor::Start);
+                if (!editor_->find(find_->text())) {
+                    editor_->setTextCursor(previous);
+                    find_->selectAll();
+                    QApplication::beep();
+                }
+            }
+        });
+        auto* save = new QShortcut(QKeySequence::Save, this);
+        save->setContext(Qt::WidgetWithChildrenShortcut);
+        connect(save, &QShortcut::activated, save_, &QPushButton::click);
     }
 
     QPushButton* backButton() const { return back_; }
@@ -1815,7 +1880,12 @@ public:
     int generation() const { return generation_; }
 
     void showDocument(const QString& title, const QString& body, const bool editable) {
+        title_->setTextFormat(Qt::PlainText);
         title_->setText(title);
+        title_->setToolTip(title);
+        mode_->setText(editable ? tr("Editing") : tr("Read only"));
+        find_->clear();
+        find_->hide();
         saved_ = body;
         editor_->setReadOnly(!editable);
         editor_->setUndoRedoEnabled(editable);
@@ -1840,6 +1910,8 @@ private:
     QPushButton* back_{nullptr};
     QPushButton* save_{nullptr};
     QLabel* title_{nullptr};
+    QLabel* mode_{nullptr};
+    QLineEdit* find_{nullptr};
     QPlainTextEdit* editor_{nullptr};
     QString saved_;
     int generation_{0};
@@ -2364,7 +2436,8 @@ bool MainWindow::nativeEvent(const QByteArray& eventType, void* message, long* r
                 // A native caption must never steal a click or text selection.
                 QWidget* hit = caption->childAt(caption->mapFrom(this, pos));
                 for (; hit && hit != caption; hit = hit->parentWidget()) {
-                    if (qobject_cast<QAbstractButton*>(hit) || qobject_cast<QLineEdit*>(hit)) {
+                    if (qobject_cast<QAbstractButton*>(hit) || qobject_cast<QLineEdit*>(hit)
+                        || qobject_cast<QTabBar*>(hit)) {
                         *result = HTCLIENT;
                         return true;
                     }
@@ -2512,8 +2585,8 @@ QWidget* MainWindow::buildSetupPage() {
     auto* card = cardFor(page);
     auto* layout = new QVBoxLayout(card);
     addEntryHeader(layout, QStringLiteral("Create your vault"),
-        QStringLiteral("Choose a folder and a strong password. Keep your password safe. "
-                       "It cannot be recovered."));
+        QStringLiteral("Choose where to store your files. Save your password somewhere safe. "
+                       "You can’t recover it if you lose it."));
 
     auto* locationHost = new QWidget(card);
     auto* locationRow = new QHBoxLayout(locationHost);
@@ -2523,7 +2596,7 @@ QWidget* MainWindow::buildSetupPage() {
     setupLocation_->setTextMargins(10, 0, 8, 0);
     setupLocation_->setCursorPosition(0);
     auto* browse = new QPushButton(QStringLiteral("Browse…"), locationHost);
-    icons::withText(browse, QStringLiteral("folder-open"));
+    icons::withText(browse, QStringLiteral("arke/folder"));
     locationRow->addWidget(setupLocation_, 1);
     locationRow->addWidget(browse);
     configureAuthRow(locationHost, setupLocation_, browse);
@@ -2532,10 +2605,10 @@ QWidget* MainWindow::buildSetupPage() {
 
     setupPassword_ = new QLineEdit(card);
     setupPassword_->setEchoMode(QLineEdit::Password);
-    setupPassword_->setPlaceholderText(QStringLiteral("Password"));
+    setupPassword_->setPlaceholderText(QStringLiteral("Choose a password"));
     setupConfirmation_ = new QLineEdit(card);
     setupConfirmation_->setEchoMode(QLineEdit::Password);
-    setupConfirmation_->setPlaceholderText(QStringLiteral("Confirm password"));
+    setupConfirmation_->setPlaceholderText(QStringLiteral("Repeat your password"));
     addFieldLabel(layout, setupPassword_, QStringLiteral("Password"));
     layout->addWidget(setupPassword_);
     addFieldLabel(layout, setupConfirmation_, QStringLiteral("Confirm password"));
@@ -2551,11 +2624,12 @@ QWidget* MainWindow::buildSetupPage() {
     layout->addWidget(setupError_);
 
     createButton_ = new QPushButton(QStringLiteral("Create vault"), card);
-    icons::withText(createButton_, QStringLiteral("plus"));
+    icons::withText(createButton_, QStringLiteral("arke/plus"));
     createButton_->setProperty("primary", true);
     auto* existingButton = new QPushButton(QStringLiteral("Open an existing vault"), card);
-    icons::withText(existingButton, QStringLiteral("folder-open"));
+    icons::withText(existingButton, QStringLiteral("arke/folder"));
     layout->addWidget(createButton_);
+    existingButton->setProperty("quiet", true);
     layout->addWidget(existingButton);
 
     connect(browse, &QPushButton::clicked, this, [this] { selectSetupLocation(); });
@@ -2572,7 +2646,7 @@ QWidget* MainWindow::buildLoginPage() {
     auto* card = cardFor(page);
     auto* layout = new QVBoxLayout(card);
     addEntryHeader(layout, QStringLiteral("Unlock your vault"),
-        QStringLiteral("Choose your vault folder and enter its password."));
+        QStringLiteral("Enter the password for the selected vault."));
 
     loginLocationRow_ = new QWidget(card);
     auto* locationRow = new QHBoxLayout(loginLocationRow_);
@@ -2582,12 +2656,17 @@ QWidget* MainWindow::buildLoginPage() {
     loginLocation_->setTextMargins(10, 0, 8, 0);
     loginLocation_->setCursorPosition(0);
     auto* browse = new QPushButton(QStringLiteral("Browse…"), loginLocationRow_);
-    icons::withText(browse, QStringLiteral("folder-open"));
+    icons::withText(browse, QStringLiteral("arke/folder"));
     locationRow->addWidget(loginLocation_, 1);
     locationRow->addWidget(browse);
     configureAuthRow(loginLocationRow_, loginLocation_, browse);
     addFieldLabel(layout, loginLocation_, QStringLiteral("Vault folder"));
     layout->addWidget(loginLocationRow_);
+    loginLocation_->setClearButtonEnabled(true);
+    loginLocation_->setTextMargins(0,0,0,0);
+    setupLocation_->setTextMargins(0,0,0,0);
+    loginLocation_->addAction(QIcon(QStringLiteral(":/arke/folder-color.png")), QLineEdit::LeadingPosition);
+    setupLocation_->addAction(QIcon(QStringLiteral(":/arke/folder-color.png")), QLineEdit::LeadingPosition);
 
     cloudFields_ = new QWidget(card);
     auto* cloudLayout = new QVBoxLayout(cloudFields_);
@@ -2597,6 +2676,8 @@ QWidget* MainWindow::buildLoginPage() {
     cloudAddress_->setPlaceholderText(QStringLiteral("Cloud address (host:port)"));
     cloudFingerprint_ = new QLineEdit(cloudFields_);
     cloudFingerprint_->setPlaceholderText(QStringLiteral("Server public key"));
+    cloudAddress_->setAccessibleName(QStringLiteral("Cloud address"));
+    cloudFingerprint_->setAccessibleName(QStringLiteral("Server public key"));
     cloudLayout->addWidget(cloudAddress_);
     cloudLayout->addWidget(cloudFingerprint_);
     cloudFields_->hide();
@@ -2615,7 +2696,10 @@ QWidget* MainWindow::buildLoginPage() {
 
     loginPassword_ = new QLineEdit(card);
     loginPassword_->setEchoMode(QLineEdit::Password);
-    loginPassword_->setPlaceholderText(QStringLiteral("Password"));
+    connect(loginLocation_, &QLineEdit::returnPressed, this, [this] { loginPassword_->setFocus(); });
+    connect(setupLocation_, &QLineEdit::returnPressed, this, [this] { setupPassword_->setFocus(); });
+    connect(setupPassword_, &QLineEdit::returnPressed, this, [this] { setupConfirmation_->setFocus(); });
+    loginPassword_->setPlaceholderText(QStringLiteral("Enter your password"));
     addFieldLabel(layout, loginPassword_, QStringLiteral("Password"));
     layout->addWidget(loginPassword_);
     // Every auth field keeps a font-derived floor. A squeezed card must scroll
@@ -2636,8 +2720,9 @@ QWidget* MainWindow::buildLoginPage() {
     icons::withText(unlockButton_, QStringLiteral("lock-open"));
     unlockButton_->setProperty("primary", true);
     auto* newVaultButton = new QPushButton(QStringLiteral("Create a new vault"), card);
-    icons::withText(newVaultButton, QStringLiteral("plus"));
+    icons::withText(newVaultButton, QStringLiteral("arke/plus"));
     layout->addWidget(unlockButton_);
+    newVaultButton->setProperty("quiet", true);
     layout->addWidget(newVaultButton);
 
     // Explicit "keep sharing" state. It has to be impossible to mistake for a
@@ -2647,6 +2732,11 @@ QWidget* MainWindow::buildLoginPage() {
     auto* privacyLayout = new QVBoxLayout(privacyBanner_);
     privacyLayout->setContentsMargins(0, 0, 0, 0);
     privacyLayout->setSpacing(6);
+    privacyBanner_->setObjectName(QStringLiteral("sharingWarning"));
+    privacyBanner_->setAttribute(Qt::WA_StyledBackground);
+    privacyBanner_->setStyleSheet(QStringLiteral(
+        "QWidget#sharingWarning { background:rgba(235,152,45,25); border:1px solid rgba(235,152,45,115); border-radius:7px; }"));
+    privacyLayout->setContentsMargins(10,8,10,8);
     privacyBannerText_ = new QLabel(privacyBanner_);
     privacyBannerText_->setWordWrap(true);
     privacyBannerText_->setTextFormat(Qt::PlainText);
@@ -2654,7 +2744,7 @@ QWidget* MainWindow::buildLoginPage() {
     privacyBannerText_->setObjectName(QStringLiteral("errorLabel"));
     privacyLockButton_ = new QPushButton(
         QStringLiteral("Lock the vault now and stop sharing"), privacyBanner_);
-    icons::withText(privacyLockButton_, QStringLiteral("lock"));
+    icons::withText(privacyLockButton_, QStringLiteral("arke/lock"));
     privacyLockButton_->setProperty("primary", true);
     privacyLayout->addWidget(privacyBannerText_);
     privacyLayout->addWidget(privacyLockButton_);
@@ -2725,22 +2815,23 @@ QWidget* MainWindow::buildUnlockedPage() {
     };
     // Offered only once GitHub has a newer release, the way the phone puts a
     // download icon in its library header.
-    updateButton_ = makeIconButton(toolbar, QStringLiteral("download"),
+    updateButton_ = makeIconButton(toolbar, QStringLiteral("arke/update"),
         QStringLiteral("Check for a newer version"), false);
     updateButton_->hide();
-    importButton_ = makeIconButton(toolbar, QStringLiteral("plus"),
-        QStringLiteral("Add files to this vault"), true);
+    importButton_ = makeIconButton(toolbar, QStringLiteral("arke/plus"),
+        QStringLiteral("Add files to this vault"), false);
     // Folder import uses the same button. Both stay in step while a batch runs.
     importFolderButton_ = importButton_;
-    shareButton_ = makeIconButton(toolbar, QStringLiteral("wifi"),
-        QStringLiteral("Share this vault on Wi-Fi over an encrypted connection. "
-                       "The phone must enter the vault password. Locking this PC does not stop sharing."),
-        false);
-    settingsButton_ = makeIconButton(toolbar, QStringLiteral("settings"),
-        QStringLiteral("Change the password, manage tags, and adjust player settings"), false);
-    auto* lockButton = makeIconButton(toolbar, QStringLiteral("lock"),
-        QStringLiteral("Lock this PC. A phone that already entered the password keeps access until you stop sharing."),
-        false);
+    shareButton_ = new QToolButton(toolbar);
+    shareButton_->setObjectName(QStringLiteral("connectSection"));
+    shareButton_->setText(QStringLiteral("Connect"));
+    shareButton_->setToolTip(QStringLiteral("Connect a phone over encrypted Wi-Fi. Sharing continues when this PC locks."));
+    settingsButton_ = makeIconButton(toolbar, QStringLiteral("arke/settings"),
+        QStringLiteral("Settings"), false);
+    settingsButton_->setObjectName(QStringLiteral("librarySettings"));
+    auto* lockButton = makeIconButton(toolbar, QStringLiteral("arke/lock"),
+        QStringLiteral("Lock this PC. A connected phone keeps access until you stop sharing."), false);
+    lockButton->setObjectName(QStringLiteral("libraryLock"));
 
     auto* titleRow = new QHBoxLayout();
     titleRow->setSpacing(8);
@@ -2768,55 +2859,24 @@ QWidget* MainWindow::buildUnlockedPage() {
     libraryTitle->setForegroundRole(QPalette::WindowText);
     titleRow->addWidget(libraryTitle);
     titleRow->addStretch(1);
-    auto* commandHost = new QWidget(toolbar);
-    auto* commands = new QHBoxLayout(commandHost);
-    commands->setContentsMargins(0, 0, 0, 0);
-    commands->setSpacing(4);
-    titleRow->addWidget(commandHost);
-    commands->addWidget(updateButton_);
-    titleRow->insertWidget(3, importButton_);
-    commands->addWidget(shareButton_);
-    auto* syncButton = new QPushButton(QStringLiteral("Sync"), toolbar);
-    icons::withText(syncButton, QStringLiteral("refresh-cw"));
+    titleRow->addWidget(importButton_);
+    auto* syncButton = new QToolButton(toolbar);
     syncButton->setObjectName(QStringLiteral("syncSection"));
-    syncButton->setCursor(Qt::PointingHandCursor);
-    syncButton->setFocusPolicy(Qt::NoFocus);
-    // A section entry, drawn like the other text actions in the chrome, not a
-    // boxed button between the round icons.
-    syncButton->setStyleSheet(QStringLiteral(
-        "QPushButton { color: #2672c8; background: transparent; border: none;"
-        " padding: 0 10px; min-height: 32px; max-height: 32px;"
-        " font: 600 13px \"Segoe UI\"; }"
-        "QPushButton:hover { color: #5aa6f0; background: rgba(255, 255, 255, 18);"
-        " border-radius: 16px; }"));
-    syncButton->setToolTip(QStringLiteral("Encrypted sync: sign in to your account, pick a vault, "
-                                         "and let it sync lazily in both directions"));
-    connect(syncButton, &QPushButton::clicked, this, &MainWindow::openSync);
-    commands->addWidget(syncButton);
-    pluginMusicButton_ = new QPushButton(QStringLiteral("Music"), toolbar);
+    syncButton->setText(QStringLiteral("Sync"));
+    syncButton->setToolTip(QStringLiteral("Sync this vault with your account"));
+    connect(syncButton, &QToolButton::clicked, this, &MainWindow::openSync);
+    pluginMusicButton_ = new QToolButton(toolbar);
+    pluginMusicButton_->setText(QStringLiteral("Music"));
     pluginMusicButton_->setObjectName(QStringLiteral("musicSection"));
-    pluginMusicButton_->setStyleSheet(syncButton->styleSheet());
-    pluginMusicButton_->setCursor(Qt::PointingHandCursor);
     pluginMusicButton_->setToolTip(QStringLiteral("Your music library"));
-    bool musicEnabled = false;
-    for (const auto& manifest : pluginHost_->manifests()) musicEnabled |= manifest.protocol=="monochrome-tracks-v1" && pluginHost_->enabled(manifest.id);
-    // The music page lists the vault's own audio, so it is always worth an entry;
-    // provider search stays reachable from the page and from Settings.
-    Q_UNUSED(musicEnabled);
-    pluginMusicButton_->setVisible(true);
-    connect(pluginMusicButton_, &QPushButton::clicked, this, [this] { openMusicLibrary(); });
-    commands->addWidget(pluginMusicButton_);
-    extensionToolsButton_ = new QPushButton(QStringLiteral("Tools"), toolbar);
+    connect(pluginMusicButton_, &QToolButton::clicked, this, &MainWindow::openMusicLibrary);
+    extensionToolsButton_ = makeIconButton(toolbar, QStringLiteral("arke/bolt"), QStringLiteral("Tools"), false);
     extensionToolsButton_->setObjectName(QStringLiteral("toolsSection"));
-    extensionToolsButton_->setStyleSheet(syncButton->styleSheet());
-    extensionToolsButton_->setCursor(Qt::PointingHandCursor);
     bool toolsEnabled = false;
-    for(const auto& manifest:pluginHost_->manifests()) toolsEnabled |= manifest.protocol=="megavault-actions-v1" && pluginHost_->enabled(manifest.id);
+    for (const auto& manifest : pluginHost_->manifests())
+        toolsEnabled |= manifest.protocol == "megavault-actions-v1" && pluginHost_->enabled(manifest.id);
     extensionToolsButton_->setVisible(toolsEnabled);
-    connect(extensionToolsButton_,&QPushButton::clicked,this,[this]{openExtensionTools();});
-    commands->addWidget(extensionToolsButton_);
-    commands->addWidget(settingsButton_);
-    commands->addWidget(lockButton);
+    connect(extensionToolsButton_, &QPushButton::clicked, this, [this] { openExtensionTools(); });
     toolbarLayout->addLayout(titleRow);
 
     searchEdit_->setPlaceholderText(QStringLiteral("Search names or tags"));
@@ -2833,11 +2893,11 @@ QWidget* MainWindow::buildUnlockedPage() {
     auto* detailsMode = new QPushButton(modeHost);
     auto* iconsMode = new QPushButton(modeHost);
     auto* listMode = new QPushButton(modeHost);
-    icons::apply(detailsMode, QStringLiteral("rows-3"));
+    icons::apply(detailsMode, QStringLiteral("arke/view-columns"));
     detailsMode->setToolTip(QStringLiteral("Details"));
-    icons::apply(iconsMode, QStringLiteral("layout-grid"));
+    icons::apply(iconsMode, QStringLiteral("arke/view-grid"));
     iconsMode->setToolTip(QStringLiteral("Icons"));
-    icons::apply(listMode, QStringLiteral("list"));
+    icons::apply(listMode, QStringLiteral("arke/view-list"));
     listMode->setToolTip(QStringLiteral("List"));
     viewModeGroup_ = new QButtonGroup(toolbar);
     viewModeGroup_->setExclusive(true);
@@ -2960,7 +3020,9 @@ QWidget* MainWindow::buildUnlockedPage() {
     // Explorer-style folder pane. It sits beside both gallery views and is laid
     // out by layoutLibraryChrome, because the library page uses floating bars
     // instead of a layout. Its width collapses to a thin strip.
-    folderPane_ = new QWidget(page);
+    auto* pane = new FrostedBar(FrostedBar::Band::Sidebar, page);
+    pane->setRefreshInterval(180);
+    folderPane_ = pane;
     folderPane_->setObjectName(QStringLiteral("folderPane"));
     // Plain QWidget needs this for the stylesheet background and divider to paint.
     folderPane_->setAttribute(Qt::WA_StyledBackground, true);
@@ -2987,15 +3049,12 @@ QWidget* MainWindow::buildUnlockedPage() {
     folderPaneLabel_ = new QLabel(QStringLiteral("Folders"), folderPane_);
     folderPaneLabel_->setObjectName(QStringLiteral("folderPaneTitle"));
     folderPaneToggle_ = new QPushButton(folderPane_);
-    // The glyph is set from the collapsed state elsewhere; start collapsed-to-open.
-    icons::apply(folderPaneToggle_, QStringLiteral("chevron-left"));
     folderPaneToggle_->setIconSize(QSize(14, 14));
     folderPaneToggle_->setObjectName(QStringLiteral("folderPaneToggle"));
     folderPaneToggle_->setAccessibleName(QStringLiteral("Collapse the folder pane"));
     folderPaneToggle_->setToolTip(QStringLiteral("Collapse the folder pane"));
     folderPaneToggle_->setFixedSize(22, 22);
-    // icons::apply re-tints on a theme change, so the chevron follows both themes.
-    icons::apply(folderPaneToggle_, QStringLiteral("chevron-left"));
+    folderPaneToggle_->setIcon(icons::lucide(QStringLiteral("chevron-left")));
     folderPaneToggle_->setFocusPolicy(Qt::NoFocus);
     folderPaneToggle_->setCursor(Qt::PointingHandCursor);
     paneHeader->addWidget(folderPaneLabel_, 1);
@@ -3078,7 +3137,7 @@ QWidget* MainWindow::buildUnlockedPage() {
     statusCountLabel_ = new QLabel(statusBar);
     statusCountLabel_->setStyleSheet(QStringLiteral("color: rgba(255, 255, 255, 180);"));
     transfersButton_ = new QPushButton(QStringLiteral("Transfers"), statusBar);
-    icons::withText(transfersButton_, QStringLiteral("arrow-up-down"));
+    icons::withText(transfersButton_, QStringLiteral("arke/refresh"));
     transfersButton_->setFlat(true);
     transfersButton_->setCursor(Qt::PointingHandCursor);
     transfersButton_->setStyleSheet(QStringLiteral(
@@ -3099,7 +3158,7 @@ QWidget* MainWindow::buildUnlockedPage() {
     emptyState_->setWordWrap(true);
     emptyState_->setAttribute(Qt::WA_TransparentForMouseEvents);
     emptyState_->setStyleSheet(QStringLiteral(
-        "color: #8e8e93; font-size: 15px; background: transparent;"));
+        "color: #aeaeb2; font: 14px \"Segoe UI\"; background: transparent;"));
     emptyState_->hide();
     statusLayout->addWidget(unlockedLocation_);
     statusLayout->addStretch(1);
@@ -3112,14 +3171,14 @@ QWidget* MainWindow::buildUnlockedPage() {
     connect(updateButton_, &QPushButton::clicked, this, [this] { beginUpdateInstall(); });
     connect(importButton_, &QPushButton::clicked, this, [this] {
         CommandPopup menu(this);
-        menu.addCommand(QStringLiteral("Import files…"), 1);
-        menu.addCommand(QStringLiteral("Import folder…"), 2);
-        menu.addCommand(QStringLiteral("New note"), 3);
-        menu.addCommand(QStringLiteral("New record"), 4);
-        menu.addCommand(QStringLiteral("New from template…"), 5);
-        menu.addCommand(QStringLiteral("New folder"), 6);
-        menu.addCommand(QStringLiteral("Import package…"), 7);
-        menu.addCommand(QStringLiteral("Export package…"), 8);
+        icons::apply(menu.addCommand(QStringLiteral("Import files…"), 1), QStringLiteral("arke/open"));
+        icons::apply(menu.addCommand(QStringLiteral("Import folder…"), 2), QStringLiteral("arke/folder"));
+        icons::apply(menu.addCommand(QStringLiteral("New note"), 3), QStringLiteral("arke/rename"));
+        icons::apply(menu.addCommand(QStringLiteral("New record"), 4), QStringLiteral("arke/copy"));
+        icons::apply(menu.addCommand(QStringLiteral("New from template…"), 5), QStringLiteral("arke/bolt"));
+        icons::apply(menu.addCommand(QStringLiteral("New folder"), 6), QStringLiteral("arke/folder-plus"));
+        icons::apply(menu.addCommand(QStringLiteral("Import package…"), 7), QStringLiteral("arke/update"));
+        icons::apply(menu.addCommand(QStringLiteral("Export package…"), 8), QStringLiteral("arke/external"));
         const QPoint origin = importButton_->mapToGlobal(QPoint(0, importButton_->height()));
         if (menu.empty()) { return; }
         placePopup(&menu, origin);
@@ -3152,7 +3211,7 @@ QWidget* MainWindow::buildUnlockedPage() {
             break;
         }
     });
-    connect(shareButton_, &QPushButton::clicked, this, [this] { openShare(); });
+    connect(shareButton_, &QToolButton::clicked, this, [this] { openShare(); });
     connect(settingsButton_, &QPushButton::clicked, this, [this] { openSettings(); });
     connect(viewModeCombo_, qOverload<int>(&QComboBox::currentIndexChanged),
         this, [this](const int index) { setViewMode(index); });
@@ -3251,7 +3310,7 @@ QWidget* MainWindow::buildUnlockedPage() {
         sortKey_ = 0;
     }
     galleryPreview_ = new GalleryPreview(detailsTree_, iconList_, galleryStack_, page);
-    explorer_ = new LibraryExplorer(*this, page, galleryPreview_, QIcon(folderPixmap()), libraryTitle, modeHost, appMark, commandHost);
+    explorer_ = new LibraryExplorer(*this, page, galleryPreview_, QIcon(folderPixmap()), libraryTitle, modeHost, appMark, syncButton, lockButton);
     rebuildBreadcrumb();
     updateSortButton();
     const int saved_view = settings.value(QStringLiteral("gallery/viewMode"), explorer_->isEnabled() ? 0 : 1).toInt();
@@ -3286,16 +3345,16 @@ void MainWindow::layoutLibraryChrome() {
     const int bottomHeight = std::max(libraryBottom_->sizeHint().height(), 28);
     const bool details = galleryStack_->currentWidget() == detailsTree_;
     const bool paneVisible = folderPane_ != nullptr && folderPane_->isVisibleTo(page);
-    const int paneWidth = paneVisible ? (folderPaneCollapsed_ ? 34 : 208) : 0;
+    const bool sidebar = explorer_ && explorer_->isEnabled();
+    const int paneWidth = paneVisible ? (sidebar ? (folderPaneCollapsed_ ? 48 : 224)
+                                                  : (folderPaneCollapsed_ ? 34 : 208)) : 0;
     const int rightWidth = explorer_ ? explorer_->arrange(paneWidth, topHeight, bottomHeight) : 0;
     const int galleryWidth = std::max(0, page->width() - paneWidth - rightWidth);
     if (paneVisible) {
-        // Keep the pane off the window border: flush at x=0 clipped the
-        // "Folders" header and let its labels paint over the window edge.
-        const int paneInset = folderPaneCollapsed_ ? 4 : 8;
-        folderPane_->setGeometry(paneInset, topHeight,
-            std::max(0, paneWidth - paneInset),
-            std::max(0, page->height() - topHeight - bottomHeight));
+        const int paneInset = sidebar ? 0 : (folderPaneCollapsed_ ? 4 : 8);
+        const int start = sidebar && explorerCaption_ ? explorerCaption_->height() : topHeight;
+        folderPane_->setGeometry(paneInset, start, std::max(0, paneWidth - paneInset),
+            std::max(0, page->height() - start - bottomHeight));
     }
     if (details) {
         libraryTop_->setGeometry(0, 0, page->width(), topHeight);
@@ -3309,6 +3368,7 @@ void MainWindow::layoutLibraryChrome() {
         galleryStack_->lower();
     }
     libraryTop_->raise();
+    if (sidebar && paneVisible) folderPane_->raise();
     libraryBottom_->raise();
     if (emptyState_ != nullptr && emptyState_->isVisible() && galleryStack_ != nullptr) {
         const QRect area = galleryStack_->geometry();
@@ -3322,6 +3382,7 @@ void MainWindow::layoutLibraryChrome() {
             details ? 0 : topHeight, details ? 0 : bottomHeight);
     }
     auto* area = qobject_cast<QAbstractScrollArea*>(galleryStack_->currentWidget());
+    static_cast<FrostedBar*>(folderPane_)->follow(sidebar && paneVisible ? area : nullptr);
     libraryTop_->follow(area);
     libraryBottom_->follow(area);
     // Row buttons sit over rows, so they follow every layout change.
@@ -4030,14 +4091,14 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
         return;
     }
     if (!on_item || kind == 2) {
-        menu.row(QStringLiteral("New folder"), 1, QStringLiteral("folder-plus"));
+        menu.row(QStringLiteral("New folder"), 1, QStringLiteral("arke/folder-plus"));
         menu.row(QStringLiteral("New note"), 2, QStringLiteral("square-pen"));
-        menu.row(QStringLiteral("New record"), 3, QStringLiteral("plus"));
-        menu.row(QStringLiteral("New from template…"), 4, QStringLiteral("copy"));
+        menu.row(QStringLiteral("New record"), 3, QStringLiteral("arke/plus"));
+        menu.row(QStringLiteral("New from template…"), 4, QStringLiteral("arke/copy"));
         menu.divider();
         menu.row(QStringLiteral("Import package…"), 5, QStringLiteral("download"));
         if (!cutItems_.empty()) {
-            menu.row(QStringLiteral("Paste"), 6, QStringLiteral("copy"), QStringLiteral("Ctrl+V"));
+            menu.row(QStringLiteral("Paste"), 6, QStringLiteral("arke/copy"), QStringLiteral("Ctrl+V"));
         }
         switch (menu.execAt(global_position)) {
         case 1:
@@ -4065,17 +4126,17 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
     }
     if (kind == 1) {
         const qlonglong folder_id = -role;
-        menu.quick(QStringLiteral("Cut"), 6, QStringLiteral("arrow-right"), QStringLiteral("Ctrl+X"));
+        menu.quick(QStringLiteral("Cut"), 6, QStringLiteral("arke/cut"), QStringLiteral("Ctrl+X"));
         if (!cutItems_.empty()) {
-            menu.quick(QStringLiteral("Paste"), 7, QStringLiteral("copy"), QStringLiteral("Ctrl+V"));
+            menu.quick(QStringLiteral("Paste"), 7, QStringLiteral("arke/copy"), QStringLiteral("Ctrl+V"));
         }
-        menu.quick(QStringLiteral("Rename"), 2, QStringLiteral("pencil"), QStringLiteral("F2"));
-        menu.quick(QStringLiteral("Remove"), 4, QStringLiteral("trash"), QStringLiteral("Del"), true);
+        menu.quick(QStringLiteral("Rename"), 2, QStringLiteral("arke/rename"), QStringLiteral("F2"));
+        menu.quick(QStringLiteral("Remove"), 4, QStringLiteral("arke/trash"), QStringLiteral("Del"), true);
         menu.divider();
-        menu.row(QStringLiteral("Open"), 1, QStringLiteral("folder-open"), QStringLiteral("Enter"));
-        menu.row(QStringLiteral("Move to…"), 3, QStringLiteral("folder"));
+        menu.row(QStringLiteral("Open"), 1, QStringLiteral("arke/open"), QStringLiteral("Enter"));
+        menu.row(QStringLiteral("Move to…"), 3, QStringLiteral("arke/folder"));
         menu.divider();
-        menu.row(QStringLiteral("Export as package…"), 5, QStringLiteral("external-link"));
+        menu.row(QStringLiteral("Export as package…"), 5, QStringLiteral("arke/external"));
         switch (menu.execAt(global_position)) {
         case 1:
             openFolder(folder_id);
@@ -4115,25 +4176,25 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
         ? QStringLiteral(" %1 items").arg(count)
         : QString();
 
-    menu.quick(QStringLiteral("Cut"), 8, QStringLiteral("arrow-right"), QStringLiteral("Ctrl+X"));
+    menu.quick(QStringLiteral("Cut"), 8, QStringLiteral("arke/cut"), QStringLiteral("Ctrl+X"));
     if (!cutItems_.empty()) {
-        menu.quick(QStringLiteral("Paste"), 9, QStringLiteral("copy"), QStringLiteral("Ctrl+V"));
+        menu.quick(QStringLiteral("Paste"), 9, QStringLiteral("arke/copy"), QStringLiteral("Ctrl+V"));
     }
     if (count == 1) {
-        menu.quick(QStringLiteral("Rename"), 3, QStringLiteral("pencil"), QStringLiteral("F2"));
+        menu.quick(QStringLiteral("Rename"), 3, QStringLiteral("arke/rename"), QStringLiteral("F2"));
     }
-    menu.quick(QStringLiteral("Remove") + countText, 6, QStringLiteral("trash"), QStringLiteral("Del"), true);
+    menu.quick(QStringLiteral("Remove") + countText, 6, QStringLiteral("arke/trash"), QStringLiteral("Del"), true);
     menu.divider();
-    menu.row(QStringLiteral("Open"), 1, QStringLiteral("folder-open"), QStringLiteral("Enter"));
+    menu.row(QStringLiteral("Open"), 1, QStringLiteral("arke/open"), QStringLiteral("Enter"));
     menu.row(count > 1 ? QStringLiteral("Edit tags") : QStringLiteral("Edit tags…"),
-             2, QStringLiteral("bookmark-plus"));
+             2, QStringLiteral("arke/tag"));
     menu.divider();
     menu.row(count > 1 ? QStringLiteral("Move") + countText + QStringLiteral("…")
-                       : QStringLiteral("Move to…"), 4, QStringLiteral("folder"));
+                       : QStringLiteral("Move to…"), 4, QStringLiteral("arke/folder"));
     menu.row(count > 1 ? QStringLiteral("Restore") + countText
-                       : QStringLiteral("Restore to folder…"), 5, QStringLiteral("undo-2"));
+                       : QStringLiteral("Restore to folder…"), 5, QStringLiteral("arke/undo"));
     menu.divider();
-    menu.row(QStringLiteral("Export as package…"), 7, QStringLiteral("external-link"));
+    menu.row(QStringLiteral("Export as package…"), 7, QStringLiteral("arke/external"));
     switch (menu.execAt(global_position)) {
     case 1:
         beginPlayback(video_id);
@@ -5339,7 +5400,10 @@ void MainWindow::openSettings() {
         });
         connect(page, &SettingsDialog::appearanceChanged, this, [this] {
             setThemeMode(savedThemeMode());
-            if (explorer_) explorer_->applyColors();
+            if (explorer_) {
+                explorer_->reloadLayout();
+                explorer_->applyColors();
+            }
             update();
         });
         connect(page, &SettingsDialog::updateCheckRequested, this, [this] { beginUpdateCheck(true); });
@@ -6571,7 +6635,9 @@ void MainWindow::rebuildFolderTree() {
             open = hit;
         }
     }
-    const QBrush mark(QColor(38, 114, 200, 70));
+    QColor selectedColor = accentColor();
+    selectedColor.setAlpha(70);
+    const QBrush mark(selectedColor);
     for (auto* item : {root, open}) {
         if (item != nullptr && item->data(0, Qt::UserRole).toLongLong() == currentFolderId_) {
             item->setBackground(0, mark);
@@ -6596,8 +6662,8 @@ void MainWindow::setFolderPaneCollapsed(const bool collapsed) {
         folderPaneLabel_->setVisible(!collapsed);
     }
     if (folderPaneToggle_ != nullptr) {
-        icons::apply(folderPaneToggle_,
-            collapsed ? QStringLiteral("chevron-right") : QStringLiteral("chevron-left"));
+        folderPaneToggle_->setIcon(icons::lucide(
+            collapsed ? QStringLiteral("chevron-right") : QStringLiteral("chevron-left")));
         folderPaneToggle_->setToolTip(collapsed
             ? QStringLiteral("Show the folder pane")
             : QStringLiteral("Collapse the folder pane"));
@@ -6875,7 +6941,8 @@ void MainWindow::rebuildBreadcrumb() {
         crumbLayout_->addWidget(more);
     }
     for (int index = count - 1; index >= 0; --index) {
-        auto* slash = new QLabel(compact ? QStringLiteral("›") : QStringLiteral("/"), crumbHost_);
+        auto* slash = new QLabel(compact ? QString() : QStringLiteral("/"), crumbHost_);
+        if (compact) slash->setPixmap(icons::lucide(QStringLiteral("arke/chevron-right"), icons::Tone::Quiet).pixmap(14,14));
         slash->setStyleSheet(QStringLiteral("color: #8e8e93; background: transparent;"));
         crumbLayout_->addWidget(slash);
         addButton(chain[static_cast<std::size_t>(index)].second,
@@ -6976,7 +7043,7 @@ void MainWindow::beginRemoveFolder(const std::int64_t folder_id) {
     box.setTitle(QStringLiteral("Remove folder"));
     box.setMessage(QStringLiteral("Remove \"%1\"?\n\n%2").arg(name, inside > 0
         ? QStringLiteral("Delete %1 file(s) inside this folder? This cannot be undone.").arg(inside)
-        : QStringLiteral("This folder is empty.")));
+        : QStringLiteral("This folder is empty\nDrop files here or use + to add something.")));
     box.addButton(QStringLiteral("Cancel"), 0, false, QStringLiteral("x"));
     box.addButton(inside > 0 ? QStringLiteral("Delete") : QStringLiteral("Remove folder"), 1, true);
     if (box.run() != 1) {
@@ -7529,8 +7596,8 @@ void MainWindow::recountLibrary() {
     if (emptyState_ != nullptr) {
         if (items == 0) {
             emptyState_->setText(currentFolderId_ == 0
-                ? QStringLiteral("Nothing here yet.\nImport files, or drop them on the library.")
-                : QStringLiteral("This folder is empty."));
+                ? QStringLiteral("Your vault is empty\nDrop files here or choose + to import.")
+                : QStringLiteral("This folder is empty\nDrop files here or use + to add something."));
             emptyState_->show();
             layoutLibraryChrome();
         } else {
@@ -8407,12 +8474,12 @@ void MainWindow::refreshGallery() {
         if (emptyState_ != nullptr) {
             if (libraryEmpty) {
                 if (!tagFilterNames_.isEmpty() || !searchText_.isEmpty()) {
-                    emptyState_->setText(QStringLiteral("Nothing matches this search."));
+                    emptyState_->setText(QStringLiteral("No matches\nTry a different name or clear the tag filter."));
                 } else if (openId == 0) {
                     emptyState_->setText(QStringLiteral(
-                        "Nothing here yet.\nImport files, or drop them on the library."));
+                        "Your vault is empty\nDrop files here or choose + to import."));
                 } else {
-                    emptyState_->setText(QStringLiteral("This folder is empty."));
+                    emptyState_->setText(QStringLiteral("This folder is empty\nDrop files here or use + to add something."));
                 }
                 emptyState_->show();
                 layoutLibraryChrome();
@@ -9068,6 +9135,10 @@ void MainWindow::finishChangePassword() {
 void MainWindow::setBusy(const bool busy) {
     createButton_->setEnabled(!busy);
     unlockButton_->setEnabled(!busy);
+    unlockButton_->setText(busy && pages_->currentWidget() == loginPage_
+        ? QStringLiteral("Unlocking…") : QStringLiteral("Unlock vault"));
+    createButton_->setText(busy && pages_->currentWidget() == setupPage_
+        ? QStringLiteral("Creating…") : QStringLiteral("Create vault"));
     setupPage_->setEnabled(!busy);
     loginPage_->setEnabled(!busy);
     if (busy) {
@@ -9082,6 +9153,7 @@ void MainWindow::showSetup() {
     fadeStack(pages_, setupPage_);
     setupPassword_->clear();
     setupConfirmation_->clear();
+    loginPassword_->clear();
     setupLocation_->setFocus();
 }
 
@@ -9103,6 +9175,8 @@ void MainWindow::showLogin(const std::filesystem::path& path) {
                 "to wipe them and stop sharing.").arg(who));
         }
     }
+    setupPassword_->clear();
+    setupConfirmation_->clear();
     fadeStack(pages_, loginPage_);
     loginPassword_->clear();
     loginPassword_->setFocus();
@@ -9166,6 +9240,7 @@ void MainWindow::ensureShareServer() {
                 ? QStringLiteral("Sharing…")
                 : QStringLiteral("Share this vault on Wi-Fi over an encrypted connection. "
                                  "The phone must enter the vault password. Locking this PC does not stop sharing."));
+            shareButton_->setText(sharing ? QStringLiteral("Sharing") : QStringLiteral("Connect"));
             shareButton_->setProperty("sharing", sharing);
             shareButton_->style()->unpolish(shareButton_);
             shareButton_->style()->polish(shareButton_);
@@ -9444,8 +9519,8 @@ void MainWindow::showTransfers() {
         auto* panel = new QFrame(this);
         panel->setObjectName(QStringLiteral("transferPanel"));
         panel->setStyleSheet(QStringLiteral(
-            "QFrame#transferPanel { background: #101014; border: 1px solid #2c2c2e; border-radius: 16px; }"
-            "QFrame#transferPanel QLabel { color: white; background: transparent; }"
+            "QFrame#transferPanel { background: palette(base); border: 1px solid rgba(135,135,145,54); border-radius: 9px; }"
+            "QFrame#transferPanel QLabel { color: palette(text); background: transparent; }"
             "QFrame#transferPanel QPushButton { color: #ff6b6b; background: transparent; border: none; }"
             "QFrame#transferPanel QPushButton#clearDone, QFrame#transferPanel QPushButton#transferClose { color: #2672c8; }"));
         auto* layout = new QVBoxLayout(panel);
@@ -9454,7 +9529,7 @@ void MainWindow::showTransfers() {
         auto* heading = new QLabel(QStringLiteral("Transfers"), panel);
         heading->setStyleSheet(QStringLiteral("font: 600 16px \"Segoe UI\";"));
         auto* close = new QPushButton(QStringLiteral("Close"), panel);
-        icons::withText(close, QStringLiteral("x"));
+        icons::withText(close, QStringLiteral("arke/close"));
         close->setObjectName(QStringLiteral("transferClose"));
         close->setCursor(Qt::PointingHandCursor);
         titleRow->addWidget(heading);
@@ -9577,7 +9652,7 @@ void MainWindow::showTemplateChooser(const QVector<QPair<QString, RecordEntry>>&
     }
     CommandPopup menu(this);
     for (int index = 0; index < choices.size(); ++index) {
-        menu.addCommand(choices.at(index).first, index + 1);
+        icons::apply(menu.addCommand(choices.at(index).first, index + 1), QStringLiteral("arke/copy"));
     }
     const QPoint origin = importButton_->mapToGlobal(QPoint(0, importButton_->height()));
     placePopup(&menu, origin);
@@ -9927,8 +10002,10 @@ void MainWindow::refreshTransfers() {
         delete child;
     }
     if (transfers_.empty()) {
-        auto* empty = new QLabel(QStringLiteral("Nothing moving."), transferHost_);
-        empty->setStyleSheet(QStringLiteral("color: #8e8e93;"));
+        auto* empty = new QLabel(QStringLiteral("No transfers yet. Files you send or receive will appear here."), transferHost_);
+        empty->setWordWrap(true);
+        empty->setAlignment(Qt::AlignCenter);
+        empty->setStyleSheet(QStringLiteral("color: #aeaeb2; padding: 18px;"));
         layout->addWidget(empty);
         layout->addStretch(1);
         return;
@@ -9936,10 +10013,15 @@ void MainWindow::refreshTransfers() {
     for (int index = static_cast<int>(transfers_.size()) - 1; index >= 0; --index) {
         const auto& job = transfers_[static_cast<std::size_t>(index)];
         auto* row = new QWidget(transferHost_);
-        row->setStyleSheet(QStringLiteral("background: #161618; border-radius: 10px;"));
+        row->setObjectName(QStringLiteral("transferEntry"));
+        row->setAttribute(Qt::WA_StyledBackground);
+        row->setStyleSheet(QStringLiteral("QWidget#transferEntry { background: palette(button); border-radius: 7px;"
+            " border:1px solid rgba(135,135,145,35); }"));
         auto* box = new QVBoxLayout(row);
         auto* line = new QHBoxLayout();
         auto* title = new QLabel(job.title, row);
+        title->setTextFormat(Qt::PlainText);
+        title->setWordWrap(true);
         title->setStyleSheet(QStringLiteral("font-weight: 600;"));
         line->addWidget(title, 1);
         const bool alive = job.state == PeerTransfer::Waiting || job.state == PeerTransfer::Running;
@@ -10189,6 +10271,8 @@ void MainWindow::showNotice(const QString& message) {
     if (notice_ == nullptr) {
         notice_ = new QLabel(this);
         notice_->setAlignment(Qt::AlignCenter);
+        notice_->setTextFormat(Qt::PlainText);
+        notice_->setWordWrap(true);
         notice_->setStyleSheet(QStringLiteral(
             "QLabel { background-color: #c62828; color: white; border-radius: 8px;"
             " padding: 8px 14px; font: 600 12px \"Segoe UI\"; }"));
@@ -10218,10 +10302,11 @@ void MainWindow::showNotice(const QString& message) {
             fade->start(QAbstractAnimation::DeleteWhenStopped);
         });
     }
+    notice_->setMaximumWidth(std::max(160, std::min(width() - 48, 560)));
     notice_->setText(message);
     notice_->adjustSize();
     const int boxWidth = std::min(notice_->sizeHint().width(), std::max(160, this->width() - 48));
-    const int boxHeight = std::max(notice_->sizeHint().height(), 32);
+    const int boxHeight = std::max({notice_->sizeHint().height(), notice_->heightForWidth(boxWidth), 32});
     const QPoint end((this->width() - boxWidth) / 2, this->height() - boxHeight - 84);
     notice_->setGeometry(QRect(end + QPoint(0, 16), QSize(boxWidth, boxHeight)));
     notice_->raise();

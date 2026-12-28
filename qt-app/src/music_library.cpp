@@ -79,46 +79,19 @@ QString compactSize(const qint64 bytes) {
     return QStringLiteral("%1 GB").arg(mb / 1024.0, 0, 'f', 1);
 }
 
-// A note, drawn rather than shipped as a bitmap so it follows the palette.
-void paintNote(QPainter& painter, const QRectF& box, const QColor& colour) {
-    painter.save();
-    painter.setRenderHint(QPainter::Antialiasing, true);
-    painter.setPen(Qt::NoPen);
-    painter.setBrush(colour);
-    const qreal headW = box.width() * 0.34;
-    const qreal headH = headW * 0.78;
-    const QPointF head(box.left() + headW * 0.55, box.bottom() - headH * 0.6);
-    painter.drawEllipse(QRectF(head.x() - headW / 2.0, head.y() - headH / 2.0, headW, headH));
-    const qreal stemX = head.x() + headW * 0.42;
-    painter.setPen(QPen(colour, std::max(1.4, box.width() * 0.085), Qt::SolidLine, Qt::RoundCap));
-    painter.drawLine(QPointF(stemX, head.y() - headH * 0.2),
-        QPointF(stemX, box.top() + box.height() * 0.12));
-    QPainterPath flag;
-    flag.moveTo(stemX, box.top() + box.height() * 0.12);
-    flag.cubicTo(stemX + box.width() * 0.30, box.top() + box.height() * 0.18,
-        stemX + box.width() * 0.30, box.top() + box.height() * 0.38,
-        stemX + box.width() * 0.08, box.top() + box.height() * 0.42);
-    painter.setBrush(Qt::NoBrush);
-    painter.setPen(QPen(colour, std::max(1.4, box.width() * 0.085), Qt::SolidLine,
-        Qt::RoundCap, Qt::RoundJoin));
-    painter.drawPath(flag);
-    painter.restore();
-}
-
-// One row: cover tile, title, "artist · size", and a play affordance on hover.
 class TrackRowDelegate final : public QStyledItemDelegate {
 public:
     using QStyledItemDelegate::QStyledItemDelegate;
 
     QSize sizeHint(const QStyleOptionViewItem&, const QModelIndex&) const override {
-        return QSize(0, 60);
+        return QSize(0, 54);
     }
 
     void paint(QPainter* painter, const QStyleOptionViewItem& option,
         const QModelIndex& index) const override {
         painter->save();
         painter->setRenderHint(QPainter::Antialiasing, true);
-        const QRect row = option.rect.adjusted(2, 2, -2, -2);
+        const QRect row = option.rect.adjusted(10, 2, -10, -2);
         const QPalette& palette = option.palette;
         const bool selected = option.state.testFlag(QStyle::State_Selected);
         const bool hovered = option.state.testFlag(QStyle::State_MouseOver);
@@ -126,58 +99,53 @@ public:
             QColor fill = isDarkTheme() ? QColor(255, 255, 255, 22) : QColor(0, 0, 0, 16);
             if (selected) {
                 fill = palette.color(QPalette::Highlight);
-                fill.setAlpha(70);
+                fill.setAlpha(isDarkTheme() ? 51 : 31);
             }
             painter->setPen(Qt::NoPen);
             painter->setBrush(fill);
-            painter->drawRoundedRect(row, 12, 12);
+            painter->drawRoundedRect(row, 8, 8);
         }
 
-        const QRectF tile(row.left() + 8, row.center().y() - 21.0, 42, 42);
+        const QRectF tile(row.left() + 8, row.center().y() - 18.0, 36, 36);
         const auto cover = index.data(Qt::DecorationRole).value<QIcon>();
         if (!cover.isNull() && !cover.pixmap(42, 42).isNull()) {
             // Album art when the vault has a decrypted picture for this item;
             // the drawn note stays as the fallback cover.
             QPainterPath clip;
-            clip.addRoundedRect(tile, 10, 10);
+            clip.addRoundedRect(tile, 6, 6);
             painter->save();
             painter->setClipPath(clip);
             painter->drawPixmap(tile.toRect(), cover.pixmap(tile.size().toSize()));
             painter->restore();
         } else {
-            QColor tint = palette.color(QPalette::Highlight);
-            tint.setAlpha(isDarkTheme() ? 46 : 34);
-            painter->setPen(Qt::NoPen);
-            painter->setBrush(tint);
-            painter->drawRoundedRect(tile, 12, 12);
-            paintNote(*painter, tile.adjusted(9, 9, -9, -9), palette.color(QPalette::WindowText));
+            static const QIcon music(QStringLiteral(":/arke/place-music.png"));
+            music.paint(painter, tile.toRect());
         }
 
         const QString title = index.data(Qt::UserRole + 1).toString();
         const QString detail = index.data(Qt::UserRole + 2).toString();
         const int textLeft = static_cast<int>(tile.right()) + 14;
         const int textWidth = std::max(40, row.right() - textLeft - 16);
-        QFont titleFont(QStringLiteral("Segoe UI"));
-        titleFont.setPixelSize(14);
-        titleFont.setWeight(QFont::DemiBold);
+        QFont titleFont(option.font);
+        titleFont.setPixelSize(13);
+        titleFont.setWeight(selected ? QFont::DemiBold : QFont::Normal);
         painter->setFont(titleFont);
-        painter->setPen(selected ? palette.color(QPalette::HighlightedText)
-                                 : palette.color(QPalette::WindowText));
-        painter->drawText(QRect(textLeft, row.top() + 10, textWidth, 20),
+        painter->setPen(palette.color(QPalette::WindowText));
+        painter->drawText(QRect(textLeft, row.top() + 6, textWidth, 20),
             Qt::AlignLeft | Qt::AlignVCenter,
             painter->fontMetrics().elidedText(title, Qt::ElideRight, textWidth));
 
-        QFont detailFont(QStringLiteral("Segoe UI"));
+        QFont detailFont(option.font);
         detailFont.setPixelSize(11);
         painter->setFont(detailFont);
         painter->setPen(palette.color(QPalette::PlaceholderText));
-        painter->drawText(QRect(textLeft, row.top() + 31, textWidth, 18),
+        painter->drawText(QRect(textLeft, row.top() + 26, textWidth, 18),
             Qt::AlignLeft | Qt::AlignVCenter,
             painter->fontMetrics().elidedText(detail, Qt::ElideRight, textWidth));
         if (option.state.testFlag(QStyle::State_HasFocus)) {
-            painter->setPen(QPen(palette.color(QPalette::Highlight), 1.5, Qt::DashLine));
+            painter->setPen(QPen(palette.color(QPalette::Highlight), 1.0, Qt::SolidLine));
             painter->setBrush(Qt::NoBrush);
-            painter->drawRoundedRect(row.adjusted(1, 1, -1, -1), 10, 10);
+            painter->drawRoundedRect(row.adjusted(1, 1, -1, -1), 8, 8);
         }
         painter->restore();
     }
@@ -214,13 +182,13 @@ MusicLibraryPage::MusicLibraryPage(QWidget* parent) : QWidget(parent) {
     headerLayout->setContentsMargins(16, 12, 16, 12);
     headerLayout->setSpacing(12);
     auto* back = new QPushButton(QStringLiteral("Library"), header);
-    icons::withText(back, QStringLiteral("arrow-left"));
+    icons::apply(back, QStringLiteral("arke/arrow-left"));
     back->setProperty("quiet", true);
     back->setCursor(Qt::PointingHandCursor);
 
     auto* title = new QLabel(QStringLiteral("Music"), header);
-    QFont titleFont(QStringLiteral("Segoe UI"));
-    titleFont.setPointSize(17);
+    QFont titleFont(title->font());
+    titleFont.setPixelSize(17);
     titleFont.setBold(true);
     title->setFont(titleFont);
     count_ = new QLabel(header);
@@ -230,7 +198,8 @@ MusicLibraryPage::MusicLibraryPage(QWidget* parent) : QWidget(parent) {
     search_->setPlaceholderText(QStringLiteral("Search your music"));
     search_->setClearButtonEnabled(true);
     search_->setMinimumWidth(100);
-    search_->setMaximumWidth(480);
+    search_->setMaximumWidth(560);
+    search_->addAction(QIcon(QStringLiteral(":/arke/search.png")), QLineEdit::LeadingPosition);
     section_ = new QComboBox(header);
     section_->setObjectName(QStringLiteral("musicSectionSelect"));
     section_->addItem(QStringLiteral("Songs"));
@@ -247,11 +216,7 @@ MusicLibraryPage::MusicLibraryPage(QWidget* parent) : QWidget(parent) {
     group_->hide();
 
     playAll_ = new QPushButton(QStringLiteral("Play all"), header);
-    playAll_->setStyleSheet(QStringLiteral(
-        "QPushButton { color: palette(highlight); background: transparent; border: none;"
-        " padding: 4px 10px; font-weight: 600; }"
-        "QPushButton:hover { color: palette(highlight); background: palette(alternate-base);"
-        " border-radius: 12px; }"));
+    playAll_->setProperty("primary", true);
     playAll_->setCursor(Qt::PointingHandCursor);
 
     headerLayout->addWidget(back);
@@ -266,14 +231,10 @@ MusicLibraryPage::MusicLibraryPage(QWidget* parent) : QWidget(parent) {
     auto* filterLayout = new QHBoxLayout(filters);
     filterLayout->setContentsMargins(16, 8, 16, 8);
     playlistBack_ = new QPushButton(QStringLiteral("Playlists"), filters);
-    icons::withText(playlistBack_, QStringLiteral("arrow-left"));
+    icons::apply(playlistBack_, QStringLiteral("arke/arrow-left"));
     playlistBack_->setObjectName(QStringLiteral("musicPlaylistBack"));
     playlistBack_->setCursor(Qt::PointingHandCursor);
 
-    playlistBack_->setStyleSheet(QStringLiteral(
-        "QPushButton { color: palette(highlight); background: transparent; border: none;"
-        " padding: 4px 8px; font-weight: 600; }"
-        "QPushButton:hover { background: palette(alternate-base); border-radius: 12px; }"));
     playlistBack_->hide();
     connect(playlistBack_, &QPushButton::clicked, this, [this] {
         openPlaylistId_ = 0;
@@ -293,16 +254,16 @@ MusicLibraryPage::MusicLibraryPage(QWidget* parent) : QWidget(parent) {
         auto* result = new QPushButton(text, actions);
         result->setObjectName(name);
         result->setCursor(Qt::PointingHandCursor);
-        icons::withText(result, icon);
+        icons::apply(result, icon);
         return result;
     };
-    newPlaylist_ = button(QStringLiteral("New playlist"), QStringLiteral("musicNewPlaylist"), QStringLiteral("plus"));
-    openPlaylist_ = button(QStringLiteral("Open"), QStringLiteral("musicOpenPlaylist"), QStringLiteral("folder-open"));
-    renamePlaylist_ = button(QStringLiteral("Rename…"), QStringLiteral("musicRenamePlaylist"), QStringLiteral("pencil"));
-    deletePlaylist_ = button(QStringLiteral("Delete playlist…"), QStringLiteral("musicDeletePlaylist"), QStringLiteral("trash"));
-    addTracks_ = button(QStringLiteral("Add tracks…"), QStringLiteral("musicAddTracks"), QStringLiteral("plus"));
+    newPlaylist_ = button(QStringLiteral("New playlist"), QStringLiteral("musicNewPlaylist"), QStringLiteral("arke/plus"));
+    openPlaylist_ = button(QStringLiteral("Open"), QStringLiteral("musicOpenPlaylist"), QStringLiteral("arke/open"));
+    renamePlaylist_ = button(QStringLiteral("Rename…"), QStringLiteral("musicRenamePlaylist"), QStringLiteral("arke/rename"));
+    deletePlaylist_ = button(QStringLiteral("Delete playlist…"), QStringLiteral("musicDeletePlaylist"), QStringLiteral("arke/trash"));
+    addTracks_ = button(QStringLiteral("Add tracks…"), QStringLiteral("musicAddTracks"), QStringLiteral("arke/plus"));
     removeTrack_ = button(QStringLiteral("Remove track"), QStringLiteral("musicRemoveTrack"), QStringLiteral("minus"));
-    moveUp_ = button(QStringLiteral("Move up"), QStringLiteral("musicMoveUp"), QStringLiteral("arrow-up"));
+    moveUp_ = button(QStringLiteral("Move up"), QStringLiteral("musicMoveUp"), QStringLiteral("arke/arrow-up"));
     moveDown_ = button(QStringLiteral("Move down"), QStringLiteral("musicMoveDown"), QStringLiteral("arrow-down"));
     playlistTitle_ = new QLabel(actions);
     playlistTitle_->setTextFormat(Qt::PlainText);
@@ -409,7 +370,7 @@ MusicLibraryPage::MusicLibraryPage(QWidget* parent) : QWidget(parent) {
                 return;
             }
             const auto playlist = *chosenPlaylist;
-            auto* open = menu.addAction(icons::lucide(QStringLiteral("folder-open")), QStringLiteral("Open"));
+            auto* open = menu.addAction(icons::lucide(QStringLiteral("arke/open")), QStringLiteral("Open"));
             auto* rename = menu.addAction(icons::lucide(QStringLiteral("pencil")), QStringLiteral("Rename…"));
             auto* remove = menu.addAction(icons::lucide(QStringLiteral("trash")), QStringLiteral("Delete playlist…"));
             rename->setEnabled(!playlistEditBusy_);
@@ -511,26 +472,20 @@ MusicLibraryPage::MusicLibraryPage(QWidget* parent) : QWidget(parent) {
     });
 
     auto refreshPalette = [this] {
-        const QColor ink = palette().color(QPalette::WindowText);
         const QColor secondary = palette().color(QPalette::PlaceholderText);
-        const QColor hairline = palette().color(QPalette::Midlight);
-        QColor line = hairline;
-        line.setAlpha(isDarkTheme() ? 90 : 150);
         setStyleSheet(QStringLiteral(
-            "QWidget#musicLibraryPage { background: %1; }"
-            "QWidget#musicLibraryHeader { background: %2; border-bottom: 1px solid %3; }"
-            "QLabel { color: %4; background: transparent; }")
-            .arg(palette().color(QPalette::Window).name(),
-                 palette().color(QPalette::Base).name(), line.name(), ink.name()));
+            "QWidget#musicLibraryPage { background: palette(base); }"
+            "QWidget#musicLibraryHeader { background: transparent; border-bottom: 1px solid palette(midlight); }"
+            "QLabel { color: palette(window-text); background: transparent; }"));
         count_->setStyleSheet(QStringLiteral("color: %1; background: transparent;")
             .arg(secondary.name()));
         empty_->setStyleSheet(QStringLiteral("color: %1; font-size: 14px; background: transparent;")
             .arg(secondary.name()));
         search_->setStyleSheet(QStringLiteral(
             "QLineEdit#musicSearchField { color: palette(window-text);"
-            " background: palette(base); border: 1px solid palette(midlight);"
-            " border-radius: 14px; padding: 6px 12px; min-height: 24px; }"
-            "QLineEdit#musicSearchField:focus { border-color: palette(highlight); }"));
+            " background: palette(alternate-base); border: 1px solid transparent;"
+            " border-radius: 8px; padding: 4px 8px; min-height: 22px; }"
+            "QLineEdit#musicSearchField:focus { background: palette(base); border-color: palette(highlight); }"));
         list_->setStyleSheet(QStringLiteral(
             "QListWidget#musicTracks { background: transparent; border: none; outline: none; }"
             "QListWidget#musicTracks::item { border: none; }"));

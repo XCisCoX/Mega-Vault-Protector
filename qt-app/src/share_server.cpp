@@ -1210,11 +1210,11 @@ void ShareServer::showDialog(QWidget* parent) {
     auto* sheet = new QFrame(dialog);
     sheet->setObjectName(QStringLiteral("shareSheet"));
     sheet->setAttribute(Qt::WA_StyledBackground, true);
-    sheet->setFixedWidth(440);
+    sheet->setFixedWidth(452);
     sheet->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     sheet->setStyleSheet(QStringLiteral(
-        "QFrame#shareSheet { background: #121214; border-radius: 18px; }"
-        "QFrame#shareAddress { background: #1c1c1e; border: none; border-radius: 12px; }"
+        "QFrame#shareSheet { background: palette(base); border:1px solid rgba(135,135,145,48); border-radius: 10px; }"
+        "QFrame#shareAddress { background: rgba(135,135,145,22); border: none; border-radius: 6px; }"
         "QFrame#shareSheet QComboBox {"
         "  background: #1c1c1e; color: white; border: none; border-radius: 12px;"
         "  min-height: 36px; padding: 0 12px; }"
@@ -1222,13 +1222,13 @@ void ShareServer::showDialog(QWidget* parent) {
         "  background: #1c1c1e; color: white; selection-background-color: #2672c8; }"
         "QPushButton#shareDone { background: transparent; border: none; color: #2672c8; min-height: 32px; }"
         "QPushButton#shareCopy { background: transparent; border: none; color: #2672c8; min-height: 32px; padding: 0 4px; }"
-        "QPushButton#shareStop { background: #2c1518; border: none; color: #ff6b6b; border-radius: 14px; min-height: 40px; }"));
+        "QPushButton#shareStop { background: #2c1518; border: none; color: #ff6b6b; border-radius: 6px; min-height: 36px; }"));
     auto* layout = new QVBoxLayout(sheet);
     layout->setContentsMargins(22, 16, 22, 18);
     layout->setSpacing(12);
 
     auto* titleRow = new QHBoxLayout();
-    auto* title = new QLabel(QStringLiteral("Share"), sheet);
+    auto* title = new QLabel(QStringLiteral("Connect a phone"), sheet);
     QFont titleFont(QStringLiteral("Segoe UI"));
     titleFont.setPointSize(16);
     title->setFont(titleFont);
@@ -1237,21 +1237,23 @@ void ShareServer::showDialog(QWidget* parent) {
     icons::withText(done, QStringLiteral("check"));
     done->setObjectName(QStringLiteral("shareDone"));
     done->setCursor(Qt::PointingHandCursor);
-    done->setFocusPolicy(Qt::NoFocus);
+    done->setFocusPolicy(Qt::StrongFocus);
     QFont doneFont(QStringLiteral("Segoe UI"));
     doneFont.setPointSize(11);
     done->setFont(doneFont);
+    auto* phone = new QLabel(sheet);
+    phone->setPixmap(QIcon(QStringLiteral(":/arke/place-phone.png")).pixmap(24,24));
+    titleRow->addWidget(phone);
     titleRow->addWidget(title);
     titleRow->addStretch(1);
     titleRow->addWidget(done);
     layout->addLayout(titleRow);
 
     auto* intro = new QLabel(QStringLiteral(
-        "Scan with Mega Vault Protect on your phone, then enter the vault password. "
+        "Use the same Wi-Fi on both devices. Scan this code in Mega Vault Protect on your phone and enter the vault password. "
         "Or, on the phone, tap + and Swap with PC to trade libraries: you accept here, "
         "then each side sees the other's library as a read-only folder. "
-        "Use the same Wi-Fi. Locking this PC or the phone does not stop sharing. "
-        "Stop sharing is what ends it."), sheet);
+        "Locking either device keeps sharing active. Choose Stop sharing to end the session."), sheet);
     intro->setWordWrap(true);
     QFont bodyFont(QStringLiteral("Segoe UI"));
     bodyFont.setPointSize(10);
@@ -1270,14 +1272,15 @@ void ShareServer::showDialog(QWidget* parent) {
     addressRow->setContentsMargins(14, 0, 10, 0);
     addressRow->setSpacing(8);
     auto* address = new QLabel(addressBar);
-    address->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    address->setTextFormat(Qt::PlainText);
+    address->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
     address->setFont(bodyFont);
     address->setStyleSheet(QStringLiteral("color: white; background: transparent;"));
     auto* copy = new QPushButton(QStringLiteral("Copy"), addressBar);
-    icons::withText(copy, QStringLiteral("copy"));
+    icons::withText(copy, QStringLiteral("arke/copy"));
     copy->setObjectName(QStringLiteral("shareCopy"));
     copy->setCursor(Qt::PointingHandCursor);
-    copy->setFocusPolicy(Qt::NoFocus);
+    copy->setFocusPolicy(Qt::StrongFocus);
     copy->setAutoDefault(false);
     copy->setDefault(false);
     copy->setFont(bodyFont);
@@ -1288,6 +1291,7 @@ void ShareServer::showDialog(QWidget* parent) {
     const QStringList available = hosts();
     auto* hostBox = new QComboBox(sheet);
     hostBox->setFont(bodyFont);
+    hostBox->setAccessibleName(QStringLiteral("Network address to share"));
     if (available.isEmpty()) {
         hostBox->hide();
         code->hide();
@@ -1337,7 +1341,7 @@ void ShareServer::showDialog(QWidget* parent) {
     icons::withText(stop, QStringLiteral("wifi-off"));
     stop->setObjectName(QStringLiteral("shareStop"));
     stop->setCursor(Qt::PointingHandCursor);
-    stop->setFocusPolicy(Qt::NoFocus);
+    stop->setFocusPolicy(Qt::StrongFocus);
     stop->setFont(bodyFont);
     QObject::connect(stop, &QPushButton::clicked, dialog, [this] { this->stop(); });
     layout->addWidget(stop);

@@ -294,11 +294,11 @@ RecordWindow::RecordWindow(QWidget* parent) : QWidget(parent) {
 void RecordWindow::buildInterface() {
     setObjectName(QStringLiteral("recordPage"));
     auto* layout = new QVBoxLayout(this);
-    layout->setContentsMargins(24, 20, 24, 16);
-    layout->setSpacing(12);
+    layout->setContentsMargins(16, 10, 16, 8);
+    layout->setSpacing(8);
 
     auto* header = new QHBoxLayout();
-    header->setSpacing(6);
+    header->setSpacing(4);
 
     auto* titles = new QVBoxLayout();
     titles->setSpacing(1);
@@ -308,18 +308,24 @@ void RecordWindow::buildInterface() {
     countLabel_->setObjectName(QStringLiteral("recordCountLabel"));
     titles->addWidget(fileName_);
     titles->addWidget(countLabel_);
+    fileName_->setTextFormat(Qt::PlainText);
+    fileName_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     header->addLayout(titles, 1);
 
     search_ = new QLineEdit(this);
     search_->setObjectName(QStringLiteral("recordSearch"));
-    search_->setPlaceholderText(QStringLiteral("Search"));
+    search_->setPlaceholderText(QStringLiteral("Find in records"));
+    search_->setAccessibleName(QStringLiteral("Find in records"));
+    search_->addAction(icons::lucide(QStringLiteral("arke/search"), icons::Tone::Quiet),
+        QLineEdit::LeadingPosition);
     search_->setClearButtonEnabled(true);
-    search_->setFixedWidth(190);
-    search_->setToolTip(QStringLiteral("Filter by record name, key or value"));
+    search_->setMinimumWidth(128);
+    search_->setMaximumWidth(228);
+    search_->setToolTip(QStringLiteral("Filter by record name, key or value (Ctrl+F)"));
     header->addWidget(search_);
 
     auto* sortButton = quietIconButton(
-        QStringLiteral("chevrons-up-down"), QStringLiteral("Sort records by title"), this);
+        QStringLiteral("arke/sort"), QStringLiteral("Sort records by title"), this);
     auto* sortMenu = new QMenu(sortButton);
     sortMenu->addAction(QStringLiteral("Sort by title, A to Z"), this,
         [this] { sortEntries(true); });
@@ -330,22 +336,22 @@ void RecordWindow::buildInterface() {
     });
 
     addRecordButton_ = quietIconButton(
-        QStringLiteral("plus"), QStringLiteral("Add a record to this file"), this);
+        QStringLiteral("arke/plus"), QStringLiteral("Add a record to this file"), this);
     revertButton_ = quietIconButton(
-        QStringLiteral("undo-2"), QStringLiteral("Revert unsaved changes"), this);
+        QStringLiteral("arke/undo"), QStringLiteral("Revert unsaved changes"), this);
     saveButton_ = new QPushButton(this);
     saveButton_->setProperty("primary", true);
     saveButton_->setIcon(icons::lucideSolid(QStringLiteral("check"), QColor(0xff, 0xff, 0xff)));
     saveButton_->setIconSize(QSize(16, 16));
     saveButton_->setFixedSize(30, 30);
     saveButton_->setStyleSheet(QStringLiteral(
-        "QPushButton { padding: 0px; border-radius: 15px; min-width: 30px; max-width: 30px;"
+        "QPushButton { padding: 0px; border-radius: 6px; min-width: 30px; max-width: 30px;"
         " min-height: 30px; max-height: 30px; }"));
     saveButton_->setCursor(Qt::PointingHandCursor);
     saveButton_->setFocusPolicy(Qt::TabFocus);
-    saveButton_->setToolTip(QStringLiteral("Save changes"));
+    saveButton_->setToolTip(QStringLiteral("Save changes (Ctrl+S)"));
     saveButton_->setAccessibleName(QStringLiteral("Save changes"));
-    auto* closeButton = quietIconButton(QStringLiteral("x"), QStringLiteral("Close"), this);
+    auto* closeButton = quietIconButton(QStringLiteral("arke/close"), QStringLiteral("Close (Esc)"), this);
     header->addWidget(sortButton);
     header->addWidget(addRecordButton_);
     header->addWidget(revertButton_);
@@ -385,7 +391,7 @@ void RecordWindow::buildInterface() {
     host_ = new QWidget(scroll_);
     hostLayout_ = new QVBoxLayout(host_);
     hostLayout_->setContentsMargins(0, 0, 8, 0);
-    hostLayout_->setSpacing(12);
+    hostLayout_->setSpacing(8);
     scroll_->setWidget(host_);
     layout->addWidget(scroll_, 1);
 
@@ -398,7 +404,12 @@ void RecordWindow::buildInterface() {
     status_ = new QLabel(this);
     status_->setObjectName(QStringLiteral("statusNote"));
     status_->setWordWrap(true);
-    layout->addWidget(status_);
+    auto* footer = new QHBoxLayout();
+    footer->addWidget(status_, 1);
+    auto* keys = new QLabel(QStringLiteral("Ctrl+F  Find     Ctrl+S  Save"), this);
+    keys->setObjectName(QStringLiteral("recordKeys"));
+    footer->addWidget(keys);
+    layout->addLayout(footer);
 
     connect(closeButton, &QPushButton::clicked, this, [this] { requestClose(); });
 
@@ -431,18 +442,19 @@ void RecordWindow::buildInterface() {
 }
 
 void RecordWindow::applyStyle() {
-    const bool dark = palette().color(QPalette::Window).lightness() < 128;
-    const QString strong = dark ? QStringLiteral("#f2f2f7") : QStringLiteral("#1c1c1e");
-    const QString body = dark ? QStringLiteral("#aeaeb2") : QStringLiteral("#3a3a3c");
-    const QString muted = dark ? QStringLiteral("#8e8e93") : QStringLiteral("#78787d");
-    const QString badge = dark ? QStringLiteral("#6c6c74") : QStringLiteral("#9a9aa0");
-    const QString card = dark ? QStringLiteral("#161618") : QStringLiteral("#ffffff");
-    const QString bar = dark ? QStringLiteral("#1c1c22") : QStringLiteral("#f2f2f7");
-    const QString border = dark ? QStringLiteral("rgba(255, 255, 255, 22)")
-                                : QStringLiteral("rgba(0, 0, 0, 20)");
-    const QString quiet = dark ? QStringLiteral("#d1d1d6") : QStringLiteral("#3a3a3c");
-    const QString quietOff = dark ? QStringLiteral("#636366") : QStringLiteral("#b0b0b5");
-    disclosureColor_ = dark ? QStringLiteral("#a8a8b0") : QStringLiteral("#78787d");
+    const auto colors = palette();
+    const QString strong = colors.color(QPalette::WindowText).name();
+    const QString body = colors.color(QPalette::Text).name();
+    const QString muted = colors.color(QPalette::PlaceholderText).name();
+    const QString badge = muted;
+    const QString card = colors.color(QPalette::Base).name();
+    const QString bar = colors.color(QPalette::Button).name();
+    const bool dark = colors.color(QPalette::Window).lightness() < 128;
+    const QString border = dark ? QStringLiteral("rgba(255,255,255,26)")
+                                : QStringLiteral("rgba(0,0,0,28)");
+    const QString quiet = colors.color(QPalette::ButtonText).name();
+    const QString quietOff = colors.color(QPalette::Disabled, QPalette::ButtonText).name();
+    disclosureColor_ = muted;
     // The widest action group sets the column, measured so a larger system font
     // still fits instead of clipping the buttons.
     const QFontMetrics metrics(font());
@@ -456,24 +468,24 @@ void RecordWindow::applyStyle() {
                                            " border-radius: 8px; }");
 
     QString sheet = QStringLiteral(R"(
-        QLabel#recordFileName { color: %1; font-size: 20px; font-weight: 600; }
-        QLabel#recordCountLabel { color: %3; font-size: 12px; }
+        QLabel#recordFileName { color: %1; font-size: 14px; font-weight: 600; }
+        QLabel#recordKeys, QLabel#recordCountLabel { color: %3; font-size: 12px; }
         QLabel#recordEmptyHint { color: %3; font-size: 13px; }
-        QFrame#recordCard { background: %4; border: 1px solid %5; border-radius: 16px; }
+        QFrame#recordCard { background: %4; border: 1px solid %5; border-radius: 9px; }
         QFrame#recordRow { background: transparent; border: none; }
         QLabel#recordKey { color: %1; font-size: 13px; font-weight: 600; background: transparent; }
         QLabel#recordValue { color: %2; font-size: 13px; background: transparent; }
-        QLabel#recordKindBadge { color: %6; font-size: 10px; background: transparent; }
-        QLabel#recordCardTitle { color: %1; font-size: 15px; font-weight: 600; background: transparent; }
+        QLabel#recordKindBadge { color: %6; font-size: 11px; background: transparent; }
+        QLabel#recordCardTitle { color: %1; font-size: 14px; font-weight: 600; background: transparent; }
         /* The field follows the page palette: the app sheet's own field colours are
            dark in both themes, which reads as a hole in the light one. */
         QLineEdit#recordSearch {
             color: %1; background: %4; border: 1px solid %5;
-            min-height: 30px; border-radius: 10px; padding: 0 10px;
+            min-height: 30px; border-radius: 6px; padding: 0 8px;
         }
-        QLineEdit#recordSearch:focus { border: 1px solid #2672c8; }
-        QPushButton[quiet="true"]:focus { border: 1px solid #2672c8; border-radius: 7px; }
-        QFrame#recordLegacyBar { background: %7; border: 1px solid %5; border-radius: 14px; }
+        QLineEdit#recordSearch:focus { border: 1px solid palette(highlight); }
+        QPushButton[quiet="true"]:focus { border: 1px solid palette(highlight); border-radius: 7px; }
+        QFrame#recordLegacyBar { background: %7; border: 1px solid %5; border-radius: 8px; }
         QLabel#recordLegacyLabel { color: %2; font-size: 13px; }
 
         QWidget#recordChildren { background: transparent; }
@@ -519,6 +531,7 @@ void RecordWindow::openRecord(std::shared_ptr<core::Vault> vault, const std::int
     itemName_ = itemName;
     folderId_ = folderId;
     fileName_->setText(itemName.isEmpty() ? QStringLiteral("Record") : itemName);
+    fileName_->setToolTip(fileName_->text());
     fileName_->setToolTip(itemName_);
     load();
 }
@@ -721,9 +734,9 @@ void RecordWindow::buildEntry(const int entryIndex, QVBoxLayout* layout) {
     title->onDoubleClick = [this, entryIndex] { renameEntry(entryIndex); };
     header->addWidget(title, 1);
 
-    auto* addField = quietIconButton(QStringLiteral("plus"), QStringLiteral("Add a field to this record"), card);
+    auto* addField = quietIconButton(QStringLiteral("arke/plus"), QStringLiteral("Add a field to this record"), card);
     auto* rename = quietIconButton(
-        QStringLiteral("pencil"), QStringLiteral("Rename this record"), card);
+        QStringLiteral("arke/rename"), QStringLiteral("Rename this record"), card);
     auto* up = quietIconButton(
         QStringLiteral("arrow-up"), QStringLiteral("Move this record up"), card);
     auto* down = quietIconButton(
@@ -731,7 +744,7 @@ void RecordWindow::buildEntry(const int entryIndex, QVBoxLayout* layout) {
     auto* asTemplate = quietIconButton(QStringLiteral("bookmark-plus"),
         QStringLiteral("Save this record as a template"), card);
     auto* remove = quietIconButton(
-        QStringLiteral("trash"), QStringLiteral("Delete this record"), card);
+        QStringLiteral("arke/trash"), QStringLiteral("Delete this record"), card);
     up->setEnabled(entryIndex > 0);
     down->setEnabled(entryIndex + 1 < document_.entries.size());
     header->addWidget(rename);
@@ -964,12 +977,12 @@ void RecordWindow::buildRow(QWidget* parent, QVBoxLayout* layout, const NodePath
     };
     QVector<RowAction> actions;
     if (container) {
-        actions.append({QStringLiteral("plus"),
+        actions.append({QStringLiteral("arke/plus"),
             node.type == ValueType::Object ? QStringLiteral("Add field")
                                            : QStringLiteral("Add value"),
             [this, path] { addChild(path); }});
         if (named) {
-            actions.append({QStringLiteral("pencil"), QStringLiteral("Rename this key"),
+            actions.append({QStringLiteral("arke/rename"), QStringLiteral("Rename this key"),
                 [this, path] { renameNode(path); }});
             // A named object is the unit a template captures, so the authoring entry point
             // sits on the structure itself rather than in the header.
@@ -979,7 +992,7 @@ void RecordWindow::buildRow(QWidget* parent, QVBoxLayout* layout, const NodePath
                     [this, path] { beginSaveAsTemplate(path); }});
             }
         }
-        actions.append({QStringLiteral("trash"), QStringLiteral("Remove this key and its contents"),
+        actions.append({QStringLiteral("arke/trash"), QStringLiteral("Remove this key and its contents"),
             [this, path] { removeNode(path); }});
     } else {
         actions.append({QStringLiteral("square-pen"), QStringLiteral("Edit key, value or type"),
@@ -996,9 +1009,9 @@ void RecordWindow::buildRow(QWidget* parent, QVBoxLayout* layout, const NodePath
                     rebuild();
                 }});
         }
-        actions.append({QStringLiteral("copy"), QStringLiteral("Copy this value"),
+        actions.append({QStringLiteral("arke/copy"), QStringLiteral("Copy this value"),
             [this, path] { copyNode(path); }});
-        actions.append({QStringLiteral("trash"), QStringLiteral("Remove this field"),
+        actions.append({QStringLiteral("arke/trash"), QStringLiteral("Remove this field"),
             [this, path] { removeNode(path); }});
     }
     for (const auto& action : actions) {
@@ -1106,7 +1119,7 @@ bool RecordWindow::promptNode(const QString& heading, const bool withKey, NodeDr
         typeLayout->setContentsMargins(0, 0, 0, 0);
         typeLayout->setSpacing(10);
         auto* typeLabel = new QLabel(QStringLiteral("Type"), typeRow);
-        typeLabel->setStyleSheet(QStringLiteral("color: #8e8e93; background: transparent;"));
+        typeLabel->setStyleSheet(QStringLiteral("color: palette(text); background: transparent;"));
         auto* typeCombo = new QComboBox(typeRow);
         typeCombo->addItem(QStringLiteral("Text"), static_cast<int>(ValueType::String));
         typeCombo->addItem(QStringLiteral("Number"), static_cast<int>(ValueType::Number));
@@ -1128,8 +1141,9 @@ bool RecordWindow::promptNode(const QString& heading, const bool withKey, NodeDr
         valueEdit->setTabChangesFocus(true);
         valueEdit->setMinimumHeight(84);
         valueEdit->setStyleSheet(QStringLiteral(
-            "QPlainTextEdit { color: #ffffff; background: #1c1c22; border: none;"
-            " border-radius: 8px; padding: 8px; }"));
+            "QPlainTextEdit { color: palette(text); background: palette(base); border: 1px solid palette(mid);"
+            " border-radius: 6px; padding: 8px; }"
+            "QPlainTextEdit:focus { border-color: palette(highlight); }"));
         // A container has no value, so the editor is hidden for Object and Array. Without
         // keeping its space the sheet shrinks the moment one of them is picked, which moves
         // the buttons under the cursor mid-click.
@@ -1237,7 +1251,7 @@ void RecordWindow::promptSaveTemplate(const RecordEntry& entry, const QString& d
         "Templates are kept in one place, not in the library. Find them under New from "
         "template, and under Insert template on any object row."));
     hint->setWordWrap(true);
-    hint->setStyleSheet(QStringLiteral("color: #8e8e93; background: transparent;"));
+    hint->setStyleSheet(QStringLiteral("color: palette(text); background: transparent;"));
     sheet.body()->addWidget(hint);
     sheet.addButton(QStringLiteral("Cancel"), 0, false, QStringLiteral("x"));
     QPushButton* saveButton = sheet.addButton(QStringLiteral("Save template"), 1, true,
@@ -1424,7 +1438,7 @@ void RecordWindow::promptInsertTemplate(const NodePath& parent, const RecordEntr
     auto* guidance = new QLabel(QStringLiteral(
         "Make your own: right-click a record in the library and choose Save as template."));
     guidance->setWordWrap(true);
-    guidance->setStyleSheet(QStringLiteral("color: #8e8e93; background: transparent;"));
+    guidance->setStyleSheet(QStringLiteral("color: palette(text); background: transparent;"));
     sheet.body()->addWidget(guidance);
 
     // The key defaults to what the structure was called in the template, and stays editable.
@@ -1440,7 +1454,7 @@ void RecordWindow::promptInsertTemplate(const NodePath& parent, const RecordEntr
     sheet.body()->addWidget(problem);
 
     QPushButton* insert = sheet.addButton(QStringLiteral("Insert"), 1, true,
-        QStringLiteral("plus"));
+        QStringLiteral("arke/plus"));
     sheet.addButton(QStringLiteral("Cancel"), 0, false, QStringLiteral("x"));
 
     // A name that is already a field here is refused by disabling Insert and saying why,
@@ -1737,7 +1751,7 @@ void RecordWindow::requestClose() {
         sheet.setMessage(QStringLiteral(
             "This record has edits that have not been saved. Closing now loses them."));
         sheet.addButton(QStringLiteral("Keep editing"), 0, false, QStringLiteral("x"));
-        sheet.addButton(QStringLiteral("Discard changes"), 1, true, QStringLiteral("trash"));
+        sheet.addButton(QStringLiteral("Discard changes"), 1, true, QStringLiteral("arke/trash"));
         if (sheet.run() != 1) {
             return;
         }

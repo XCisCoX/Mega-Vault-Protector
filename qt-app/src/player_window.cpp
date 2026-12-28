@@ -332,20 +332,18 @@ protected:
         }
         if (shade_ == GlassShade::Video) {
             painter.setPen(Qt::NoPen);
-            painter.setBrush(QColor(0, 0, 0, 153));
-            painter.drawRoundedRect(rect(), telegram_video::radius, telegram_video::radius);
+            painter.setBrush(QColor(21, 24, 31, 222));
+            painter.drawRoundedRect(rect().adjusted(0, 0, -1, -1), 10, 10);
             return;
         }
         if (shade_ == GlassShade::Top) {
-            QLinearGradient shade(0, 0, 0, height());
-            shade.setColorAt(0.0, QColor(0, 0, 0, 150));
-            shade.setColorAt(1.0, QColor(0, 0, 0, 0));
-            painter.fillRect(rect(), shade);
+            painter.fillRect(rect(), QColor(20, 23, 30, 218));
+            painter.fillRect(0, height() - 1, width(), 1, QColor(255, 255, 255, 30));
             return;
         }
         painter.setPen(QPen(QColor(255, 255, 255, 28), 1));
-        painter.setBrush(QColor(12, 12, 14, 214));
-        painter.drawRoundedRect(rect().adjusted(1, 1, -2, -2), 14, 14);
+        painter.setBrush(QColor(21, 24, 31, 226));
+        painter.drawRoundedRect(rect().adjusted(1, 1, -2, -2), 10, 10);
     }
 
 private:
@@ -567,7 +565,11 @@ PlayerWindow::PlayerWindow(
     topOverlay_->setFixedHeight(56);
     titleLabel_ = new QLabel(title, topOverlay_);
     QFont titleFont(QStringLiteral("Segoe UI"));
-    titleFont.setPointSize(11);
+    titleFont.setPixelSize(14);
+    titleFont.setWeight(QFont::DemiBold);
+    titleLabel_->setTextFormat(Qt::PlainText);
+    titleLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    titleLabel_->setToolTip(title);
     titleLabel_->setFont(titleFont);
     titleLabel_->setStyleSheet(QStringLiteral("color: white; background: transparent;"));
     indexLabel_ = new QLabel(topOverlay_);
@@ -580,7 +582,7 @@ PlayerWindow::PlayerWindow(
     topLayout->setSpacing(4);
     auto* backViewer = new QPushButton(topOverlay_);
     backViewer->setObjectName(QStringLiteral("playerBackToLibrary"));
-    backViewer->setIcon(makePlayerIcon(PlayerIcon::Chevron, 20, Qt::white));
+    backViewer->setIcon(icons::lucideSolid(QStringLiteral("arke/arrow-left"), Qt::white));
     backViewer->setIconSize(QSize(20, 20));
     backViewer->setFixedSize(40, 40);
     backViewer->setCursor(Qt::PointingHandCursor);
@@ -589,11 +591,15 @@ PlayerWindow::PlayerWindow(
         "QPushButton { background: transparent; border: none; border-radius: 20px; }"
         "QPushButton:hover { background: rgba(255,255,255,28); }"
         "QPushButton:pressed { background: rgba(255,255,255,44); }"));
-    backViewer->setToolTip(QStringLiteral("Back"));
+    backViewer->setToolTip(QStringLiteral("Back to library (Esc)"));
+    backViewer->setAccessibleName(backViewer->toolTip());
     connect(backViewer, &QPushButton::clicked, this, &QWidget::close);
     topLayout->addWidget(backViewer);
-    topLayout->addWidget(titleLabel_, 1);
-    topLayout->addWidget(indexLabel_);
+    auto* metadata = new QVBoxLayout();
+    metadata->setSpacing(1);
+    metadata->addWidget(titleLabel_);
+    metadata->addWidget(indexLabel_);
+    topLayout->addLayout(metadata, 1);
 
     centerPlayButton_ = new QPushButton(surface_);
     centerPlayButton_->setFixedSize(72, 72);
@@ -784,7 +790,7 @@ PlayerWindow::PlayerWindow(
         const char* icon;
     };
     for (const auto& control : {OverlayControl{zoomOutButton_, "minus"},
-             OverlayControl{zoomInButton_, "plus"}, OverlayControl{fitButton_, "maximize"}}) {
+             OverlayControl{zoomInButton_, "arke/plus"}, OverlayControl{fitButton_, "maximize"}}) {
         control.button->setText(QString());
         control.button->setMinimumWidth(34);
         control.button->setIconSize(QSize(16, 16));
@@ -798,17 +804,18 @@ PlayerWindow::PlayerWindow(
         button->setStyleSheet(QStringLiteral(
             "QPushButton { background: rgba(255,255,255,20);"
             " border: 1px solid rgba(255,255,255,40);"
-            " border-radius: 14px; color: rgba(255,255,255,230);"
-            " padding: 4px 12px; min-height: 26px; font-size: 12px; }"
+            " border-radius: 6px; color: rgba(255,255,255,230);"
+            " padding: 2px 3px; min-height: 26px; font-size: 12px; }"
             "QPushButton:hover { background: rgba(255,255,255,36); }"));
     }
     zoomLabel_->setStyleSheet(QStringLiteral(
         "color: rgba(255,255,255,205); font-size: 12px; min-width: 46px;"));
-    const QPointF centre = QPointF(surface_->width() / 2.0, surface_->height() / 2.0);
-    connect(zoomOutButton_, &QPushButton::clicked, this, [this, centre] {
+    connect(zoomOutButton_, &QPushButton::clicked, this, [this] {
+        const QPointF centre(surface_->width() / 2.0, surface_->height() / 2.0);
         animateImageZoom((imageZoom_ <= 0.0 ? fittedImageZoom() : imageZoom_) * 0.8, centre);
     });
-    connect(zoomInButton_, &QPushButton::clicked, this, [this, centre] {
+    connect(zoomInButton_, &QPushButton::clicked, this, [this] {
+        const QPointF centre(surface_->width() / 2.0, surface_->height() / 2.0);
         animateImageZoom((imageZoom_ <= 0.0 ? fittedImageZoom() : imageZoom_) * 1.25, centre);
     });
     connect(fitButton_, &QPushButton::clicked, this, [this] { resetImageFit(); });
@@ -833,12 +840,10 @@ PlayerWindow::PlayerWindow(
     imageRow->addWidget(zoomInButton_);
     imageRow->addWidget(fitButton_);
     imageRow->addWidget(rotateButton_);
-    imageRow->addStretch(1);
+    imageRow->setAlignment(Qt::AlignCenter);
     controlsLayout->addLayout(imageRow);
 
-    // Telegram's photo viewer has no bottom card. Its visible controls are the
-    // right-aligned 46x54 icon cells (hover circle 36px) plus the edge arrows,
-    // with the name at the bottom-left; zoom is wheel/pinch/double-click.
+    // The overflow action and edge arrows remain available alongside zoom.
     auto stylePhotoCell = [](QPushButton* button) {
         button->setFixedSize(telegram_photo::hoverDiameter, telegram_photo::hoverDiameter);
         button->setCursor(Qt::PointingHandCursor);
@@ -854,7 +859,7 @@ PlayerWindow::PlayerWindow(
     photoMoreButton_->setObjectName(QStringLiteral("photoMoreButton"));
     stylePhotoCell(photoMoreButton_);
     photoMoreButton_->setIcon(telegram::icon(QStringLiteral("player_more"), Qt::white));
-    photoMoreButton_->setToolTip(QStringLiteral("More"));
+    photoMoreButton_->setToolTip(QStringLiteral("Photo options"));
     photoMoreButton_->setAccessibleName(QStringLiteral("Photo options"));
     connect(photoMoreButton_, &QPushButton::clicked, this, [this] { showPhotoMenu(); });
     photoRotateButton_ = new QPushButton(surface_);
@@ -871,10 +876,12 @@ PlayerWindow::PlayerWindow(
     photoName_ = new QLabel(surface_);
     photoName_->setObjectName(QStringLiteral("photoName"));
     QFont photoNameFont(QStringLiteral("Segoe UI"));
-    photoNameFont.setPointSize(9);
+    photoNameFont.setPixelSize(14);
+    photoNameFont.setWeight(QFont::DemiBold);
+    photoName_->setTextFormat(Qt::PlainText);
     photoName_->setFont(photoNameFont);
     photoName_->setStyleSheet(QStringLiteral(
-        "color: rgba(255, 255, 255, 235); background: transparent;"));
+        "color: white; background: rgba(21,24,31,218); padding: 0 6px; border-radius: 6px;"));
     photoName_->setAttribute(Qt::WA_TransparentForMouseEvents, true);
     photoMoreButton_->hide();
     photoRotateButton_->hide();
@@ -1532,10 +1539,14 @@ bool PlayerWindow::handleKey(QKeyEvent* event) {
         case Qt::Key_1:
             setImageZoom100();
             return true;
-        case Qt::Key_Space:
         case Qt::Key_Left:
+            if (previousButton_->isEnabled()) emit previousRequested();
+            return true;
         case Qt::Key_Right:
-            // No seek/play semantics for still images.
+            if (nextButton_->isEnabled()) emit nextRequested();
+            return true;
+        case Qt::Key_Space:
+            close();
             return true;
         default:
             break;
@@ -2297,10 +2308,10 @@ void PlayerWindow::showChrome() {
     if (!imageMode_) surface_->unsetCursor();
     if (imageMode_) {
         topOverlay_->hide();
-        controlsOverlay_->hide();
+        controlsOverlay_->show();
         photoName_->show();
         photoMoreButton_->show();
-        photoRotateButton_->show();
+        photoRotateButton_->hide();
         previousButton_->setVisible(previousButton_->isEnabled());
         nextButton_->setVisible(nextButton_->isEnabled());
     } else {
@@ -2364,7 +2375,9 @@ void PlayerWindow::layoutChrome() {
         windowCaption_->move(w - 132, 0);
         windowCaption_->raise();
     }
-    // Keep the photo pill unchanged; video uses the source controller geometry.
+    const int titleRoom = topOverlay_->width() - (viewerOverlay_ ? 24 : 68);
+    titleLabel_->setText(titleLabel_->fontMetrics().elidedText(title_, Qt::ElideMiddle,
+        std::max(0, titleRoom)));
     if (!imageMode_) {
         controlsOverlay_->setFixedHeight(telegram_video::controllerHeight);
         controlsOverlay_->setGeometry(telegram_video::controllerRect(surface_->size()));
@@ -2393,32 +2406,26 @@ void PlayerWindow::layoutChrome() {
         nextButton_->move(w - nextButton_->width() - 8, (h - nextButton_->height()) / 2);
         return;
     }
-    // A photo is shown the way Telegram shows it: the picture is the window,
-    // with no control card floating over it.
-    controlsOverlay_->hide();
     centerPlayButton_->hide();
     layoutPhotoChrome();
 }
 
-// Geometry from media_view.style: 46x54 cells anchored to the bottom-right,
-// 36px hover circles, 90px edge nav strips 47px below the top, and the name
-// 14px from the left / 26px from the bottom.
+// Keep filename and overflow clear of the detached window buttons.
 void PlayerWindow::layoutPhotoChrome() {
     if (surface_ == nullptr || photoName_ == nullptr) {
         return;
     }
     const QSize viewport = surface_->size();
-    const QRect moreCell = telegram_photo::cell(1, viewport);
-    const QRect rotateCell = telegram_photo::cell(2, viewport);
-    photoMoreButton_->setGeometry(telegram_photo::hoverCircle(moreCell));
-    photoRotateButton_->setGeometry(telegram_photo::hoverCircle(rotateCell));
-
-    const QFontMetrics metrics(photoName_->font());
-    const int room = std::max(80, rotateCell.x() - telegram_photo::footerLeft - 8);
-    const QString shown = metrics.elidedText(title_, Qt::ElideMiddle, room);
-    photoName_->setText(shown);
-    photoName_->setGeometry(telegram_photo::footer(
-        viewport, metrics.horizontalAdvance(shown), metrics.height()));
+    const int barWidth = std::min(284, std::max(0, viewport.width() - 24));
+    controlsOverlay_->setFixedHeight(52);
+    controlsOverlay_->setGeometry((viewport.width() - barWidth) / 2, viewport.height() - 68,
+        barWidth, 52);
+    const bool overlayCaption = detached_ && windowCaption_->parentWidget() == surface_;
+    const int right = viewport.width() - (overlayCaption && !fullscreen_ ? 140 : 8);
+    photoMoreButton_->move(right - photoMoreButton_->width(), 6);
+    const int room = std::max(0, photoMoreButton_->x() - 32);
+    photoName_->setText(photoName_->fontMetrics().elidedText(title_, Qt::ElideMiddle, room));
+    photoName_->setGeometry(12, 6, room + 12, 36);
 
     const int glyph = telegram_photo::hoverDiameter;
     for (auto* button : {previousButton_, nextButton_}) {
@@ -2431,9 +2438,9 @@ void PlayerWindow::layoutPhotoChrome() {
     previousButton_->move(telegram_photo::navCentre(false, viewport) - QPoint(glyph / 2, glyph / 2));
     nextButton_->move(telegram_photo::navCentre(true, viewport) - QPoint(glyph / 2, glyph / 2));
 
+    controlsOverlay_->raise();
     photoName_->raise();
     photoMoreButton_->raise();
-    photoRotateButton_->raise();
     previousButton_->raise();
     nextButton_->raise();
 }
@@ -2502,19 +2509,19 @@ void PlayerWindow::enterImageMode() {
     if (shuffleButton_ != nullptr) {
         shuffleButton_->hide();
     }
-    // The card and the whole video row stay hidden: photos use Telegram's
-    // floating cells instead of a floating bar.
+    // Only the image tools belong in the photo toolbar.
     for (auto* child : controlsOverlay_->findChildren<QWidget*>(QString(),
              Qt::FindDirectChildrenOnly)) {
         child->hide();
     }
     controlsOverlay_->hide();
     topOverlay_->hide();
-    zoomOutButton_->hide();
-    zoomLabel_->hide();
-    zoomInButton_->hide();
-    fitButton_->hide();
-    rotateButton_->hide();
+    static_cast<PlayerGlass*>(controlsOverlay_)->reveal();
+    zoomOutButton_->show();
+    zoomLabel_->show();
+    zoomInButton_->show();
+    fitButton_->show();
+    rotateButton_->show();
     updateCenterButton();
     showChrome();
     layoutChrome();
@@ -2697,10 +2704,8 @@ void PlayerWindow::updateImageInfo() {
                          static_cast<double>(surface_->height()) / frame.height());
         shown = std::min(shown, 1.0);  // fit never magnifies
     }
-    // Telegram's media viewer shows no zoom/size text over a photo; the
-    // picture itself carries the feedback. Keep the chip empty on purpose.
-    surface_->setInfo({});
-    Q_UNUSED(shown)
+    zoomLabel_->setText(QStringLiteral("%1%").arg(qRound(shown * 100.0)));
+    zoomLabel_->setToolTip(QStringLiteral("%1 × %2 px").arg(frame.width()).arg(frame.height()));
 }
 
 // Sizes the window so the video surface matches the video's pixel dimensions
@@ -2869,7 +2874,8 @@ void PlayerWindow::presentClip(
     title_ = title.isEmpty() ? QStringLiteral("Video") : title;
     setWindowTitle(title_);
     if (titleLabel_ != nullptr) {
-        titleLabel_->setText(title_);
+        titleLabel_->setToolTip(title_);
+        layoutChrome();
     }
     if (captionTitle_ != nullptr) {
         captionTitle_->setText(title_);

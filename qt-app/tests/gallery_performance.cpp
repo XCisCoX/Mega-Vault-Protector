@@ -22,6 +22,7 @@
 #include <QElapsedTimer>
 #include <QDateTime>
 #include <QListWidget>
+#include <QTabBar>
 #include <QTreeWidget>
 #include <QTabBar>
 #include <QStackedWidget>
@@ -162,22 +163,25 @@ struct GalleryPerformanceTestAccess {
         if (!require(add->text().isEmpty() && !add->icon().isNull()
                 && add->toolTip().contains(QStringLiteral("Add files")),
                 "primary Add must have a plus icon and an explanatory tooltip")) return 80;
-        auto* group = window.shareButton_->parentWidget();
-        if (!require(window.libraryTop_->isAncestorOf(group) || window.libraryBottom_->isAncestorOf(group),
-                "command group is detached from the library")) return 86;
-        auto* row = group->layout();
-        QList<QPushButton*> buttons;
-        for (int i = 0; row && i < row->count(); ++i) {
-            if (auto* button = qobject_cast<QPushButton*>(row->itemAt(i)->widget())) buttons.append(button);
-        }
+        auto* group = window.findChild<QWidget*>(QStringLiteral("vaultShortcuts"));
+        if (!require(group && window.folderPane_->isAncestorOf(group), "missing sidebar shortcuts")) return 86;
+        const auto buttons = group->findChildren<QAbstractButton*>();
+        auto* sync = group->findChild<QToolButton*>(QStringLiteral("syncSection"));
         if (!require(buttons.contains(window.shareButton_) && buttons.contains(window.settingsButton_)
                 && buttons.contains(window.updateButton_) && buttons.contains(window.pluginMusicButton_)
-                && buttons.contains(window.extensionToolsButton_)
-                && window.findChild<QPushButton*>(QStringLiteral("syncSection")),
-                "a secondary toolbar destination was lost")) return 81;
+                && buttons.contains(window.extensionToolsButton_) && sync
+                && !sync->icon().isNull() && !window.shareButton_->icon().isNull(),
+                "a sidebar destination or icon was lost")) return 81;
+        int music = 0;
         bool hasLock = false;
-        for (auto* button : buttons) hasLock |= button->toolTip().startsWith(QStringLiteral("Lock this PC"));
-        if (!require(hasLock, "lock command is missing")) return 82;
+        for (auto* button : buttons) {
+            hasLock |= button->toolTip().startsWith(QStringLiteral("Lock this PC"));
+            music += button->text() == QStringLiteral("Music");
+        }
+        if (!require(hasLock && music == 1, "lock missing or duplicate Music entry")) return 82;
+        if (!require(!window.libraryBottom_->findChild<QPushButton*>(QStringLiteral("libraryLayout"))
+                && !window.libraryBottom_->isAncestorOf(window.settingsButton_),
+                "navigation controls returned to the status bar")) return 87;
         // One "make a new thing" list, in order. "New from template…" sits under New record
         // because a template is a way to start a record, not a separate kind of thing.
         const QStringList expected{QStringLiteral("Import files…"), QStringLiteral("Import folder…"),
@@ -273,6 +277,16 @@ struct GalleryPerformanceTestAccess {
                     std::fprintf(stderr, "FAIL auth controls missing\n");
                     return 1;
                 }
+                auto* password = setup ? window.setupPassword_ : window.loginPassword_;
+                password->setText(QStringLiteral("fixture"));
+                QAction* toggle = nullptr;
+                for (auto* a : password->actions())
+                    if (a->toolTip() == QStringLiteral("Show password")) toggle = a;
+                if (!toggle || toggle->icon().isNull()) return 47;
+                toggle->trigger();
+                if (password->echoMode() != QLineEdit::Normal) return 48;
+                password->clear();
+                if (password->echoMode() != QLineEdit::Password || toggle->isVisible()) return 49;
                 auto* browse = row->findChild<QPushButton*>();
                 if (browse == nullptr) { std::fprintf(stderr, "FAIL browse button missing\n"); return 1; }
                 window.show();
@@ -1201,7 +1215,7 @@ struct GalleryPerformanceTestAccess {
             auto* search = window.searchEdit_;
             if (!title || !title->isVisible() || window.captionBar_->isVisible()
                 || !title->isAncestorOf(search) || title->width() != window.libraryTop_->width()
-                || qAbs(search->geometry().center().x() - title->rect().center().x()) > 2
+                || search->geometry().right() > title->width() - 100
                 || title->mapTo(&window, QPoint(0,0)) != QPoint(0,0)) return 29;
             auto* close = title->findChild<QAbstractButton*>(QStringLiteral("captionClose"));
             if (!close || close->geometry().right() != title->width() - 1) return 30;
@@ -1239,9 +1253,14 @@ struct GalleryPerformanceTestAccess {
         auto* preview = window.findChild<QPushButton*>(QStringLiteral("previewPane"));
         auto* split = window.findChild<QPushButton*>(QStringLiteral("splitView"));
         auto* alternate = window.findChild<QTreeWidget*>(QStringLiteral("splitFiles"));
-        auto* layout = window.findChild<QPushButton*>(QStringLiteral("libraryLayout"));
-        if (!tabs || !addTab || !back || !forward || !preview || !split || !alternate || !layout) return 15;
-        if (!layout->isChecked()) layout->click();
+        if (!tabs || !addTab || !back || !forward || !preview || !split || !alternate) return 15;
+        if (window.folderPane_->isAncestorOf(tabs) || !window.settingsButton_->isVisible()) return 36;
+        window.setFolderPaneCollapsed(true);
+        QApplication::processEvents();
+        if (!window.settingsButton_->isVisible() || !window.shareButton_->isVisible()
+            || !window.pluginMusicButton_->isVisible() || !tabs->isVisible()) return 37;
+        window.setFolderPaneCollapsed(false);
+        QApplication::processEvents();
         if (split->isChecked()) split->click();
         if (preview->isChecked()) preview->click();
         window.viewModeCombo_->setCurrentIndex(0);
@@ -1257,7 +1276,7 @@ struct GalleryPerformanceTestAccess {
         if (!createdFolder) return 18;
         window.openFolder(createdFolder.value());
         drain(window);
-        if (!back->isEnabled() || tabs->tabText(0) != QStringLiteral("Session folder")) return 19;
+        if (!back->isEnabled() || tabs->tabToolTip(0) != QStringLiteral("Session folder")) return 19;
         back->click();
         drain(window);
         if (window.currentFolderId_ != 0 || !forward->isEnabled()) return 20;
@@ -1272,24 +1291,56 @@ struct GalleryPerformanceTestAccess {
         drain(window);
         if (window.currentFolderId_ != createdFolder.value()
             || window.searchEdit_->text() != QStringLiteral("tab query")) return 23;
-        tabs->setCurrentIndex(1);
+        tabs->moveTab(0, 1);
+        if (tabs->currentIndex() != 1 || window.currentFolderId_ != createdFolder.value()) return 44;
+        tabs->setCurrentIndex(0);
         split->click();
         drain(window);
         if (!alternate->isVisible() || alternate->topLevelItemCount() != 4 || info->isVisible()) return 24;
         alternate->itemActivated(alternate->topLevelItem(0), 0);
         if (alternate->topLevelItemCount() || window.currentFolderId_ != 0) return 25;
         split->click();
-        layout->click();
-        QApplication::processEvents();
+
+        // Six tiles at this size previously oscillated between two and
+        // three columns when the preview pane was open. Check the actual
+        // rendered rows across successive layout passes.
+        if (!window.vault_->create_folder(0, "Second folder")
+            || !window.vault_->create_folder(0, "Third folder")) return 33;
+        window.resize(1152, 732);
+        window.viewModeCombo_->setCurrentIndex(1);
+        window.refreshGallery();
+        drain(window);
+        auto* grid = window.iconList_;
+        if (!info->isVisible() || grid->count() != 6) return 34;
+        const QSize cell = grid->gridSize();
+        for (int pass = 0; pass < 12; ++pass) {
+            QApplication::processEvents(QEventLoop::AllEvents, 15);
+            if (grid->gridSize() != cell
+                || grid->visualItemRect(grid->item(0)).top() != grid->visualItemRect(grid->item(2)).top()
+                || grid->visualItemRect(grid->item(3)).top() != grid->visualItemRect(grid->item(5)).top()
+                || grid->verticalScrollBar()->isVisible()) return 35;
+            QThread::msleep(10);
+        }
+        std::printf("PASS stable preview grid at 1152x732\n");
+        auto chooseLayout = [&](int index) {
+            window.settingsButton_->click();
+            if (!window.settingsPage_) return false;
+            auto* style = window.settingsPage_->findChild<QComboBox*>(QStringLiteral("libraryStyle"));
+            if (!style) return false;
+            style->setCurrentIndex(index);
+            window.settingsPage_->closed();
+            QApplication::processEvents();
+            return true;
+        };
+        if (!chooseLayout(1)) return 38;
 #ifdef Q_OS_WIN
         if (!window.captionBar_->isVisible() || window.explorerCaption_->isVisible()) return 32;
 #endif
         if (tabs->isVisible() || !measure("classic layout") || !window.searchEdit_->isVisible()) return 26;
-        layout->click();
-        QApplication::processEvents();
+        if (!chooseLayout(0)) return 39;
         if (!tabs->isVisible() || !measure("explorer layout")) return 27;
         window.lockVault();
-        if (tabs->count() != 1 || tabs->tabText(0) != QStringLiteral("Library")
+        if (tabs->count() != 1 || tabs->tabToolTip(0) != QStringLiteral("Library")
             || alternate->topLevelItemCount() || !window.searchEdit_->text().isEmpty()) return 28;
         std::printf("PASS library chrome, tabs, history, split, preview, layout changes and lock cleanup\n");
         return 0;
@@ -1385,7 +1436,7 @@ struct GalleryPerformanceTestAccess {
             if (!enable || enable->isChecked()) return 41;
             enable->setChecked(true);
             window.settingsPage_->reject(); QApplication::processEvents();
-            auto* music = window.findChild<QPushButton*>("musicSection");
+            auto* music = window.findChild<QToolButton*>("musicSection");
             if (!music || !music->isVisible()) { std::fprintf(stderr,"FAIL: Music library entry absent\n"); return 42; }
             music->click(); QApplication::processEvents();
             // Provider discovery stays in Extensions. Music is a local library

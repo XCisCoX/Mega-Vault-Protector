@@ -70,10 +70,10 @@ namespace {
 // which is what made it look wrong in the light theme while the library around
 // it was pale.
 QColor pdfBackdrop() {
-    return isDarkTheme() ? QColor(12, 12, 14) : QColor(236, 236, 240);
+    return QApplication::palette().color(QPalette::Window);
 }
 QColor pdfChrome() {
-    return isDarkTheme() ? QColor(20, 20, 22) : QColor(250, 250, 252);
+    return QApplication::palette().color(QPalette::Base);
 }
 QColor pdfInk() {
     return QApplication::palette().color(QPalette::WindowText);
@@ -82,7 +82,7 @@ QColor pdfSecondary() {
     return QApplication::palette().color(QPalette::PlaceholderText);
 }
 QColor pdfHairline() {
-    QColor color = QApplication::palette().color(QPalette::Midlight);
+    QColor color = QApplication::palette().color(QPalette::Mid);
     color.setAlpha(isDarkTheme() ? 90 : 170);
     return color;
 }
@@ -423,7 +423,6 @@ struct PdfWindow::Impl {
     QPalette appliedPalette;
     // Icon-only buttons carry their glyph name so a palette change can re-tint
     // them; icons::lucideSolid bakes the colour into the pixmap.
-    std::vector<std::pair<QPushButton*, QString>> iconButtons;
     QStackedWidget* stack{nullptr};
     QScrollArea* scroll{nullptr};
     QWidget* host{nullptr};
@@ -488,13 +487,14 @@ PdfWindow::PdfWindow(QWidget* parent)
     impl_->header->setObjectName(QStringLiteral("pdfHeader"));
     impl_->header->setAttribute(Qt::WA_StyledBackground, true);
     auto* headerLayout = new QHBoxLayout(impl_->header);
-    headerLayout->setContentsMargins(10, 7, 10, 7);
+    headerLayout->setContentsMargins(12, 6, 8, 6);
     headerLayout->setSpacing(10);
     auto* back = new QPushButton(QStringLiteral("Back"), impl_->header);
     back->setProperty("quiet", true);
     back->setCursor(Qt::PointingHandCursor);
     back->setFocusPolicy(Qt::NoFocus);
     impl_->title = new QLabel(impl_->header);
+    impl_->title->setTextFormat(Qt::PlainText);
     impl_->title->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     impl_->title->setMinimumWidth(0);
     impl_->pageLabel = new QLabel(impl_->header);
@@ -504,8 +504,11 @@ PdfWindow::PdfWindow(QWidget* parent)
     impl_->pop->setFocusPolicy(Qt::NoFocus);
     impl_->pop->setToolTip(QStringLiteral("Open in a window you can move and resize"));
     headerLayout->addWidget(back);
-    headerLayout->addWidget(impl_->title, 1);
-    headerLayout->addWidget(impl_->pageLabel);
+    auto* details = new QVBoxLayout();
+    details->setSpacing(1);
+    details->addWidget(impl_->title);
+    details->addWidget(impl_->pageLabel);
+    headerLayout->addLayout(details, 1);
     headerLayout->addWidget(impl_->pop);
     root->addWidget(impl_->header);
 
@@ -545,8 +548,8 @@ PdfWindow::PdfWindow(QWidget* parent)
     impl_->footer->setObjectName(QStringLiteral("pdfFooter"));
     impl_->footer->setAttribute(Qt::WA_StyledBackground, true);
     auto* footerLayout = new QHBoxLayout(impl_->footer);
-    footerLayout->setContentsMargins(10, 6, 12, 8);
-    footerLayout->setSpacing(6);
+    footerLayout->setContentsMargins(12, 4, 16, 4);
+    footerLayout->setSpacing(4);
     impl_->previous = new QPushButton(impl_->footer);
     impl_->next = new QPushButton(impl_->footer);
     impl_->pageField = new QLineEdit(impl_->footer);
@@ -570,13 +573,13 @@ PdfWindow::PdfWindow(QWidget* parent)
     impl_->fitPage = new QPushButton(impl_->footer);
     auto* rotate = new QPushButton(impl_->footer);
     impl_->rotate = rotate;
-    auto* hint = new QLabel(QStringLiteral("Ctrl + wheel zooms · drag to pan"), impl_->footer);
+    auto* hint = new QLabel(QStringLiteral("← →  Page     Ctrl + wheel  Zoom     Esc  Close"), impl_->footer);
     hint->setObjectName(QStringLiteral("pdfHint"));
     hint->setVisible(false);
     for (auto* button : {zoomOut, zoomIn, fit, impl_->fitPage, impl_->previous,
              impl_->next, rotate}) {
         button->setCursor(Qt::PointingHandCursor);
-        button->setFocusPolicy(Qt::NoFocus);
+        button->setFocusPolicy(Qt::TabFocus);
     }
     zoomOut->setToolTip(QStringLiteral("Zoom out"));
     zoomIn->setToolTip(QStringLiteral("Zoom in"));
@@ -599,29 +602,27 @@ PdfWindow::PdfWindow(QWidget* parent)
         QPushButton* button;
         const char* icon;
         const char* tooltip;
-        bool glyphOnly;
     };
     for (const auto& control : {
-             ViewerControl{back, "arrow-left", "Back to the library", false},
-             ViewerControl{impl_->pop, "external-link", "Open in a window you can move and resize", false},
-             ViewerControl{impl_->previous, "chevron-left", "Previous page", true},
-             ViewerControl{impl_->next, "chevron-right", "Next page", true},
-             ViewerControl{zoomOut, "minus", "Zoom out", true},
-             ViewerControl{zoomIn, "plus", "Zoom in", true},
-             ViewerControl{fit, "scan", "Fit the page width to the window", true},
-             ViewerControl{impl_->fitPage, "maximize", "Fit the whole page in the window", true},
-             ViewerControl{rotate, "rotate-ccw", "Rotate the page 90 degrees", true}}) {
+             ViewerControl{back, "arke/arrow-left", "Back to the library (Esc)"},
+             ViewerControl{impl_->pop, "arke/external", "Open in a window you can move and resize"},
+             ViewerControl{impl_->previous, "chevron-left", "Previous page (Left)"},
+             ViewerControl{impl_->next, "arke/chevron-right", "Next page (Right)"},
+             ViewerControl{zoomOut, "minus", "Zoom out (Ctrl+-)"},
+             ViewerControl{zoomIn, "arke/plus", "Zoom in (Ctrl++)"},
+             ViewerControl{fit, "scan", "Fit the page width to the window"},
+             ViewerControl{impl_->fitPage, "maximize", "Fit the whole page in the window"},
+             ViewerControl{rotate, "rotate-ccw", "Rotate the page 90 degrees"}}) {
         auto* button = control.button;
         button->setToolTip(QString::fromLatin1(control.tooltip));
         button->setAccessibleName(QString::fromLatin1(control.tooltip));
         button->setIconSize(QSize(16, 16));
-        button->setIcon(icons::lucideSolid(QString::fromLatin1(control.icon), pdfSecondary()));
-        impl_->iconButtons.push_back({button, QString::fromLatin1(control.icon)});
-        if (control.glyphOnly) {
-            button->setText(QString());
-            button->setStyleSheet(QStringLiteral(
-                "QPushButton { padding: 0px; min-width: 30px; min-height: 28px; }"));
-        }
+        icons::apply(button, QString::fromLatin1(control.icon), icons::Tone::Quiet);
+        button->setText(QString());
+        button->setFocusPolicy(Qt::TabFocus);
+        button->setStyleSheet(QStringLiteral(
+            "QPushButton { padding: 0px; min-width: 30px; min-height: 28px; border-radius: 6px; }"
+            "QPushButton:focus { border: 1px solid palette(highlight); }"));
     }
 
     auto* divider = new QWidget(impl_->footer);
@@ -1134,9 +1135,9 @@ void PdfWindow::restyle() {
     impl_->host->setStyleSheet(QStringLiteral("QWidget#pdfHost { background: %1; }")
         .arg(backdrop.name()));
     impl_->title->setStyleSheet(QStringLiteral(
-        "color: %1; font-size: 15px; font-weight: 600; background: transparent;")
+        "color: %1; font-size: 14px; font-weight: 600; background: transparent;")
         .arg(ink.name()));
-    impl_->pageLabel->setStyleSheet(QStringLiteral("color: %1; background: transparent;")
+    impl_->pageLabel->setStyleSheet(QStringLiteral("font-size: 12px; color: %1; background: transparent;")
         .arg(secondary.name()));
     impl_->pageTotal->setStyleSheet(QStringLiteral("color: %1; background: transparent;")
         .arg(secondary.name()));
@@ -1156,11 +1157,6 @@ void PdfWindow::restyle() {
     if (auto* hint = impl_->footer->findChild<QLabel*>(QStringLiteral("pdfHint"))) {
         hint->setStyleSheet(QStringLiteral("color: %1; background: transparent;")
             .arg(secondary.name()));
-    }
-    for (auto& entry : impl_->iconButtons) {
-        if (entry.first != nullptr && !entry.second.isEmpty()) {
-            entry.first->setIcon(icons::lucideSolid(entry.second, secondary));
-        }
     }
     for (auto* page : impl_->pages) {
         page->update();
@@ -1184,7 +1180,7 @@ void PdfWindow::resizeEvent(QResizeEvent* event) {
         impl_->title->setToolTip(impl_->titleText);
     }
     if (auto* hint = impl_->footer->findChild<QLabel*>(QStringLiteral("pdfHint"))) {
-        hint->setVisible(width() >= 820);
+        hint->setVisible(width() >= 900);
     }
     // Both fit modes depend on the viewport, so a resize always re-derives the
     // page width; page positions change, so keep the reader where they were.
@@ -1261,7 +1257,7 @@ void PdfWindow::updatePopButton() {
     if (impl_ == nullptr || impl_->pop == nullptr) {
         return;
     }
-    impl_->pop->setText(detached_ ? QStringLiteral("Dock") : QStringLiteral("Pop out"));
+    impl_->pop->setAccessibleName(detached_ ? QStringLiteral("Dock") : QStringLiteral("Pop out"));
     impl_->pop->setToolTip(detached_
         ? QStringLiteral("Put the PDF back in the library")
         : QStringLiteral("Open in a window you can move and resize"));
@@ -1399,7 +1395,7 @@ bool PdfWindow::nativeEvent(const QByteArray& eventType, void* message, long* re
 }
 
 void PdfWindow::keyPressEvent(QKeyEvent* event) {
-    if (event->key() == Qt::Key_Escape) {
+    if (event->key() == Qt::Key_Escape || event->key() == Qt::Key_Space) {
         emit closeRequested();
         return;
     }
@@ -1419,7 +1415,7 @@ void PdfWindow::keyPressEvent(QKeyEvent* event) {
         zoomBy(0.8);
         return;
     }
-    if (event->key() == Qt::Key_0) {
+    if (event->key() == Qt::Key_0 && !event->modifiers().testFlag(Qt::ControlModifier)) {
         setZoom(1.0);
         return;
     }

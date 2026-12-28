@@ -103,19 +103,19 @@ PeerBrowser::PeerBrowser(std::shared_ptr<PeerLink> peer, QWidget* parent)
     setAttribute(Qt::WA_DeleteOnClose);
     setObjectName(QStringLiteral("peerBrowser"));
     setStyleSheet(QStringLiteral(
-        "QWidget#peerBrowser { background: #000000; }"
-        "QLabel { color: white; background: transparent; }"
-        "QLabel#peerHint, QLabel#peerStatus { color: #8e8e93; }"
-        "QListWidget { background: #000000; border: none; color: white; outline: none; }"
-        "QListWidget::item { color: white; border-radius: 6px; }"
-        "QListWidget::item:selected { background: rgba(38, 114, 200, 110); }"
-        "QPushButton { background: #1c1c1e; color: white; border: none; border-radius: 14px;"
-        "  min-height: 34px; padding: 0 16px; }"
-        "QPushButton:hover { background: #2c2c2e; }"
-        "QPushButton:disabled { color: #636366; }"
-        "QPushButton#peerCopy { background: #2672c8; font-weight: 600; }"
-        "QPushButton#peerCopy:hover { background: #4aa0f0; }"
-        "QPushButton#peerUnlink { background: #2c1518; color: #ff6b6b; }"));
+        "QWidget#peerBrowser { background: palette(base); }"
+        "QLabel { color: palette(text); background: transparent; }"
+        "QLabel#peerHint, QLabel#peerStatus { color: palette(placeholder-text); }"
+        "QListWidget { background: palette(base); border: none; color: palette(text); outline: none; }"
+        "QListWidget::item { color: palette(text); border-radius: 6px; }"
+        "QListWidget::item:selected { background: palette(highlight); color: palette(highlighted-text); }"
+        "QPushButton { background: palette(window); color: palette(text); border: none; border-radius: 6px;"
+        "  min-height: 30px; padding: 0 10px; }"
+        "QPushButton:hover { background: palette(midlight); }"
+        "QPushButton:disabled { color: palette(placeholder-text); }"
+        "QPushButton#peerCopy { background: palette(highlight); color: palette(highlighted-text); font-weight: 600; }"
+        "QPushButton#peerCopy:hover { background: palette(highlight); border: 1px solid palette(highlighted-text); }"
+        "QPushButton#peerUnlink { background: transparent; color: #ff6b6b; }"));
 
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(18, 14, 18, 14);
@@ -123,14 +123,18 @@ PeerBrowser::PeerBrowser(std::shared_ptr<PeerLink> peer, QWidget* parent)
 
     auto* heading = new QHBoxLayout();
     auto* back = new QPushButton(QStringLiteral("Back"), this);
-    icons::withText(back, QStringLiteral("arrow-left"));
+    icons::withText(back, QStringLiteral("arke/arrow-left"));
     back->setCursor(Qt::PointingHandCursor);
     auto* title = new QLabel(QStringLiteral("%1 · shared with you").arg(phone_), this);
     QFont titleFont(QStringLiteral("Segoe UI"));
-    titleFont.setPointSize(15);
+    titleFont.setPixelSize(16);
     titleFont.setWeight(QFont::DemiBold);
     title->setFont(titleFont);
     heading->addWidget(back);
+    auto* device = new QLabel(this);
+    device->setPixmap(QIcon(QStringLiteral(":/arke/place-phone.png")).pixmap(22, 22));
+    heading->addWidget(device);
+    title->setTextFormat(Qt::PlainText);
     heading->addWidget(title, 1);
     layout->addLayout(heading);
 
@@ -141,11 +145,11 @@ PeerBrowser::PeerBrowser(std::shared_ptr<PeerLink> peer, QWidget* parent)
     crumbLayout_->setSpacing(2);
     top->addWidget(crumbHost_, 1);
     refresh_ = new QPushButton(QStringLiteral("Refresh"), this);
-    icons::withText(refresh_, QStringLiteral("refresh-cw"));
+    icons::withText(refresh_, QStringLiteral("arke/refresh"));
     unlink_ = new QPushButton(QStringLiteral("Disconnect phone"), this);
     icons::withText(unlink_, QStringLiteral("unplug"));
     unlink_->setObjectName(QStringLiteral("peerUnlink"));
-    top->addWidget(refresh_);
+    heading->addWidget(refresh_);
     top->addWidget(unlink_);
     layout->addLayout(top);
 
@@ -175,6 +179,7 @@ PeerBrowser::PeerBrowser(std::shared_ptr<PeerLink> peer, QWidget* parent)
     copy_ = new QPushButton(this);
     copy_->setObjectName(QStringLiteral("peerCopy"));
     bottom->addWidget(status_, 1);
+    icons::apply(copy_, QStringLiteral("arke/copy"));
     bottom->addWidget(copy_);
     layout->addLayout(bottom);
 
@@ -356,15 +361,15 @@ void PeerBrowser::rebuildCrumbs() {
         button->setFont(font);
         button->setCursor(Qt::PointingHandCursor);
         button->setStyleSheet(index == 0
-            ? QStringLiteral("QPushButton { color: white; background: transparent; padding: 2px 4px; }")
-            : QStringLiteral("QPushButton { color: #8ec8ff; background: transparent; padding: 2px 4px; }"));
+            ? QStringLiteral("QPushButton { color: palette(text); background: transparent; padding: 2px 4px; }")
+            : QStringLiteral("QPushButton { color: palette(highlight); background: transparent; padding: 2px 4px; }"));
         connect(button, &QPushButton::clicked, this, [this, id] {
             if (loaded_) showFolder(id);
         });
         crumbLayout_->addWidget(button);
         if (index > 0) {
             auto* slash = new QLabel(QStringLiteral("/"), crumbHost_);
-            slash->setStyleSheet(QStringLiteral("color: #8e8e93;"));
+            slash->setStyleSheet(QStringLiteral("color: palette(placeholder-text);"));
             crumbLayout_->addWidget(slash);
         }
     }

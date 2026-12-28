@@ -64,15 +64,23 @@ inline QString appStyleSheet() {
             background: transparent;
             border: none;
         }
+        QToolTip {
+            color: palette(text); background: palette(button); padding: 5px 8px;
+            border: 1px solid rgba(135,135,145,80); border-radius: 5px;
+        }
+        QMenu::item:disabled { color: #8e8e93; }
+        QPushButton:focus, QToolButton:focus { border: 1px solid palette(highlight); }
+        QPushButton:pressed { background: rgba(135,135,145,60); }
+        QPushButton[primary="true"]:focus { border: 1px solid palette(highlighted-text); }
         QFrame#card {
             background: #161618;
             border: 1px solid rgba(255, 255, 255, 22);
-            border-radius: 22px;
+            border-radius: 8px;
         }
         QFrame#settingsGroup {
             background: #1c1c1e;
             border: none;
-            border-radius: 14px;
+            border-radius: 7px;
         }
         QLabel#pageTitle {
             color: #ffffff;
@@ -84,15 +92,15 @@ inline QString appStyleSheet() {
             color: #ff6b6b;
             background: #2c1518;
             border: 1px solid #5c2a30;
-            border-radius: 10px;
+            border-radius: 8px;
             padding: 9px;
         }
         QLineEdit, QComboBox {
-            min-height: 36px;
+            min-height: 32px;
             color: #ffffff;
             background: #1c1c1e;
             border: 1px solid rgba(255, 255, 255, 28);
-            border-radius: 14px;
+            border-radius: 7px;
             padding: 0 12px;
             selection-background-color: #2672c8;
         }
@@ -124,14 +132,14 @@ inline QString appStyleSheet() {
             background-color: #1c1c1e;
             color: #ffffff;
             border: 1px solid rgba(255, 255, 255, 36);
-            border-radius: 14px;
+            border-radius: 7px;
             padding: 6px;
         }
         QMenu::item {
             background: transparent;
             color: #ffffff;
-            padding: 8px 16px;
-            margin: 2px 4px;
+            padding: 6px 12px;
+            margin: 1px 2px;
             border-radius: 8px;
         }
         QMenu::item:selected { background: rgba(38, 114, 200, 90); }
@@ -141,12 +149,12 @@ inline QString appStyleSheet() {
             margin: 6px 12px;
         }
         QPushButton {
-            min-height: 36px;
+            min-height: 32px;
             color: #ffffff;
             background: #1c1c1e;
             border: 1px solid rgba(255, 255, 255, 24);
-            border-radius: 18px;
-            padding: 0 16px;
+            border-radius: 6px;
+            padding: 0 13px;
         }
         QPushButton:hover { background: #2c2c2e; }
         QPushButton:disabled { color: #636366; background: #1c1c1e; }

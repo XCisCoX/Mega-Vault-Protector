@@ -143,7 +143,7 @@ RowParts makeRow(QWidget* parent, const int height, const QString& name = {}) {
 QString rowStyle(const char* name) {
     return QStringLiteral(
                "QListWidget#%1 { background: palette(base); border: 1px solid palette(midlight);"
-               " border-radius: 14px; outline: none; }"
+               " border-radius: 6px; outline: none; }"
                "QListWidget#%1::item { border: none; background: transparent; }"
                "QListWidget#%1::item:hover { background: palette(midlight); }"
                "QListWidget#%1::item:selected { background: rgba(38, 114, 200, 70); }")
@@ -187,17 +187,17 @@ SyncPage::SyncPage(SyncEngine* engine, std::shared_ptr<core::Vault> vault, QWidg
     barLayout->setSpacing(10);
 
     back_ = new QPushButton(QStringLiteral("Back"), bar);
-    icons::withText(back_, QStringLiteral("arrow-left"));
+    icons::withText(back_, QStringLiteral("arke/arrow-left"));
     back_->setObjectName(QStringLiteral("syncBack"));
     back_->setCursor(Qt::PointingHandCursor);
     back_->setFocusPolicy(Qt::NoFocus);
     back_->setStyleSheet(QStringLiteral(
-        "QPushButton { color: #2672c8; background: transparent; border: none;"
+        "QPushButton { color: palette(highlight); background: transparent; border: none;"
         " padding: 2px; min-height: 28px; font: 600 13px \"Segoe UI\"; }"
-        "QPushButton:hover { color: #5aa6f0; }"));
+        "QPushButton:hover { color: palette(text); }"));
     auto* title = new QLabel(QStringLiteral("Sync"), bar);
     title->setStyleSheet(QStringLiteral(
-        "color: white; background: transparent; font: 600 15px \"Segoe UI\";"));
+        "color: palette(text); background: transparent; font: 600 15px \"Segoe UI\";"));
     account_ = quietLabel(bar);
     account_->setObjectName(QStringLiteral("syncAccount"));
     account_->setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -209,7 +209,7 @@ SyncPage::SyncPage(SyncEngine* engine, std::shared_ptr<core::Vault> vault, QWidg
     signOutButton_->setStyleSheet(QStringLiteral(
         "QPushButton { color: %1; background: transparent; border: none;"
         " padding: 2px 8px; min-height: 28px; font: 12px \"Segoe UI\"; }"
-        "QPushButton:hover { color: white; }"
+        "QPushButton:hover { color: palette(text); }"
         "QPushButton:disabled { color: palette(placeholder-text); }")
                                        .arg(QString::fromLatin1(kSecondary)));
     barLayout->addWidget(back_);
@@ -264,13 +264,13 @@ SyncPage::SyncPage(SyncEngine* engine, std::shared_ptr<core::Vault> vault, QWidg
     signInCard_->setAttribute(Qt::WA_StyledBackground, true);
     signInCard_->setStyleSheet(QStringLiteral(
         "QFrame#syncSignInCard { background: palette(base);"
-        " border: 1px solid palette(midlight); border-radius: 22px; }"
-        "QFrame#syncSignInCard QLineEdit { min-height: 38px; color: white;"
+        " border: 1px solid palette(midlight); border-radius: 12px; }"
+        "QFrame#syncSignInCard QLineEdit { min-height: 32px; color: palette(text);"
         " background: palette(alternate-base); border: 1px solid palette(midlight);"
-        " border-radius: 14px; padding: 0 12px; font-size: 13px; }"
-        "QFrame#syncSignInCard QLineEdit:focus { border: 1px solid #2672c8; }"
-        "QFrame#syncSignInCard QPushButton#syncSignIn { min-height: 40px; color: white;"
-        " background: #2672c8; border: 1px solid #2672c8; border-radius: 16px;"
+        " border-radius: 6px; padding: 0 12px; font-size: 13px; }"
+        "QFrame#syncSignInCard QLineEdit:focus { border: 1px solid palette(highlight); }"
+        "QFrame#syncSignInCard QPushButton#syncSignIn { min-height: 34px; color: palette(highlighted-text);"
+        " background: palette(highlight); border: 1px solid palette(highlight); border-radius: 6px;"
         " font: 600 13px \"Segoe UI\"; }"
         "QFrame#syncSignInCard QPushButton#syncSignIn:hover { background: #2168b8; }"
         "QFrame#syncSignInCard QPushButton#syncSignIn:disabled {"
@@ -281,7 +281,7 @@ SyncPage::SyncPage(SyncEngine* engine, std::shared_ptr<core::Vault> vault, QWidg
 
     auto* cardTitle = new QLabel(QStringLiteral("Sign in to sync"), signInCard_);
     cardTitle->setStyleSheet(QStringLiteral(
-        "color: white; background: transparent; font: 600 19px \"Segoe UI\";"));
+        "color: palette(text); background: transparent; font: 600 19px \"Segoe UI\";"));
     auto* cardText = new QLabel(
         QStringLiteral("Use the account that owns this vault. Your vault password is never "
                        "asked for here, and the account password is never stored."),
@@ -357,27 +357,27 @@ SyncPage::SyncPage(SyncEngine* engine, std::shared_ptr<core::Vault> vault, QWidg
     workLayout->addWidget(vaultBox_);
 
     chooseFolder_ = new QPushButton(QStringLiteral("Choose folder"), work_);
-    icons::withText(chooseFolder_, QStringLiteral("folder-open"));
+    icons::withText(chooseFolder_, QStringLiteral("arke/folder"));
     chooseFolder_->setObjectName(QStringLiteral("syncChooseFolder"));
     chooseFolder_->setCursor(Qt::PointingHandCursor);
     chooseFolder_->setMinimumHeight(44);
     chooseFolder_->setStyleSheet(QStringLiteral(
         "QPushButton#syncChooseFolder { text-align: left; padding: 0 14px;"
         " min-height: 44px; color: palette(text); background: palette(alternate-base);"
-        " border: 1px solid palette(midlight); border-radius: 14px;"
+        " border: 1px solid palette(midlight); border-radius: 6px;"
         " font-size: 13px; }"
         "QPushButton#syncChooseFolder:hover { background: palette(midlight); }"
         "QPushButton#syncChooseFolder:disabled { color: palette(placeholder-text); }"));
     workLayout->addWidget(chooseFolder_);
 
     run_ = new QPushButton(QStringLiteral("Sync now"), work_);
-    icons::withText(run_, QStringLiteral("refresh-cw"));
+    icons::withText(run_, QStringLiteral("arke/refresh"));
     run_->setObjectName(QStringLiteral("syncRun"));
     run_->setCursor(Qt::PointingHandCursor);
     run_->setMinimumHeight(40);
     run_->setStyleSheet(QStringLiteral(
-        "QPushButton#syncRun { min-height: 40px; color: white; background: #2672c8;"
-        " border: 1px solid #2672c8; border-radius: 16px;"
+        "QPushButton#syncRun { min-height: 34px; color: palette(highlighted-text); background: palette(highlight);"
+        " border: 1px solid palette(highlight); border-radius: 6px;"
         " font: 600 13px \"Segoe UI\"; }"
         "QPushButton#syncRun:hover { background: #2168b8; }"
         "QPushButton#syncRun:disabled { color: palette(placeholder-text); background: palette(midlight);"
@@ -402,7 +402,7 @@ SyncPage::SyncPage(SyncEngine* engine, std::shared_ptr<core::Vault> vault, QWidg
     progress_->setStyleSheet(QStringLiteral(
         "QProgressBar { background: palette(alternate-base); border: none; border-radius: 3px;"
         " min-height: 6px; max-height: 6px; }"
-        "QProgressBar::chunk { background: #2672c8; border-radius: 3px; }"));
+        "QProgressBar::chunk { background: palette(highlight); border-radius: 3px; }"));
     auto* progressLine = new QHBoxLayout();
     progressLine->setContentsMargins(0, 0, 0, 0);
     progressLine->setSpacing(8);
@@ -414,9 +414,9 @@ SyncPage::SyncPage(SyncEngine* engine, std::shared_ptr<core::Vault> vault, QWidg
     stop_->setCursor(Qt::PointingHandCursor);
     stop_->setFocusPolicy(Qt::NoFocus);
     stop_->setStyleSheet(QStringLiteral(
-        "QPushButton { color: #2672c8; background: transparent; border: none;"
+        "QPushButton { color: palette(highlight); background: transparent; border: none;"
         " padding: 0 4px; min-height: 28px; font: 600 12px \"Segoe UI\"; }"
-        "QPushButton:hover { color: #5aa6f0; }"));
+        "QPushButton:hover { color: palette(text); }"));
     progressLine->addWidget(progressText_, 1);
     progressLine->addWidget(stop_);
     progressLayout->addWidget(progress_);
@@ -448,7 +448,7 @@ SyncPage::SyncPage(SyncEngine* engine, std::shared_ptr<core::Vault> vault, QWidg
     selectAll_->setStyleSheet(QStringLiteral(
         "QPushButton { background: transparent; border: none; color: palette(link);"
         " padding: 0 4px; min-height: 24px; font: 600 12px \"Segoe UI\"; }"
-        "QPushButton:hover { color: white; }"));
+        "QPushButton:hover { color: palette(text); }"));
     itemsHead->addWidget(selectAll_);
     itemsLayout->addLayout(itemsHead);
 
@@ -463,13 +463,13 @@ SyncPage::SyncPage(SyncEngine* engine, std::shared_ptr<core::Vault> vault, QWidg
 
     const QString actionStyle = QStringLiteral(
         "QPushButton { background: palette(alternate-base); color: palette(text);"
-        " border: 1px solid palette(midlight); border-radius: 12px; padding: 0 10px;"
+        " border: 1px solid palette(midlight); border-radius: 6px; padding: 0 10px;"
         " min-height: 30px; font: 600 12px \"Segoe UI\"; }"
         "QPushButton:hover { background: palette(midlight); }"
         "QPushButton:disabled { color: palette(placeholder-text); }");
     const QString dangerStyle = QStringLiteral(
         "QPushButton { background: transparent; color: #ff6b6b;"
-        " border: 1px solid #ff6b6b; border-radius: 12px; padding: 0 10px;"
+        " border: 1px solid #ff6b6b; border-radius: 6px; padding: 0 10px;"
         " min-height: 30px; font: 600 12px \"Segoe UI\"; }"
         "QPushButton:hover { color: #ff8f85; border-color: #ff8f85; }"
         "QPushButton:disabled { color: palette(placeholder-text); border-color: palette(midlight); }");
@@ -917,7 +917,7 @@ void SyncPage::rebuildVaults() {
             parts.row);
         nameLabel->setFont(rowFont());
         nameLabel->setStyleSheet(QStringLiteral(
-            "color: white; background: transparent;"));
+            "color: palette(text); background: transparent;"));
         nameLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         nameLabel->setAttribute(Qt::WA_TransparentForMouseEvents, true);
         auto* usage = quietLabel(parts.row);

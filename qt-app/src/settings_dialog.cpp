@@ -161,7 +161,7 @@ protected:
         font.setWeight(QFont::DemiBold);
         p.setFont(font);
         p.drawText(band.adjusted(14, 0, -14, 0), Qt::AlignVCenter | Qt::AlignLeft, tr("Library"));
-        const QString names[]{QStringLiteral("lock"), QStringLiteral("settings"), QStringLiteral("search")};
+        const QString names[]{QStringLiteral("lock"), QStringLiteral("settings"), QStringLiteral("arke/search")};
         const auto ink = palette().color(QPalette::WindowText);
         for (int i = 0; i < 3; ++i) {
             p.drawPixmap(width() - 32 - i * 32, band.top() + 15, icons::lucideSolid(names[i], ink).pixmap(16, 16));
@@ -274,15 +274,15 @@ private:
 
 QIcon categoryIcon(const QString& key) {
     static const QHash<QString, QPair<QString, QColor>> symbols{
-        {"appearance", {"layout-grid", QColor(68, 128, 233)}},
-        {"tags", {"bookmark-plus", QColor(221, 130, 42)}},
-        {"playback", {"rows-3", QColor(213, 78, 123)}},
+        {"appearance", {"arke/view-grid", QColor(68, 128, 233)}},
+        {"tags", {"arke/tag", QColor(221, 130, 42)}},
+        {"playback", {"arke/view-list", QColor(213, 78, 123)}},
         {"thumbnails", {"scan", QColor(52, 155, 140)}},
-        {"templates", {"square-pen", QColor(120, 99, 213)}},
-        {"extensions", {"plus", QColor(89, 113, 156)}},
-        {"security", {"lock", QColor(51, 153, 94)}},
+        {"templates", {"arke/rename", QColor(120, 99, 213)}},
+        {"extensions", {"arke/bolt", QColor(89, 113, 156)}},
+        {"security", {"arke/lock", QColor(51, 153, 94)}},
         {"network", {"wifi", QColor(36, 140, 212)}},
-        {"updates", {"download", QColor(96, 114, 139)}}
+        {"updates", {"arke/update", QColor(96, 114, 139)}}
     };
     const auto symbol = symbols.value(key);
     QPixmap icon(48, 48);
@@ -404,7 +404,7 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
     // Keep local styling palette-based; refresh Qt 5's cached brushes on palette changes.
     setStyleSheet(QStringLiteral(
         "QWidget#settingsPage { background: palette(window); color: palette(window-text); }"
-        "QFrame#settingsCard { background: palette(base); border: 1px solid rgba(255, 255, 255, 24); border-radius: 16px; }"
+        "QFrame#settingsCard { background: palette(base); border: 1px solid rgba(255, 255, 255, 24); border-radius: 9px; }"
         "QLabel { background: transparent; }"
         "QLabel[secondary=\"true\"] { font-size: 13px; }"
         "QPushButton[settingsAction=\"true\"] { color: #8ec8ff; background: transparent; border: none; border-radius: 8px; padding: 0 12px; font-weight: 600; }"
@@ -422,7 +422,7 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
         "QListWidget::item { min-height: 46px; border-bottom: 1px solid palette(midlight); }"
         "QListWidget::item:selected { background: palette(highlight); color: palette(highlighted-text); }"
         "QListWidget#settingsNavigation { background: transparent; border: none; padding: 2px; }"
-        "QListWidget#settingsNavigation::item { min-height: 42px; padding: 0 9px; border-radius: 11px; border: none; color: palette(window-text); }"
+        "QListWidget#settingsNavigation::item { min-height: 38px; padding: 0 9px; border-radius: 6px; border: none; color: palette(window-text); }"
         "QListWidget#settingsNavigation::item:selected { background: rgba(38, 114, 200, 90); color: palette(window-text); }"
         "QListWidget#settingsNavigation::item:hover:!selected { background: rgba(255, 255, 255, 24); }"
         "QListWidget#settingsNavigation::item:disabled { color: palette(placeholder-text); }"
@@ -431,7 +431,7 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
         "QTabBar::tab:hover { background: palette(alternate-base); }"
         "QPushButton[themeSegment=\"true\"] { min-height: 104px; padding: 0; border: 0; }"
         "QPushButton[accentSwatch=\"true\"] { min-height: 44px; padding: 0; border: 0; }"
-        "QLineEdit#settingsSearch { border-radius: 18px; min-height: 26px; padding: 5px 14px; }"
+        "QLineEdit#settingsSearch { border-radius: 7px; min-height: 26px; padding: 5px 14px; }"
         "QLabel#sectionHeading { font-size: 24px; font-weight: 600; }"
         "QLabel#groupHeading { font-size: 14px; font-weight: 600; }"
         "QStackedWidget#settingsSections { background: transparent; }"
@@ -448,7 +448,7 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
     auto* header = new QHBoxLayout(headerHost);
     header->setContentsMargins(0, 0, 0, 0);
     auto* back = action(QString(), QStringLiteral("settingsBack"), this);
-    icons::apply(back, QStringLiteral("arrow-left"));
+    icons::apply(back, QStringLiteral("arke/arrow-left"));
     back->setIconSize(QSize(20, 20));
     back->setAccessibleName(QStringLiteral("Back to library"));
     back->setToolTip(QStringLiteral("Back to library"));
@@ -462,7 +462,7 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
     search->setObjectName(QStringLiteral("settingsSearch"));
     search->setAccessibleName(QStringLiteral("Find settings"));
     search->setPlaceholderText(QStringLiteral("Find settings  (Ctrl+F)"));
-    auto* magnifier = search->addAction(icons::lucide(QStringLiteral("search")), QLineEdit::LeadingPosition);
+    auto* magnifier = search->addAction(icons::lucide(QStringLiteral("arke/search")), QLineEdit::LeadingPosition);
     connect(magnifier, &QAction::triggered, search, [search] { search->setFocus(); search->selectAll(); });
     search->setClearButtonEnabled(true);
     search->setMinimumWidth(0);
@@ -475,7 +475,7 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
     auto* stack = qobject_cast<QStackedWidget*>(parent);
     auto* rail = new SettingsGlass(this, stack ? stack->currentWidget() : nullptr);
     rail->setObjectName(QStringLiteral("settingsGlass"));
-    rail->setFixedWidth(226);
+    rail->setFixedWidth(224);
     auto* railLayout = new QVBoxLayout(rail);
     railLayout->setContentsMargins(7, 9, 7, 9);
     auto* nav = new QListWidget(rail);
@@ -605,6 +605,9 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
             QStringLiteral("Encrypted local-first vault. Licensed under AGPL-3.0; bundled "
                            "Telegram player assets keep their GPL-3.0-or-later notices."),
             this, true));
+        aboutCard->addWidget(textLabel(QStringLiteral(
+            "File browser icons from Arke. Copyright (C) 2026 Koimsurai. "
+            "Adapted for Mega Vault on 2026-12-28 under AGPL-3.0-only with the additional terms in NOTICE."), this, true));
     }
     auto* updateCard = card(updates);
     auto toggle = [this, updateCard](const QString& title, const QString& detail, const QString& key, bool fallback, const QString& name) {
@@ -715,6 +718,18 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
         rail->update();
         preview->update();
         if (settingsHeader_) settingsHeader_->update();
+    });
+
+    auto* layoutCard = card(appearance);
+    auto* libraryStyle = new QComboBox(this);
+    libraryStyle->setObjectName(QStringLiteral("libraryStyle"));
+    libraryStyle->setAccessibleName(QStringLiteral("Library layout"));
+    libraryStyle->addItems({QStringLiteral("Sidebar"), QStringLiteral("Classic")});
+    libraryStyle->setCurrentIndex(QSettings().value(QStringLiteral("gallery/explorer"), true).toBool() ? 0 : 1);
+    row(layoutCard, QStringLiteral("Library layout"), QStringLiteral("Choose where tabs and vault controls appear."), libraryStyle);
+    connect(libraryStyle, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int index) {
+        QSettings().setValue(QStringLiteral("gallery/explorer"), index == 0);
+        emit appearanceChanged();
     });
 
     auto* plugins = section(QStringLiteral("extensions"), QStringLiteral("Extensions"),
@@ -1100,7 +1115,7 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
     nav->setCurrentRow(0);
     pages->setCurrentIndex(pageForSection.value(QStringLiteral("appearance"), 0));
     connect(qApp, &QApplication::paletteChanged, search, [magnifier] {
-        magnifier->setIcon(icons::lucide(QStringLiteral("search")));
+        magnifier->setIcon(icons::lucide(QStringLiteral("arke/search")));
     });
     const bool unlocked = vault_ && vault_->is_unlocked();
     changePasswordButton_->setEnabled(unlocked); regenerateButton_->setEnabled(unlocked); addTagButton_->setEnabled(unlocked);

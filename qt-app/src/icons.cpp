@@ -15,8 +15,10 @@ constexpr int kSizes[] = {16, 20, 32, 64};
 constexpr int kDisabledAlpha = 80;
 
 QPixmap tinted(const int size, const QColor& color, const QString& name) {
-    const QString path = QStringLiteral(":/icons/lucide/") + name + QLatin1Char('-')
-        + QString::number(size) + QStringLiteral(".png");
+    const QString path = name.startsWith(QStringLiteral("arke/"))
+        ? QStringLiteral(":/") + name + QStringLiteral(".png")
+        : QStringLiteral(":/icons/lucide/") + name + QLatin1Char('-')
+            + QString::number(size) + QStringLiteral(".png");
     QPixmap source(path);
     if (source.isNull()) {
         return QPixmap();

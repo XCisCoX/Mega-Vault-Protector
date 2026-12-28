@@ -1,3 +1,4 @@
+#include "videovault/app/icons.hpp"
 #include "videovault/app/proxy_settings.hpp"
 #include "videovault/app/plugin_host.hpp"
 #include "videovault/app/plugin_audio.hpp"
@@ -575,9 +576,9 @@ QWidget *PluginHost::manager(const std::shared_ptr<core::Vault> &vault, QWidget 
             panel->setAttribute(Qt::WA_StyledBackground, true);
             panel->setStyleSheet(QStringLiteral(
                 "QFrame#pluginCard { background: palette(base);"
-                " border: 1px solid palette(midlight); border-radius: 14px; }"));
+                " border: 1px solid palette(midlight); border-radius: 8px; }"));
             auto *box = new QVBoxLayout(panel);
-            box->setContentsMargins(14, 12, 14, 12);
+            box->setContentsMargins(12, 10, 12, 10);
             box->setSpacing(8);
             auto *top = new QHBoxLayout;
             auto *title = new QLabel(m.name, panel);
@@ -708,6 +709,7 @@ QWidget *PluginHost::manager(const std::shared_ptr<core::Vault> &vault, QWidget 
     status->setTextFormat(Qt::PlainText);
     layout->addWidget(status);
     auto *installButton = new QPushButton("Install extension manifest…", page);
+    icons::apply(installButton, QStringLiteral("arke/plus"));
     installButton->setObjectName("installPlugin");
     layout->addWidget(installButton, 0, Qt::AlignLeft);
     connect(installButton, &QPushButton::clicked, page, [this, page, status, rebuild] {
@@ -737,13 +739,14 @@ MusicPluginPage::MusicPluginPage(PluginHost *host, QWidget *parent)
     auto *layout = new QVBoxLayout(this);
     layout->setContentsMargins(20, 16, 20, 16);
     auto *top = new QHBoxLayout;
-    auto *back = new QPushButton("‹ Library", this);
+    auto *back = new QPushButton("Library", this);
+    icons::apply(back, QStringLiteral("arke/arrow-left"));
     back->setObjectName("musicBack");
     back_ = back;
     top->addWidget(back);
     auto *title = new QLabel("Music", this);
     auto font = title->font();
-    font.setPointSize(17);
+    font.setPixelSize(16);
     font.setBold(true);
     title->setFont(font);
     title_ = title;
@@ -763,6 +766,7 @@ MusicPluginPage::MusicPluginPage(PluginHost *host, QWidget *parent)
     query_->setPlaceholderText("Search Monochrome songs, artists and albums");
     query_->setMaxLength(200);
     auto *searchButton = new QPushButton("Search", this);
+    icons::apply(searchButton, QStringLiteral("arke/search"));
     searchButton->setObjectName("musicSearchButton");
     searchRow->addWidget(query_, 1);
     searchRow->addWidget(searchButton);
@@ -770,11 +774,18 @@ MusicPluginPage::MusicPluginPage(PluginHost *host, QWidget *parent)
     connect(searchButton, &QPushButton::clicked, this, &MusicPluginPage::search);
     connect(query_, &QLineEdit::returnPressed, this, &MusicPluginPage::search);
     auto *filters = new QHBoxLayout;
+    filters->setSpacing(4);
     auto *group = new QButtonGroup(this);
     int n = 0;
     for (const auto &name : QStringList{"All", "Songs", "Artists", "Albums"}) {
         const int value = n++;
         auto *b = new QPushButton(name, this);
+        b->setStyleSheet(QStringLiteral(
+            "QPushButton { background: transparent; padding: 5px 12px; border: 1px solid transparent;"
+            " border-radius: 5px; color: palette(text); }"
+            "QPushButton:hover { background: palette(alternate-base); }"
+            "QPushButton:checked { background: palette(midlight); font-weight: 600; }"
+            "QPushButton:focus { border-color: palette(highlight); }"));
         b->setCheckable(true);
         b->setChecked(value == 0);
         group->addButton(b);
@@ -788,6 +799,10 @@ MusicPluginPage::MusicPluginPage(PluginHost *host, QWidget *parent)
     layout->addLayout(filters);
     results_ = new QListWidget(this);
     results_->setObjectName("musicResults");
+    results_->setStyleSheet(QStringLiteral(
+        "QListWidget { border: 1px solid palette(midlight); border-radius: 6px; padding: 4px; }"
+        "QListWidget::item { padding: 5px 8px; border-radius: 4px; }"
+        "QListWidget::item:hover:!selected { background: palette(alternate-base); }"));
     results_->setIconSize(QSize(42, 42));
     results_->setUniformItemSizes(true);
     layout->addWidget(results_, 1);
@@ -811,6 +826,7 @@ MusicPluginPage::MusicPluginPage(PluginHost *host, QWidget *parent)
     seek_->setAccessibleName("Playback position");
     controls->addWidget(seek_, 1);
     download_ = new QPushButton("Download to vault", this);
+    icons::apply(download_, QStringLiteral("arke/place-download"));
     download_->setObjectName("pluginDownload");
     download_->setEnabled(false);
     controls->addWidget(download_);

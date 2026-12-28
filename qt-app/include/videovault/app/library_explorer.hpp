@@ -24,7 +24,9 @@
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QStackedWidget>
+#include <QScrollBar>
 #include <QTabBar>
+#include <QMenu>
 #include <QToolButton>
 #include <QTreeWidget>
 #include <algorithm>
@@ -45,10 +47,38 @@ class LibraryExplorer final : public QObject {
     MainWindow& w;
     QWidget* page;
     QWidget* preview;
-    QTabBar* tabs;
+    class TitleTabs final : public QTabBar {
+    public:
+        using QTabBar::QTabBar;
+        void fit(int room) {
+            const int next = std::clamp(room / std::max(count(), 1), 56, 184);
+            if (next == tabWidth) return;
+            tabWidth = next;
+            // Recompute Qt's cached tab rectangles after the available width changes.
+            QEvent change(QEvent::StyleChange);
+            QTabBar::changeEvent(&change);
+            updateGeometry();
+        }
+    protected:
+        QSize tabSizeHint(int index) const override {
+            auto size = QTabBar::tabSizeHint(index);
+            size.setWidth(std::min(tabWidth, std::max(108, size.width())));
+            return size;
+        }
+    private:
+        int tabWidth = 184;
+    };
+    TitleTabs* tabs;
+    QPushButton* addTab;
+    QPushButton* allTabs;
+    QWidget* navigation;
+    QHBoxLayout* pathRow;
+    std::function<void(bool)> switchLayout;
+    std::function<void(bool, bool)> placeCommands;
+    int commandMode = -1;
     QVector<Tab> locations{Tab{}};
     int active = 0;
-    QPushButton *back, *forward, *up, *split, *info, *toggle;
+    QPushButton *back, *forward, *up, *split, *info;
     QWidget *second, *quick;
     QPushButton* sidebarButton = nullptr;
     QPushButton* editFolder = nullptr;
@@ -112,8 +142,12 @@ class LibraryExplorer final : public QObject {
         saveTab();
         const QSignalBlocker block(tabs);
         locations.removeAt(i);
+        // Closing a background tab preserves the current folder and query.
+        if (i < active) --active;
+        else if (i == active) active = std::min(active, locations.size() - 1);
         tabs->removeTab(i);
-        activate(tabs->currentIndex());
+        tabs->setCurrentIndex(active);
+        activate(active);
     }
     void step(bool previous) {
         if (w.pluginFolder_) return;
@@ -137,7 +171,7 @@ class LibraryExplorer final : public QObject {
         b->setCursor(Qt::PointingHandCursor);
         b->setFixedSize(30, 30);
         b->setIconSize(QSize(16, 16));
-        if (!icon.isEmpty()) icons::apply(b, icon, icons::Tone::Quiet);
+        if (!icon.isEmpty()) icons::apply(b, QStringLiteral("arke/") + icon, icons::Tone::Quiet);
         b->setStyleSheet(QStringLiteral(
             "QPushButton { background: transparent; padding: 0; min-height: 28px; border: 0; border-radius: 6px; }"
             "QPushButton:hover { background: rgba(140,140,150,38); }"
@@ -145,40 +179,18 @@ class LibraryExplorer final : public QObject {
             "QPushButton:focus { border: 1px solid palette(highlight); }"));
         return b;
     }
-    void updateTabButtons() {
-        for (int i = 0; i < tabs->count(); ++i) {
-            auto* close = tabs->tabButton(i, QTabBar::RightSide);
-            if (tabs->count() == 1) {
-                if (close) {
-                    tabs->setTabButton(i, QTabBar::RightSide, nullptr);
-                    close->deleteLater();
-                }
-                continue;
-            }
-            if (close) continue;
-            auto* x = action(tabs, "x", "Close tab (Ctrl+W)");
-            x->setIconSize(QSize(12, 12));
-            x->setFixedSize(18, 18);
-            x->setStyleSheet(QStringLiteral(
-                "QPushButton { background: transparent; padding: 0; min-height: 16px; border: 0; border-radius: 4px; }"
-                "QPushButton:hover { background: rgba(140,140,150,60); }"));
-            tabs->setTabButton(i, QTabBar::RightSide, x);
-            connect(x, &QPushButton::clicked, this, [this, x] {
-                for (int n = 0; n < tabs->count(); ++n)
-                    if (tabs->tabButton(n, QTabBar::RightSide) == x) { closeTab(n); return; }
-            });
-        }
-    }
-
-    // Keep an equal amount of space on either side of the search field.
-    // The vacant portions are real Windows caption hit targets.
+    // Arke reserves space for the drag region before folding the strip.
     void resizeTitleSearch() {
         if (!enabled || !w.explorerCaption_) return;
         const int width = page->width();
-        const int rest = std::clamp(qRound(0.45 * (width - (w.folderPaneCollapsed_ ? 0 : 208))), 280, 600);
-        const int text = w.searchEdit_->fontMetrics().horizontalAdvance(w.searchEdit_->text()) + 78;
-        const int desired = std::min(std::max(rest, text), std::max(160, width - 440));
-        if (w.searchEdit_->minimumWidth() != desired) w.searchEdit_->setFixedWidth(desired);
+        const int search = std::clamp(std::min(width / 3, width - 580), 174, 440);
+        if (w.searchEdit_->minimumWidth() != search) w.searchEdit_->setFixedWidth(search);
+        const int room = std::max(100, width - search - 208 - 102 - 64);
+        const bool overflow = tabs->count() * 78 > room - 32;
+        allTabs->setVisible(overflow);
+        const int limit = room - (overflow ? 64 : 32);
+        tabs->fit(limit);
+        if (tabs->maximumWidth() != limit) tabs->setMaximumWidth(limit);
     }
 
     void makeCaption(QHBoxLayout* top, QPushButton* refresh) {
@@ -200,10 +212,10 @@ class LibraryExplorer final : public QObject {
         tools->addWidget(mark);
         tools->addSpacing(3);
         for (auto* b : {back, forward, refresh}) tools->addWidget(b);
-        editFolder = action(leading, "pencil", "Rename current folder");
+        editFolder = action(leading, "rename", "Rename current folder");
         tools->addWidget(editFolder);
         tools->addStretch();
-        sidebarButton = action(leading, {}, "Toggle sidebar");
+        sidebarButton = action(leading, "sidebar", "Toggle sidebar");
         sidebarButton->setObjectName(QStringLiteral("titleSidebar"));
         tools->addWidget(sidebarButton);
         connect(sidebarButton, &QPushButton::clicked, this, [this] {
@@ -213,16 +225,16 @@ class LibraryExplorer final : public QObject {
             if (w.currentFolderId_) w.beginRenameFolder(w.currentFolderId_);
         });
         row->addWidget(leading);
+        row->addWidget(navigation);
         row->addStretch();
-        row->addStretch();
-        row->addSpacing(208 - 3 * 34);
+        row->addSpacing(12);
         w.addCaptionButtons(host, row);
         top->addWidget(host, 1);
-        searchIcon = w.searchEdit_->addAction(icons::lucide(QStringLiteral("search"), icons::Tone::Quiet),
+        searchIcon = w.searchEdit_->addAction(icons::lucide(QStringLiteral("arke/search"), icons::Tone::Quiet),
             QLineEdit::LeadingPosition);
         searchIcon->setText(QStringLiteral("Search (Ctrl+F)"));
         connect(searchIcon, &QAction::triggered, w.searchEdit_, [this] { w.searchEdit_->setFocus(); });
-        connect(w.searchEdit_, &QLineEdit::textChanged, this, [this] { resizeTitleSearch(); });
+
     }
 
     void makeSplit() {
@@ -244,7 +256,7 @@ class LibraryExplorer final : public QObject {
             " border:0; border-radius:6px; padding:4px 8px; min-height:22px; }"
             "QPushButton:hover { background: rgba(140,140,150,45); }"));
         path->setToolTip(QStringLiteral("Swap folders with the main pane"));
-        auto* close = action(second, QStringLiteral("x"), QStringLiteral("Close split view"));
+        auto* close = action(second, QStringLiteral("close"), QStringLiteral("Close split view"));
         row->addWidget(parentFolder);
         row->addWidget(path, 1);
         row->addWidget(close);
@@ -293,48 +305,186 @@ class LibraryExplorer final : public QObject {
         }
     }
 
-    void makeQuickLinks() {
+    void makeQuickLinks(QHBoxLayout* top, QToolButton* sync, QPushButton* lock) {
         quick = new QWidget(w.folderPane_);
+        quick->setObjectName(QStringLiteral("vaultShortcuts"));
+        auto* panel = static_cast<QVBoxLayout*>(w.folderPane_->layout());
+        panel->insertWidget(0, quick, 0, Qt::AlignTop);
+        quick->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Maximum);
         auto* grid = new QGridLayout(quick);
-        grid->setContentsMargins(0, 0, 0, 6);
-        grid->setSpacing(1);
-        auto link = [this, grid](int i, const char* text, const char* icon, const char* color, auto fn) {
-            auto* b = new QToolButton(quick);
-            b->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
-            if (i == 5) {
-                QPixmap note(40,40);
-                note.fill(Qt::transparent);
-                QPainter p(&note);
-                p.setRenderHint(QPainter::Antialiasing);
-                p.setBrush(QColor(QString::fromLatin1(color)));
-                p.setPen(Qt::NoPen);
-                p.drawEllipse(3,25,12,10);
-                p.drawEllipse(23,21,12,10);
-                p.drawRect(11,9,4,22);
-                p.drawRect(31,5,4,21);
-                p.drawPolygon(QPolygon({QPoint(11,9),QPoint(35,4),QPoint(35,11),QPoint(11,16)}));
-                p.end();
-                b->setIcon(QIcon(note));
-            } else b->setIcon(icons::lucideSolid(QString::fromLatin1(icon), QColor(QString::fromLatin1(color))));
-            b->setText(QString::fromLatin1(text));
+        grid->setContentsMargins(0, 0, 0, 4);
+        grid->setSpacing(2);
+        grid->setAlignment(Qt::AlignTop);
+        auto* home = action(quick, "kf-home", "Home");
+        home->setObjectName(QStringLiteral("libraryHome"));
+        connect(home, &QPushButton::clicked, this, [this] {
+            w.searchEdit_->clear();
+            w.tagFilterButton_->setSelectedTags({});
+            w.searchTimer_->stop();
+            w.openFolder(0);
+        });
+        auto* addFiles = new QToolButton(quick);
+        auto* note = new QToolButton(quick);
+        auto* record = new QToolButton(quick);
+        auto place = [](QToolButton* b, const QString& text, const QString& icon, const QString& hint) {
+            b->setIcon(QIcon(QStringLiteral(":/arke/place-") + icon + QStringLiteral(".png")));
+            b->setText(text);
+            b->setAccessibleName(text);
+            b->setToolTip(hint);
             b->setCursor(Qt::PointingHandCursor);
-            b->setIconSize(QSize(19, 19));
-            b->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-            b->setFixedHeight(52);
+            b->setFocusPolicy(Qt::StrongFocus);
             b->setStyleSheet(QStringLiteral(
-                "QToolButton { font: 12px 'Segoe UI'; color: palette(text); border: none; background: transparent;"
-                " padding: 2px; border-radius: 6px; } QToolButton:hover { background: rgba(140,140,150,34); }"
-                "QToolButton:focus { border: 1px solid palette(highlight); }"));
-            grid->addWidget(b, i / 3, i % 3);
-            connect(b, &QToolButton::clicked, this, fn);
+                "QToolButton { font: 12px 'Segoe UI'; color:palette(text); background:transparent;"
+                " padding:1px; border: 1px solid transparent; border-radius:6px; }"
+                "QToolButton:hover { background:rgba(135,135,145,32); }"
+                "QToolButton:focus { border-color:palette(highlight); }"
+                "QToolButton[sharing=\"true\"] { background:rgba(41,174,113,38); border-color:rgba(41,174,113,130); }"));
         };
-        link(0, "Home", "folder-open", "#52bbef", [this] { w.openFolder(0); });
-        link(1, "Import", "download", "#54bc83", [this] { if (w.importButton_->isEnabled()) w.beginImport(); });
-        link(2, "Folder", "folder-plus", "#e7ae4c", [this] { w.beginNewFolder(); });
-        link(3, "Note", "square-pen", "#c48ce7", [this] { w.beginNewNote(); });
-        link(4, "Record", "bookmark-plus", "#4fc3bc", [this] { w.beginNewRecord(); });
-        link(5, "Music", "headphones", "#ed818a", [this] { w.pluginMusicButton_->click(); });
-        static_cast<QVBoxLayout*>(w.folderPane_->layout())->insertWidget(0, quick);
+        place(addFiles, "Import", "download", "Import files into this folder");
+        place(note, "Note", "documents", "Create a note");
+        place(record, "Record", "user", "Create a record");
+        place(sync, "Sync", "cloud", sync->toolTip());
+        place(w.shareButton_, "Connect", "phone", w.shareButton_->toolTip());
+        place(w.pluginMusicButton_, "Music", "music", w.pluginMusicButton_->toolTip());
+        connect(addFiles, &QToolButton::clicked, this, [this] { if (w.importButton_->isEnabled()) w.beginImport(); });
+        connect(note, &QToolButton::clicked, &w, &MainWindow::beginNewNote);
+        connect(record, &QToolButton::clicked, &w, &MainWindow::beginNewRecord);
+        for (auto* b : {lock, w.settingsButton_, w.updateButton_, w.extensionToolsButton_}) {
+            b->setIconSize(QSize(17,17));
+            b->setStyleSheet(home->styleSheet());
+            b->setFixedSize(30,30);
+            b->setAccessibleName(b->toolTip());
+            b->setFocusPolicy(Qt::StrongFocus);
+        }
+        // Move the same controls between layouts, preserving their connections,
+        // sharing indicator, disabled states and conditional visibility.
+        const QList<QToolButton*> tiles{addFiles, note, record, w.pluginMusicButton_, sync, w.shareButton_};
+        placeCommands = [=](bool sidebar, bool narrow) {
+            const int mode = !sidebar ? 0 : narrow ? 1 : 2;
+            if (commandMode == mode) return;
+            commandMode = mode;
+            const bool update = !w.updateButton_->isHidden();
+            const bool tools = !w.extensionToolsButton_->isHidden();
+            while (auto* cell = grid->takeAt(0)) delete cell;
+            quick->setVisible(sidebar);
+            home->setText(narrow ? QString() : tr("Home"));
+            home->setFixedWidth(narrow ? 32 : 126);
+            home->setStyleSheet(QStringLiteral(
+                "QPushButton { background: transparent; padding: 0 6px; border: 0; border-radius:6px;"
+                " min-height:28px; text-align:left; color:palette(text); font:600 13px 'Segoe UI'; }"
+                "QPushButton:hover { background:rgba(140,140,150,32); }"
+                "QPushButton:focus { border:1px solid palette(highlight); }"));
+            if (sidebar) {
+                grid->addWidget(home, 0, 0, 1, narrow ? 1 : 4, Qt::AlignLeft);
+                grid->addWidget(w.settingsButton_, narrow ? 1 : 0, narrow ? 0 : 4, Qt::AlignCenter);
+                grid->addWidget(lock, narrow ? 2 : 0, narrow ? 0 : 5, Qt::AlignCenter);
+                grid->addWidget(w.updateButton_, narrow ? 6 : 3, 0, 1, narrow ? 1 : 3, Qt::AlignCenter);
+                grid->addWidget(w.extensionToolsButton_, narrow ? 7 : 3, narrow ? 0 : 3, 1, narrow ? 1 : 3, Qt::AlignCenter);
+            } else {
+                top->addWidget(w.updateButton_);
+                top->addWidget(w.extensionToolsButton_);
+            }
+            for (int i = 0; i < tiles.size(); ++i) {
+                auto* b = tiles[i];
+                const bool tile = sidebar && !narrow;
+                b->setToolButtonStyle(tile ? Qt::ToolButtonTextUnderIcon : Qt::ToolButtonIconOnly);
+                b->setIconSize(tile ? QSize(22,22) : QSize(18,18));
+                b->setFixedSize(tile ? QSize(65,49) : QSize(32,32));
+                if (tile) grid->addWidget(b, 1 + i / 3, 2 * (i % 3), 1, 2, Qt::AlignCenter);
+                else if (i >= 3) {
+                    if (sidebar) grid->addWidget(b, i, 0, Qt::AlignCenter);
+                    else top->addWidget(b);
+                }
+                b->setVisible(tile || i >= 3);
+            }
+            if (!sidebar) {
+                top->addWidget(w.settingsButton_);
+                top->addWidget(lock);
+            }
+            w.settingsButton_->show();
+            lock->show();
+            w.updateButton_->setVisible(update);
+            w.extensionToolsButton_->setVisible(tools);
+        };
+    }
+
+    void makeTabs() {
+        navigation = new QWidget(w.libraryTop_);
+        auto* row = new QHBoxLayout(navigation);
+        row->setContentsMargins(0,0,0,0);
+        row->setSpacing(2);
+        tabs = new TitleTabs(navigation);
+        tabs->setObjectName(QStringLiteral("libraryTabs"));
+        tabs->setAccessibleName(tr("Open tabs"));
+        tabs->setDocumentMode(true);
+        tabs->setDrawBase(false);
+        tabs->setExpanding(false);
+        tabs->setMovable(true);
+        tabs->setUsesScrollButtons(false);
+        tabs->setElideMode(Qt::ElideMiddle);
+        tabs->setIconSize(QSize(16,16));
+        tabs->setMinimumWidth(84);
+        tabs->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+        tabs->setStyleSheet(QStringLiteral(
+            "QTabBar::tab { background:transparent; color:palette(text); height:30px;"
+            " padding:0 10px; margin:0 1px; min-width:0px;"
+            " border:1px solid transparent; border-radius:6px; font:13px 'Segoe UI'; }"
+            "QTabBar::tab:hover { background:rgba(140,140,150,22); }"
+            "QTabBar::tab:selected { background:rgba(140,140,150,36); border-color:rgba(140,140,150,60); }"));
+        tabs->addTab(folderIcon, tr("Library"));
+        row->addWidget(tabs);
+        allTabs = action(navigation, "view-list", "All tabs");
+        allTabs->hide();
+        row->addWidget(allTabs);
+        addTab = action(navigation, "plus", "New tab (Ctrl+T)");
+        addTab->setObjectName(QStringLiteral("newLibraryTab"));
+        row->addWidget(addTab);
+        connect(addTab, &QPushButton::clicked, this, &LibraryExplorer::newTab);
+        connect(allTabs, &QPushButton::clicked, this, [this] {
+            QMenu menu(page);
+            for (int i = 0; i < tabs->count(); ++i) {
+                auto* entry = menu.addAction(folderIcon, tabs->tabText(i));
+                entry->setCheckable(true);
+                entry->setChecked(i == active);
+                connect(entry, &QAction::triggered, this, [this,i] { tabs->setCurrentIndex(i); });
+            }
+            menu.exec(allTabs->mapToGlobal(QPoint(0, allTabs->height())));
+        });
+        connect(tabs, &QTabBar::tabMoved, this, [this](int from, int to) {
+            locations.move(from, to);
+            active = tabs->currentIndex();
+        });
+        connect(tabs, &QTabBar::currentChanged, this, [this](int index) {
+            if (index == active || index < 0) return;
+            saveTab();
+            activate(index);
+        });
+    }
+
+    void updateTabButtons() {
+        for (int i = 0; i < tabs->count(); ++i) {
+            if (locations.size() == 1) {
+                tabs->setTabButton(i, QTabBar::RightSide, nullptr);
+                continue;
+            }
+            if (tabs->tabButton(i, QTabBar::RightSide)) continue;
+            auto* close = action(tabs, "close", "Close tab");
+            close->setStyleSheet(QStringLiteral(
+                "QPushButton { background:transparent; border:none; padding:0; min-height:16px; border-radius:4px; }"
+                "QPushButton:hover { background:rgba(140,140,150,65); }"));
+            close->setFixedSize(18,18);
+            close->setIconSize(QSize(12,12));
+            tabs->setTabButton(i, QTabBar::RightSide, close);
+            connect(close, &QPushButton::clicked, this, [this, close] {
+                for (int index = 0; index < tabs->count(); ++index) {
+                    if (tabs->tabButton(index, QTabBar::RightSide) == close) {
+                        closeTab(index);
+                        break;
+                    }
+                }
+            });
+        }
+        resizeTitleSearch();
     }
 
     template<class Fn>
@@ -348,71 +498,41 @@ class LibraryExplorer final : public QObject {
 
 public:
     LibraryExplorer(MainWindow& owner, QWidget* parent, QWidget* side, const QIcon& folder,
-                    QLabel* title, QWidget* modes, QLabel* mark, QWidget* commands)
+                    QLabel* title, QWidget* modes, QLabel* mark, QToolButton* syncButton, QPushButton* lock)
         : QObject(parent), w(owner), page(parent), preview(side), folderIcon(folder) {
         auto* bar = w.libraryTop_;
         auto* layout = static_cast<QVBoxLayout*>(bar->layout());
         auto* top = static_cast<QHBoxLayout*>(layout->itemAt(0)->layout());
         auto* filter = static_cast<QHBoxLayout*>(layout->itemAt(1)->layout());
-        auto* nav = new QWidget(bar);
-        auto* navRow = new QHBoxLayout(nav);
-        navRow->setContentsMargins(0,0,0,0);
-        navRow->setSpacing(1);
-        back = action(nav, "arrow-left", "Back (Alt+Left)");
-        forward = action(nav, "arrow-right", "Forward (Alt+Right)");
-        auto* refresh = action(nav, "refresh-cw", "Refresh (F5)");
-        if (w.captionBar_) makeCaption(top, refresh);
-        else for (auto* b : {back, forward, refresh}) navRow->addWidget(b);
-        tabs = new QTabBar(nav);
-        tabs->setObjectName(QStringLiteral("libraryTabs"));
-        tabs->setDocumentMode(true);
-        tabs->setDrawBase(false);
-        tabs->setElideMode(Qt::ElideRight);
-        tabs->setUsesScrollButtons(true);
-        tabs->setExpanding(false);
-        tabs->setIconSize(QSize(16, 16));
-        tabs->setStyleSheet(QStringLiteral(
-            "QTabBar::tab { background: transparent; padding: 0 9px; margin: 0 1px; min-width: 52px;"
-            " max-width: 145px; height: 30px; border: 1px solid transparent; border-radius: 6px; color: palette(text); }"
-            "QTabBar::tab:hover { background: rgba(140,140,150,22); }"
-            "QTabBar::tab:selected { background: rgba(140,140,150,34); border: 1px solid rgba(140,140,150,54); }"));
-        tabs->addTab(folderIcon, QStringLiteral("Library"));
-        navRow->addWidget(tabs);
+        pathRow = filter;
+        back = action(bar, "arrow-left", "Back (Alt+Left)");
+        forward = action(bar, "arrow-right", "Forward (Alt+Right)");
+        auto* refresh = action(bar, "refresh", "Refresh (F5)");
         back->setObjectName(QStringLiteral("libraryBack"));
         forward->setObjectName(QStringLiteral("libraryForward"));
-        auto* plus = action(nav, "plus", "New tab (Ctrl+T)");
-        plus->setObjectName(QStringLiteral("newLibraryTab"));
-        navRow->addWidget(plus);
-        navRow->addStretch();
-        if (!w.explorerCaption_) {
-            top->insertWidget(1, nav, 1);
-            top->setStretch(3, 0);
-        }
+        makeTabs();
+        if (w.captionBar_) makeCaption(top, refresh);
+        else for (auto* b : {back, forward, refresh}) top->insertWidget(top->count()-2, b);
+        if (!w.captionBar_) top->insertWidget(2, navigation);
         up = action(bar, "arrow-up", "Up one folder (Alt+Up)");
         filter->insertWidget(0, up);
         auto* newFolder = action(bar, "folder-plus", "New folder");
         filter->insertWidget(2, newFolder);
-        info = action(bar, "eye", "Preview pane (Alt+P)");
-        split = action(bar, {}, "Split view (F6)");
+        info = action(bar, "preview", "Preview pane (Alt+P)");
+        split = action(bar, "split", "Split view (F6)");
         split->setObjectName(QStringLiteral("splitView"));
         info->setObjectName(QStringLiteral("previewPane"));
         for (auto* b : {info, split}) {
             b->setCheckable(true);
             filter->addWidget(b);
         }
-        makeQuickLinks();
+        makeQuickLinks(top, syncButton, lock);
         makeSplit();
         connect(back, &QPushButton::clicked, this, [this] { step(true); });
         connect(forward, &QPushButton::clicked, this, [this] { step(false); });
         connect(refresh, &QPushButton::clicked, &w, &MainWindow::refreshGallery);
         connect(up, &QPushButton::clicked, &w, &MainWindow::goUpFolder);
         connect(newFolder, &QPushButton::clicked, &w, &MainWindow::beginNewFolder);
-        connect(plus, &QPushButton::clicked, this, &LibraryExplorer::newTab);
-        connect(tabs, &QTabBar::currentChanged, this, [this](int index) {
-            if (index == active || index < 0) return;
-            saveTab();
-            activate(index);
-        });
         connect(split, &QPushButton::clicked, this, [this](bool on) {
             splitOpen = on;
             if (on) {
@@ -448,14 +568,6 @@ public:
         key("F6", [this] { split->click(); });
         key("Alt+P", [this] { info->click(); });
 
-        toggle = new QPushButton(w.libraryBottom_);
-        toggle->setObjectName(QStringLiteral("libraryLayout"));
-        toggle->setCheckable(true);
-        toggle->setCursor(Qt::PointingHandCursor);
-        toggle->setStyleSheet(QStringLiteral("QPushButton { color: palette(text); background: transparent;"
-            " padding: 2px 6px; min-height: 18px; border: none; border-radius: 5px; font-size: 12px; }"
-            "QPushButton:hover { background: rgba(140,140,150,30); }"));
-        static_cast<QHBoxLayout*>(w.libraryBottom_->layout())->insertWidget(0, toggle);
         const auto oldPane = w.folderPane_->styleSheet();
         const auto oldModeButton = w.viewModeGroup_->button(0)->styleSheet();
         const auto oldImport = w.importButton_->styleSheet();
@@ -465,15 +577,16 @@ public:
         connect(qApp, &QApplication::paletteChanged, this, [this] {
             QTimer::singleShot(0, this, [this] { applyColors(); });
         });
-        const auto switchLayout = [=](bool on) {
+        switchLayout = [=](bool on) {
             enabled = on;
             lastWidth = -1;
             w.iconList_->setProperty("explorerLayout", on);
-            if (!w.explorerCaption_) top->setStretch(top->indexOf(nav), on ? 1 : 0);
             if (!on && splitOpen) split->click();
-            toggle->setText(on ? QStringLiteral("Explorer") : QStringLiteral("Classic"));
-            toggle->setToolTip(on ? QStringLiteral("Switch to Classic layout") : QStringLiteral("Switch to Explorer layout"));
-            nav->setVisible(on);
+            navigation->setVisible(on);
+            placeCommands(on, w.folderPaneCollapsed_);
+            if (!w.explorerCaption_) {
+                for (auto* button : {back, forward, refresh}) button->setVisible(on);
+            }
             title->setVisible(!on);
             for (auto* b : {up, newFolder, info, split}) b->setVisible(on);
             top->setSpacing(on ? 3 : 8);
@@ -482,7 +595,6 @@ public:
             layout->setSpacing(on ? 3 : 8);
             if (w.explorerCaption_) {
                 auto* caption = static_cast<QHBoxLayout*>(w.explorerCaption_->layout());
-                auto* footer = static_cast<QHBoxLayout*>(w.libraryBottom_->layout());
                 // Classic uses this stretch between the label and commands.
                 // Explorer needs the whole row for caption dragging.
                 top->setStretch(2, on ? 0 : 1);
@@ -492,39 +604,26 @@ public:
                 if (on) {
                     layout->setContentsMargins(0, 0, 0, 5);
                     layout->setSpacing(0);
-                    filter->setContentsMargins(10, 0, 10, 0);
+                    filter->setContentsMargins(w.folderPaneCollapsed_ ? 54 : 230, 0, 8, 0);
                     filter->removeWidget(w.searchEdit_);
-                    caption->insertWidget(2, w.searchEdit_);
+                    caption->insertWidget(4, w.searchEdit_);
                     layout->removeWidget(w.crumbHost_);
                     filter->insertWidget(1, w.crumbHost_, 1);
                     filter->insertWidget(2, w.importButton_);
-                    nav->setFixedWidth(190);
-                    filter->insertWidget(0, nav);
-                    footer->insertWidget(0, commands);
-                    w.unlockedLocation_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-                    footer->setStretch(footer->indexOf(w.unlockedLocation_), 1);
-                    footer->setSpacing(6);
                 } else {
                     filter->setContentsMargins(0, 0, 0, 0);
                     caption->removeWidget(w.searchEdit_);
-                    filter->removeWidget(nav);
                     filter->removeWidget(w.crumbHost_);
                     filter->removeWidget(w.importButton_);
                     filter->insertWidget(1, w.searchEdit_, 1);
                     layout->addWidget(w.crumbHost_);
                     top->insertWidget(3, w.importButton_);
-                    footer->removeWidget(commands);
-                    top->insertWidget(4, commands);
-                    w.unlockedLocation_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
-                    footer->setStretch(footer->indexOf(w.unlockedLocation_), 0);
-                    footer->setSpacing(12);
                 }
-                commands->show();
                 w.searchEdit_->show();
                 w.updateCaption();
             } else if (on) {
                 filter->removeWidget(w.searchEdit_);
-                top->insertWidget(3, w.searchEdit_, 1);
+                top->insertWidget(top->indexOf(w.importButton_), w.searchEdit_, 1);
                 layout->removeWidget(w.crumbHost_);
                 filter->insertWidget(1, w.crumbHost_, 1);
             } else {
@@ -553,19 +652,20 @@ public:
                 mode->setStyleSheet(on ? info->styleSheet() : oldModeButton);
                 mode->setFixedSize(on ? 30 : 32, on ? 30 : 32);
             }
-            w.importButton_->setStyleSheet(on ? QStringLiteral(
-                "QPushButton { background: #2672c8; border: none; padding: 0; min-height: 30px; border-radius: 7px; }"
-                "QPushButton:hover { background: #2168b8; }"
-                "QPushButton:disabled { background: rgba(38, 114, 200, 80); }") : oldImport);
+            w.importButton_->setStyleSheet(on ? info->styleSheet() : oldImport);
             w.importButton_->setFixedSize(on ? 30 : 36, on ? 30 : 36);
             w.importButton_->setIconSize(on ? QSize(18,18) : QSize(22,22));
             w.sortButton_->setStyleSheet(on ? info->styleSheet() : oldSort);
             w.sortButton_->setMaximumWidth(on ? 32 : QWIDGETSIZE_MAX);
 
-            w.folderPaneLabel_->setText(on ? QStringLiteral("Vault folders") : QStringLiteral("Folders"));
+            w.folderPaneLabel_->setText(QStringLiteral("Folders"));
+            w.folderPaneToggle_->setVisible(!on || !w.explorerCaption_);
+            w.folderPane_->layout()->setContentsMargins(on ? 8 : 6, 6, on ? 8 : 6, 6);
             w.folderPane_->setStyleSheet(on ? oldPane + QStringLiteral(
                 "QWidget#folderPane { background: palette(alternate-base); border-right: 1px solid rgba(140,140,150,32); }"
                 "QLabel#folderPaneTitle { color: palette(text); font: 600 13px 'Segoe UI'; }"
+                "QTreeWidget#folderTree { background:rgba(140,140,150,12); padding:3px; border-radius:8px;"
+                " border:1px solid rgba(140,140,150,26); font:13px 'Segoe UI'; }"
                 "QTreeWidget#folderTree::item { min-height: 31px; padding-left: 4px; }"
                 "QTreeWidget#folderTree::item:hover { background: rgba(140,140,150,35); }") : oldPane);
             w.detailsTree_->setAlternatingRowColors(!on);
@@ -585,38 +685,20 @@ public:
             w.rebuildBreadcrumb();
             w.layoutLibraryChrome();
         };
-        bool initial = QSettings().value(QStringLiteral("gallery/explorer"), true).toBool();
-        toggle->setChecked(initial);
-        switchLayout(initial);
-        connect(toggle, &QPushButton::toggled, this, [switchLayout](bool on) {
-            QSettings().setValue(QStringLiteral("gallery/explorer"), on);
-            switchLayout(on);
-        });
+        switchLayout(QSettings().value(QStringLiteral("gallery/explorer"), true).toBool());
+    }
+
+    void reloadLayout() {
+        const bool selected = QSettings().value(QStringLiteral("gallery/explorer"), true).toBool();
+        if (selected != enabled) switchLayout(selected);
     }
 
     bool isEnabled() const { return enabled; }
 
     void applyColors() {
-        QPixmap glyph(32, 32);
-        glyph.fill(Qt::transparent);
-        QPainter p(&glyph);
-        p.setRenderHint(QPainter::Antialiasing);
-        p.setPen(QPen(w.palette().color(QPalette::Text), 2));
-        p.drawRoundedRect(QRectF(3,5,26,22), 3, 3);
-        p.drawLine(16, 5, 16, 27);
-        p.end();
-        split->setIcon(QIcon(glyph));
-        if (sidebarButton) {
-            glyph.fill(Qt::transparent);
-            QPainter side(&glyph);
-            side.setRenderHint(QPainter::Antialiasing);
-            side.setPen(QPen(w.palette().color(QPalette::Text), 2));
-            side.drawRoundedRect(QRectF(3,5,26,22), 3, 3);
-            side.drawLine(12, 5, 12, 27);
-            side.end();
-            sidebarButton->setIcon(QIcon(glyph));
-            searchIcon->setIcon(icons::lucide(QStringLiteral("search"), icons::Tone::Quiet));
-        }
+        if (searchIcon) searchIcon->setIcon(icons::lucide(QStringLiteral("arke/search"), icons::Tone::Quiet));
+        w.folderPaneToggle_->setIcon(icons::lucide(w.folderPaneCollapsed_ ?
+            QStringLiteral("chevron-right") : QStringLiteral("chevron-left")));
         const auto style = QStringLiteral(
             "QTreeWidget { background: palette(button); border:none; color: palette(text);"
             " font: 13px 'Segoe UI'; padding: 3px 6px; }"
@@ -627,7 +709,7 @@ public:
             " border: none; font: 12px 'Segoe UI'; padding: 7px; }");
         files->setStyleSheet(style);
         w.detailsTree_->setStyleSheet(enabled ? style : QString());
-        w.sortButton_->setIcon(enabled ? icons::lucide(QStringLiteral("arrow-up-down")) : QIcon());
+        w.sortButton_->setIcon(enabled ? icons::lucide(QStringLiteral("arke/sort")) : QIcon());
     }
 
     void sync() {
@@ -713,8 +795,14 @@ public:
             editFolder->setEnabled(available && w.currentFolderId_ != 0);
             back->parentWidget()->setEnabled(available);
         }
-        quick->setVisible(available && !w.folderPaneCollapsed_);
-        tabs->parentWidget()->setEnabled(available);
+        if (enabled) {
+            placeCommands(true, w.folderPaneCollapsed_);
+            if (w.explorerCaption_) {
+                const int left = w.folderPaneCollapsed_ ? 54 : 230;
+                if (pathRow->contentsMargins().left() != left) pathRow->setContentsMargins(left, 0, 8, 0);
+            }
+        }
+        navigation->setEnabled(available);
         split->setEnabled(available);
         info->setEnabled(available);
         const int room = page->width() - x;

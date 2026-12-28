@@ -6,6 +6,7 @@
 #include "videovault/app/plugin_host.hpp"
 #include "videovault/app/remote_stream_source.hpp"
 #include "videovault/core/vault.hpp"
+#include "videovault/app/icons.hpp"
 #include <QComboBox>
 #include <QFutureWatcher>
 #include <QtConcurrent/QtConcurrentRun>
@@ -48,21 +49,43 @@ SoundCloudPage::SoundCloudPage(PluginHost* host, QWidget* parent)
     auto* header = new QHBoxLayout;
     back_ = new QPushButton(tr("Back"), this); header->addWidget(back_);
     title_ = new QLabel(tr("SoundCloud"), this); title_->setTextFormat(Qt::PlainText); header->addWidget(title_);
+    title_->setTextFormat(Qt::PlainText);
+    title_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    title_->setStyleSheet("font-size: 17px; font-weight: 600;");
+    header->setStretchFactor(title_, 1);
+    icons::apply(back_, QStringLiteral("arke/arrow-left"));
+    auto* filters = new QHBoxLayout;
     kind_ = new QComboBox(this); kind_->setObjectName("soundCloudSearchKind");
-    kind_->addItem(tr("Tracks"), "tracks"); kind_->addItem(tr("Artists"), "users"); kind_->addItem(tr("Playlists"), "playlists"); header->addWidget(kind_);
+    kind_->addItem(tr("Tracks"), "tracks"); kind_->addItem(tr("Artists"), "users"); kind_->addItem(tr("Playlists"), "playlists"); filters->addWidget(kind_);
     query_ = new QLineEdit(this); query_->setObjectName("soundCloudQuery");
-    query_->setPlaceholderText(tr("Search or paste a SoundCloud track, artist or playlist link")); header->addWidget(query_, 1);
-    search_ = new QPushButton(tr("Search"), this); header->addWidget(search_);
+    query_->setPlaceholderText(tr("Search or paste a SoundCloud track, artist or playlist link")); filters->addWidget(query_, 1);
+    search_ = new QPushButton(tr("Search"), this); filters->addWidget(search_);
     keyButton_ = new QPushButton(tr("API identity…"), this); header->addWidget(keyButton_); column->addLayout(header);
+    column->addLayout(filters);
+    column->setSpacing(8);
+    icons::apply(keyButton_, QStringLiteral("arke/settings"));
+    icons::apply(search_, QStringLiteral("arke/search"));
+    query_->setClearButtonEnabled(true);
+    setStyleSheet(QStringLiteral(
+        "QLineEdit#soundCloudQuery { background: palette(alternate-base); border: 1px solid transparent;"
+        " border-radius: 8px; padding: 4px 8px; min-height: 22px; }"
+        "QLineEdit#soundCloudQuery:focus { background: palette(base); border-color: palette(highlight); }"
+        "QListWidget#soundCloudResults { background: palette(base); border: none; border-radius: 8px; }"
+        "QListWidget#soundCloudResults::item { padding: 6px 8px; margin: 2px 6px; border-radius: 8px; }"
+        "QListWidget#soundCloudResults::item:hover { background: palette(alternate-base); }"
+        "QListWidget#soundCloudResults::item:selected { background: palette(highlight); color: palette(highlighted-text); }"));
     notice_ = new QLabel(this); notice_->setWordWrap(true); notice_->setTextFormat(Qt::PlainText); column->addWidget(notice_);
-    results_ = new QListWidget(this); results_->setObjectName("soundCloudResults"); results_->setIconSize(QSize(48,48)); column->addWidget(results_, 1);
+    results_ = new QListWidget(this); results_->setObjectName("soundCloudResults"); results_->setIconSize(QSize(36,36)); column->addWidget(results_, 1);
     more_ = new QPushButton(tr("Load more"), this); more_->hide(); column->addWidget(more_);
-    nowPlaying_ = new QLabel(this); nowPlaying_->setTextFormat(Qt::PlainText); column->addWidget(nowPlaying_);
+    nowPlaying_ = new QLabel(this); nowPlaying_->setTextFormat(Qt::PlainText); nowPlaying_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    nowPlaying_->setStyleSheet("font-weight: 600;");
+    column->addWidget(nowPlaying_);
     auto* bar = new QHBoxLayout;
     playButton_ = new QPushButton(tr("Play"), this); bar->addWidget(playButton_);
     seek_ = new QSlider(Qt::Horizontal, this); seek_->setRange(0,0); bar->addWidget(seek_, 1);
     clock_ = new QLabel("0:00 / 0:00", this); bar->addWidget(clock_);
-    downloadButton_ = new QPushButton(tr("Save to vault"), this); bar->addWidget(downloadButton_); column->addLayout(bar);
+    downloadButton_ = new QPushButton(tr("Save to vault"), this); icons::apply(downloadButton_, QStringLiteral("arke/place-download"));
+    bar->addWidget(downloadButton_); column->addLayout(bar);
     status_ = new QLabel(this); status_->setObjectName("soundCloudStatus"); status_->setTextFormat(Qt::PlainText); status_->setWordWrap(true); column->addWidget(status_);
     player_ = new PluginAudioPlayer(this);
     connect(search_, &QPushButton::clicked, this, [this] { runSearch(); });

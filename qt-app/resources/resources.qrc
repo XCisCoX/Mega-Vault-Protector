@@ -10,4 +10,47 @@
         <file>nocover.png</file>
         <file>chevron_down.png</file>
     </qresource>
+    <qresource prefix="/arke">
+        <file alias="arrow-left.png">arke/arrow-left.png</file>
+        <file alias="arrow-right.png">arke/arrow-right.png</file>
+        <file alias="arrow-up.png">arke/arrow-up.png</file>
+        <file alias="bolt.png">arke/bolt.png</file>
+        <file alias="chevron-right.png">arke/chevron-right.png</file>
+        <file alias="close.png">arke/close.png</file>
+        <file alias="copy.png">arke/copy.png</file>
+        <file alias="cut.png">arke/cut.png</file>
+        <file alias="external.png">arke/external.png</file>
+        <file alias="folder-color.png">arke/folder-color.png</file>
+        <file alias="folder-plus.png">arke/folder-plus.png</file>
+        <file alias="folder.png">arke/folder.png</file>
+        <file alias="kf-home.png">arke/kf-home.png</file>
+        <file alias="lock.png">arke/lock.png</file>
+        <file alias="open.png">arke/open.png</file>
+        <file alias="place-cloud.png">arke/place-cloud.png</file>
+        <file alias="place-documents.png">arke/place-documents.png</file>
+        <file alias="place-download.png">arke/place-download.png</file>
+        <file alias="place-music.png">arke/place-music.png</file>
+        <file alias="place-phone.png">arke/place-phone.png</file>
+        <file alias="place-user.png">arke/place-user.png</file>
+        <file alias="plus.png">arke/plus.png</file>
+        <file alias="preview.png">arke/preview.png</file>
+        <file alias="refresh.png">arke/refresh.png</file>
+        <file alias="rename.png">arke/rename.png</file>
+        <file alias="search.png">arke/search.png</file>
+        <file alias="settings.png">arke/settings.png</file>
+        <file alias="sidebar.png">arke/sidebar.png</file>
+        <file alias="sort.png">arke/sort.png</file>
+        <file alias="split.png">arke/split.png</file>
+        <file alias="tag.png">arke/tag.png</file>
+        <file alias="trash.png">arke/trash.png</file>
+        <file alias="undo.png">arke/undo.png</file>
+        <file alias="update.png">arke/update.png</file>
+        <file alias="view-columns.png">arke/view-columns.png</file>
+        <file alias="view-grid.png">arke/view-grid.png</file>
+        <file alias="view-list.png">arke/view-list.png</file>
+        <file alias="win-close.png">arke/win-close.png</file>
+        <file alias="win-max.png">arke/win-max.png</file>
+        <file alias="win-min.png">arke/win-min.png</file>
+        <file alias="win-restore.png">arke/win-restore.png</file>
+    </qresource>
 </RCC>
