@@ -34,6 +34,7 @@
 #include <QImage>
 #include <QPainter>
 #include <QTimer>
+#include <QFileDialog>
 #include <QFile>
 #include <QDir>
 #include <QDialog>
@@ -221,7 +222,22 @@ struct GalleryPerformanceTestAccess {
             window.showSetup();
             window.show();
             const QString root = temp.path() + QStringLiteral("/vault-%1").arg(profile);
+#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+            if (!QDir().mkpath(root)) return 51;
+            QTimer::singleShot(0, &window, [&] {
+                auto* picker = qobject_cast<QFileDialog*>(QApplication::activeModalWidget());
+                if (picker == nullptr) return;
+                picker->setDirectory(root);
+                static_cast<QDialog*>(picker)->accept();
+            });
+            window.setupLocation_->parentWidget()->findChild<QPushButton*>()->click();
+            if (window.setupLocation_->text() != root) {
+                std::fprintf(stderr, "Browse did not populate the selected vault folder.\n");
+                return 52;
+            }
+#else
             window.setupLocation_->setText(root);
+#endif
             window.setupPassword_->setText(QStringLiteral("Disposable creation test"));
             window.setupConfirmation_->setText(QStringLiteral("Disposable creation test"));
             window.securityProfile_->setCurrentIndex(profile);
@@ -1430,6 +1446,7 @@ struct GalleryPerformanceTestAccess {
             return 0;
         }
         if (qEnvironmentVariableIsSet("MVP_PLUGIN_NAVIGATION_TEST")) {
+            window.rebuildFolderTree();
             window.pages_->setCurrentIndex(2); window.show(); QApplication::processEvents();
             window.openSettings(); QApplication::processEvents();
             auto* enable = window.findChild<QCheckBox*>("pluginEnable_org.megavault.monochrome");

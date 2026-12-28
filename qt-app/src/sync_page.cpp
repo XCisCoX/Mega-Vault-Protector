@@ -265,7 +265,7 @@ SyncPage::SyncPage(SyncEngine* engine, std::shared_ptr<core::Vault> vault, QWidg
     signInCard_->setStyleSheet(QStringLiteral(
         "QFrame#syncSignInCard { background: palette(base);"
         " border: 1px solid palette(midlight); border-radius: 12px; }"
-        "QFrame#syncSignInCard QLineEdit { min-height: 32px; color: palette(text);"
+        "QFrame#syncSignInCard QLineEdit { min-height: 38px; color: palette(text);"
         " background: palette(alternate-base); border: 1px solid palette(midlight);"
         " border-radius: 6px; padding: 0 12px; font-size: 13px; }"
         "QFrame#syncSignInCard QLineEdit:focus { border: 1px solid palette(highlight); }"

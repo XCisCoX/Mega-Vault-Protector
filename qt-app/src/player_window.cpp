@@ -39,6 +39,7 @@ extern "C" {
 #include <QList>
 #include <QLinearGradient>
 #include <QMouseEvent>
+#include "linux_window.hpp"
 #include <QNativeGestureEvent>
 #include <QPainter>
 #include <QPainterPath>
@@ -1611,6 +1612,25 @@ bool PlayerWindow::eventFilter(QObject* watched, QEvent* event) {
             return true; // consumed by the player
         }
         if (event->type() == QEvent::WindowDeactivate) windowDragPressed_ = false;
+#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+        if (detached_ && !fullscreen_ && windowHandle()
+            && (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonDblClick)) {
+            auto* widget = qobject_cast<QWidget*>(watched);
+            auto* mouse = static_cast<QMouseEvent*>(event);
+            if (widget && widget->window() == this && mouse->button() == Qt::LeftButton) {
+                if (event->type() == QEvent::MouseButtonPress && startEdgeResize(this, mouse)) return true;
+                if (widget == windowCaption_ || widget == topOverlay_ || widget == captionTitle_
+                    || widget == titleLabel_) {
+                    if (event->type() == QEvent::MouseButtonDblClick) {
+                        if (isMaximized()) showNormal();
+                        else showMaximized();
+                        return true;
+                    }
+                    return windowHandle()->startSystemMove();
+                }
+            }
+        }
+#endif
         if (watched == surface_ && !imageMode_) {
             if (event->type() == QEvent::MouseButtonPress) {
                 const auto* mouse = static_cast<QMouseEvent*>(event);

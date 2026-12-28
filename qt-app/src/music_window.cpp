@@ -40,6 +40,7 @@
 #include <QLineEdit>
 #include <QComboBox>
 #include <QMouseEvent>
+#include <QWindow>
 #include <QPainter>
 #include <QLinearGradient>
 #include <QPainterPath>
@@ -1093,8 +1094,21 @@ protected:
         QWidget::resizeEvent(event);
         placeHideButton();
     }
+#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+    void moveEvent(QMoveEvent* event) override {
+        QWidget::moveEvent(event);
+        // A compositor-driven drag can consume the mouse release.
+        if (isVisible() && !dragging_ && onMoved) onMoved();
+    }
+#endif
     void mousePressEvent(QMouseEvent* event) override {
         if (event->button() == Qt::LeftButton) {
+#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+            if (windowHandle() && windowHandle()->startSystemMove()) {
+                event->accept();
+                return;
+            }
+#endif
             dragging_ = true;
             dragOffset_ = event->globalPos() - frameGeometry().topLeft();
         }

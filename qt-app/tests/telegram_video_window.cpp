@@ -111,6 +111,15 @@ struct PlayerWindowTestAccess {
             && window.windowCaption_->geometry().right() == window.surface_->width() - 1,
             "window controls overlay the top-right picture corner");
         check(window.playheadMs_.load() == 4312, "opening viewer does not restart playback");
+#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+        mouse(window.titleLabel_, QEvent::MouseButtonDblClick, QPoint(10, 10), Qt::LeftButton, Qt::LeftButton);
+        wait(40);
+        check(window.isMaximized() && library.windowState() == libraryState,
+            "double-clicking the video title maximizes only the viewer");
+        mouse(window.titleLabel_, QEvent::MouseButtonDblClick, QPoint(10, 10), Qt::LeftButton, Qt::LeftButton);
+        wait(40);
+        check(!window.isMaximized() && !window.isFullScreen(), "double-click restores the viewer");
+#endif
         window.toggleFullscreen();
         wait(40);
         check(window.isFullScreen() && library.windowState() == libraryState,
@@ -143,26 +152,18 @@ struct PlayerWindowTestAccess {
         window.enterImageMode();
         window.layoutChrome();
         check(window.positionSlider_->isHidden() && window.videoMenuButton_->isHidden()
-            && window.controlsOverlay_->isHidden(), "photo hides the video controller entirely");
-        check(window.topOverlay_->isHidden(), "photo has no title bar, like the source viewer");
+            && window.playButton_->isHidden(), "photo hides video playback controls");
+        check(window.topOverlay_->isHidden(), "photo hides the video title bar");
         const QSize viewport = window.surface_->size();
-        check(!window.photoMoreButton_->isHidden() && !window.photoRotateButton_->isHidden(),
-            "photo shows the Telegram icon row");
-        check(window.photoMoreButton_->geometry()
-                == videovault::app::telegram_photo::hoverCircle(
-                       videovault::app::telegram_photo::cell(1, viewport)),
-            "more sits in the rightmost 46x54 cell");
-        check(window.photoRotateButton_->geometry()
-                == videovault::app::telegram_photo::hoverCircle(
-                       videovault::app::telegram_photo::cell(2, viewport)),
-            "rotate is the second cell from the right");
-        check(!window.photoName_->isHidden()
-                && window.photoName_->geometry().left()
-                    == videovault::app::telegram_photo::footerLeft,
-            "name footer sits 14px from the left");
-        check(window.photoName_->geometry().bottom()
-                == viewport.height() - videovault::app::telegram_photo::footerBottom - 1,
-            "name footer sits 26px above the bottom");
+        check(window.controlsOverlay_->isVisible() && window.rotateButton_->isVisible()
+                && window.zoomInButton_->isVisible() && window.zoomOutButton_->isVisible(),
+            "photo toolbar exposes rotation and zoom");
+        check(window.surface_->rect().contains(window.controlsOverlay_->geometry())
+                && window.controlsOverlay_->geometry().center().y() > viewport.height() / 2,
+            "photo toolbar fits in the lower half of the picture");
+        check(window.photoMoreButton_->isVisible() && window.photoName_->isVisible()
+                && window.photoName_->geometry().right() < window.photoMoreButton_->x(),
+            "photo title leaves room for the menu");
         check(window.previousButton_->parentWidget() == window.surface_
                 && window.nextButton_->parentWidget() == window.surface_,
             "edge arrows live on the picture, not in a card");

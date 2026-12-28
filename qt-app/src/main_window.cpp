@@ -43,6 +43,8 @@
 #include <QButtonGroup>
 #include <QBuffer>
 #include <QApplication>
+#include <QMouseEvent>
+#include "linux_window.hpp"
 #include <QImage>
 #include <QGuiApplication>
 #include <QScreen>
@@ -1952,7 +1954,7 @@ MainWindow::MainWindow(QWidget* parent)
     galleryPool_ = new QThreadPool(this);
     galleryPool_->setMaxThreadCount(2);
     setWindowTitle(QStringLiteral("Mega Vault Protect"));
-#ifdef Q_OS_WIN
+#if defined(Q_OS_WIN) || (defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID))
     setWindowFlags(Qt::Window | Qt::FramelessWindowHint
         | Qt::WindowSystemMenuHint | Qt::WindowMinimizeButtonHint
         | Qt::WindowMaximizeButtonHint | Qt::WindowCloseButtonHint);
@@ -2100,6 +2102,24 @@ MainWindow::~MainWindow() {
 }
 
 bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
+#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+    if ((event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonDblClick)
+        && windowHandle() && !isFullScreen()) {
+        auto* widget = qobject_cast<QWidget*>(watched);
+        auto* mouse = static_cast<QMouseEvent*>(event);
+        if (widget && widget->window() == this && mouse->button() == Qt::LeftButton) {
+            if (event->type() == QEvent::MouseButtonPress && startEdgeResize(this, mouse)) return true;
+            if (widget == captionBar_ || widget == explorerCaption_) {
+                if (event->type() == QEvent::MouseButtonDblClick) {
+                    if (isMaximized()) showNormal();
+                    else showMaximized();
+                    return true;
+                }
+                return windowHandle()->startSystemMove();
+            }
+        }
+    }
+#endif
     if (handleExplorerDrag(watched, event)) {
         return true;
     }
@@ -2537,7 +2557,7 @@ void MainWindow::buildInterface() {
     shellLayout->setContentsMargins(0, 0, 0, 0);
     shellLayout->setSpacing(0);
 
-#ifdef Q_OS_WIN
+#if defined(Q_OS_WIN) || (defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID))
     captionBar_ = new QWidget(shell);
     captionBar_->setFixedHeight(44);
     captionBar_->setObjectName(QStringLiteral("captionBar"));
@@ -4234,9 +4254,17 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
 }
 
 void MainWindow::selectSetupLocation() {
+    QFileDialog::Options options = QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks;
+    QString start = setupLocation_->text();
+#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+    // Keep the picker available when the desktop portal or GTK dialog fails to open.
+    options |= QFileDialog::DontUseNativeDialog;
+    if (!QDir(start).exists() || start.isEmpty()) {
+        start = QDir::homePath();
+    }
+#endif
     const QString selected = QFileDialog::getExistingDirectory(
-        this, QStringLiteral("Choose vault storage location"), setupLocation_->text(),
-        QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
+        this, QStringLiteral("Choose vault storage location"), start, options);
     if (!selected.isEmpty()) {
         setupLocation_->setText(QDir::toNativeSeparators(selected));
     }

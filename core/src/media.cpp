@@ -263,6 +263,16 @@ std::uint64_t duration_milliseconds(AVFormatContext* format, AVStream* stream) {
 }
 
 std::uint32_t stream_rotation(AVStream* stream) {
+#if LIBAVFORMAT_VERSION_MAJOR >= 62
+    const auto* params = stream->codecpar;
+    const auto* matrix = av_packet_side_data_get(
+        params->coded_side_data, params->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);
+    if (matrix == nullptr) {
+        return 0U;
+    }
+    const auto* data = matrix->data;
+    const auto size = matrix->size;
+#else
 #if LIBAVUTIL_VERSION_MAJOR < 57
     // FFmpeg 4.x declares the out-parameter as int*, 5.1+ as size_t*.
     int size = 0;
@@ -270,6 +280,7 @@ std::uint32_t stream_rotation(AVStream* stream) {
     std::size_t size = 0U;
 #endif
     auto* data = av_stream_get_side_data(stream, AV_PKT_DATA_DISPLAYMATRIX, &size);
+#endif
     if (data == nullptr || size < 9U * sizeof(int32_t)) {
         return 0U;
     }

@@ -128,6 +128,7 @@ add_library(MegaVaultPlugins STATIC src/plugin_host.cpp src/plugin_audio.cpp src
     include/videovault/app/plugin_audio.hpp include/videovault/app/plugin_tools.hpp include/videovault/app/plugin_host.hpp
     include/videovault/app/byte_source.hpp include/videovault/app/remote_stream_source.hpp
     resources/plugins.qrc)
+target_sources(MegaVaultPlugins PRIVATE src/icons.cpp)
 target_include_directories(MegaVaultPlugins PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_features(MegaVaultPlugins PUBLIC cxx_std_20)
 set_target_properties(MegaVaultPlugins PROPERTIES AUTOMOC ON AUTORCC ON)

@@ -380,11 +380,15 @@ void TagFilterButton::positionPopup() {
     const QRect available = screen->availableGeometry().adjusted(4, 4, -4, -4);
     const int width = std::min(available.width(), std::max(244, std::min(this->width(), 360)));
     const int height = std::min(available.height(), 92 + std::clamp(static_cast<int>(tags_.size()), 2, 8) * TagRowHeight);
+    // Polish and activate before clamping: fonts and styles can enlarge the popup.
+    popup_->ensurePolished();
+    popup_->layout()->activate();
     popup_->resize(width, height);
+    const QSize actual = popup_->size();
     int y = below.y();
-    if (y + height > available.bottom() + 1) y = mapToGlobal(QPoint(0, -6)).y() - height;
-    const int x = std::max(available.left(), std::min(below.x() - width, available.right() - width + 1));
-    y = std::max(available.top(), std::min(y, available.bottom() - height + 1));
+    if (y + actual.height() > available.bottom() + 1) y = mapToGlobal(QPoint(0, -6)).y() - actual.height();
+    const int x = std::max(available.left(), std::min(below.x() - actual.width(), available.right() - actual.width() + 1));
+    y = std::max(available.top(), std::min(y, available.bottom() - actual.height() + 1));
     popup_->move(x, y);
 }
 
