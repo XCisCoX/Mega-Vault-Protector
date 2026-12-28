@@ -1,7 +1,6 @@
 #pragma once
 
-// Shared application theme. Telegram night glass: black field, frosted
-// panels, blue actions. Used by main() and by tooling that renders the UI.
+// Shared application theme for the app and UI rendering tools.
 
 #include <QColor>
 #include <QPalette>
@@ -23,7 +22,19 @@ void initializeTheme(QApplication& application);
 void refreshTheme();
 bool isDarkTheme();
 QPalette lightPalette();
-// Accepts a DARK source stylesheet; dark mode returns it byte-for-byte.
+// Pair each white-text button fill with a bright foreground for dark surfaces.
+struct Accent { const char* name; QRgb fill; QRgb bright; };
+inline constexpr Accent accents[] = {
+    {"Orange", 0xb94a0a, 0xff984d}, {"Blue", 0x2672c8, 0x72baff},
+    {"Indigo", 0x5454bb, 0x9497ff}, {"Purple", 0x8744b3, 0xc28bff},
+    {"Pink",   0xba2676, 0xff72ba}, {"Red", 0xc0353e, 0xff7478},
+    {"Amber",  0x956107, 0xe9a638}, {"Green", 0x227839, 0x62c877},
+    {"Teal",   0x0c7978, 0x4fc9c1}, {"Slate", 0x556b75, 0xa2b7c0}
+};
+QColor accentColor();
+QColor accentTextColor();
+void setAccent(const Accent& accent);
+// Dark mode with the default accent returns the source byte-for-byte.
 QString themedStyleSheet(const QString& darkStyle);
 
 inline QPalette darkPalette() {
@@ -36,7 +47,8 @@ inline QPalette darkPalette() {
     palette.setColor(QPalette::PlaceholderText, QColor(142, 142, 147));
     palette.setColor(QPalette::Button, QColor(28, 28, 30));
     palette.setColor(QPalette::ButtonText, QColor(255, 255, 255));
-    palette.setColor(QPalette::Highlight, QColor(38, 114, 200));
+    palette.setColor(QPalette::Highlight, accentColor());
+    palette.setColor(QPalette::Link, accentTextColor());
     palette.setColor(QPalette::HighlightedText, Qt::white);
     // Explicit mid tones: Qt otherwise derives them from a light system
     // palette, which painted near-white hairlines around dark cards.

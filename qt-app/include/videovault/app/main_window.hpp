@@ -89,6 +89,8 @@ struct TagEditorData {
 
 class BatchWorker;
 class FrostedBar;
+class GalleryPreview;
+class LibraryExplorer;
 class PeerBrowser;
 class ShareServer;
 struct PeerCopyPlan;
@@ -110,6 +112,9 @@ protected:
 
 private:
     friend struct GalleryPerformanceTestAccess;
+    friend class LibraryExplorer;
+    LibraryExplorer* explorer_{nullptr};
+    GalleryPreview* galleryPreview_{nullptr};
     void buildInterface();
     QWidget* buildSetupPage();
     QWidget* buildLoginPage();
@@ -259,7 +264,7 @@ private:
     void beginUpdateInstall(bool automatic = false);
     void setUpdateProgress(qint64 done, qint64 total);
     void offerUpdateRestart();
-    void beginPlayback(std::int64_t video_id);
+    void beginPlayback(std::int64_t video_id, const QString& fallbackTitle = {});
     void beginMusic(std::int64_t video_id);
     void beginPdf(std::int64_t video_id, const QString& title, bool previous, bool next);
     void closePdf();
@@ -329,7 +334,9 @@ private:
     void showNotice(const QString& message);
 
     QWidget* captionBar_{nullptr};
-    QAbstractButton* captionMax_{nullptr};
+    QWidget* explorerCaption_{nullptr};
+    void addCaptionButtons(QWidget* host, QHBoxLayout* row);
+    void updateCaption();
     bool frameReady_{false};
     QStackedWidget* contentStack_{nullptr};
     QStackedWidget* pages_{nullptr};

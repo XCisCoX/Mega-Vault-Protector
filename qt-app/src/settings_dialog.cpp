@@ -2,6 +2,12 @@
 
 #include "videovault/app/caps_lock.hpp"
 #include "videovault/app/glass.hpp"
+#include "videovault/app/theme.hpp"
+#include <QButtonGroup>
+#include "videovault/app/icons.hpp"
+#include <QPainterPath>
+#include <QSlider>
+#include <QScrollBar>
 
 #include "videovault/app/secure_input.hpp"
 #include "videovault/app/in_window_sheet.hpp"
@@ -9,6 +15,9 @@
 #include "videovault/app/proxy_settings.hpp"
 #include "videovault/app/record_document.hpp"
 #include <QDialog>
+#include <QAction>
+#include <QCompleter>
+#include <QShortcut>
 #include <QIntValidator>
 #include <QResizeEvent>
 #include <QUuid>
@@ -45,6 +54,249 @@
 
 namespace videovault::app {
 namespace {
+// The library is hidden by the page stack while Settings is open. Capture
+// its colors once, keeping only a small, blurred reflection in memory.
+class SettingsGlass final : public QWidget {
+public:
+    explicit SettingsGlass(QWidget* parent, QWidget* source) : QWidget(parent) {
+        if (source && source->isVisible()) {
+            const auto image = source->grab().toImage().scaled(
+                180, 120, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+            reflection_ = frost(image).mirrored(true, false);
+        }
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        const bool dark = palette().color(QPalette::Window).lightness() < 128;
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        const QRectF box = QRectF(rect()).adjusted(.5, .5, -.5, -.5);
+        QPainterPath shape;
+        shape.addRoundedRect(box, 18, 18);
+        p.setClipPath(shape);
+        p.fillRect(rect(), palette().color(QPalette::Base));
+        if (!reflection_.isNull()) p.drawImage(rect(), reflection_);
+        QLinearGradient tint(0, 0, width(), height());
+        tint.setColorAt(0, QColor(53, 144, 255, 166));
+        tint.setColorAt(.52, QColor(104, 119, 190, 45));
+        tint.setColorAt(1, QColor(99, 69, 173, 125));
+        p.fillRect(rect(), tint);
+        QColor veil = dark ? QColor(8, 8, 12) : QColor(Qt::white);
+        veil.setAlpha(glassVeilAlpha(dark));
+        p.fillRect(rect(), veil);
+        QLinearGradient rim(0, 0, width(), height());
+        rim.setColorAt(0, QColor(255, 255, 255, 115));
+        rim.setColorAt(.55, QColor(145, 161, 185, 45));
+        rim.setColorAt(1, QColor(165, 190, 240, 85));
+        p.setClipping(false);
+        p.setPen(QPen(QBrush(rim), 1));
+        p.drawPath(shape);
+    }
+private:
+    QImage reflection_;
+};
+
+// Show the real blur and overlay against a fixed scene, so the control is
+// useful even with an empty vault and never needs to retrieve a thumbnail.
+class GlassSample final : public QWidget {
+public:
+    explicit GlassSample(QWidget* parent) : QWidget(parent) {
+        setFixedHeight(116);
+        setAccessibleName(tr("Live preview of the library glass"));
+        scene_ = QImage(1024, 192, QImage::Format_ARGB32);
+        QPainter p(&scene_);
+        p.setRenderHint(QPainter::Antialiasing);
+        QLinearGradient sky(0, 0, 980, 160);
+        sky.setColorAt(0, QColor(22, 65, 138));
+        sky.setColorAt(.34, QColor(83, 150, 216));
+        sky.setColorAt(.63, QColor(223, 145, 178));
+        sky.setColorAt(.76, QColor(255, 197, 149));
+        sky.setColorAt(1, QColor(98, 91, 178));
+        p.fillRect(scene_.rect(), sky);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(255, 241, 209));
+        p.drawEllipse(QPoint(763, 75), 33, 33);
+        const auto ridge = [&p](QColor color, std::initializer_list<QPointF> peaks) {
+            QPainterPath path;
+            path.moveTo(0, 192);
+            for (const auto& peak : peaks) path.lineTo(peak);
+            path.lineTo(1024, 192);
+            p.fillPath(path, color);
+        };
+        ridge(QColor(91, 93, 161, 158), {{0, 74}, {120, 45}, {204, 84}, {288, 33},
+            {332, 61}, {353, 57}, {494, 103}, {630, 67}, {765, 107}, {961, 48}, {1024, 73}});
+        ridge(QColor(36, 61, 130, 195), {{0, 48}, {137, 95}, {229, 70}, {303, 108},
+            {460, 71}, {522, 107}, {618, 94}, {720, 128}, {943, 79}, {1024, 52}});
+        ridge(QColor(16, 37, 85), {{0, 72}, {120, 111}, {202, 105}, {369, 138},
+            {485, 123}, {668, 160}, {874, 120}, {1024, 68}});
+        p.end();
+        blurred_ = frost(scene_);
+    }
+protected:
+    void paintEvent(QPaintEvent*) override {
+        const bool dark = palette().color(QPalette::Window).lightness() < 128;
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.setRenderHint(QPainter::SmoothPixmapTransform);
+        QPainterPath shape;
+        shape.addRoundedRect(QRectF(rect()), 11, 11);
+        p.setClipPath(shape);
+        const auto cover = [this, &p](const QImage& image) {
+            const QSize fitted = image.size().scaled(size(), Qt::KeepAspectRatioByExpanding);
+            p.drawImage(QRect((width() - fitted.width()) / 2, (height() - fitted.height()) / 2,
+                              fitted.width(), fitted.height()), image);
+        };
+        cover(scene_);
+        const QRect band(0, height() - 46, width(), 46);
+        p.setClipRect(band, Qt::IntersectClip);
+        cover(blurred_);
+        QColor veil = dark ? QColor(8, 8, 12) : QColor(Qt::white);
+        veil.setAlpha(glassVeilAlpha(dark));
+        p.fillRect(band, veil);
+        p.setPen(QColor(255, 255, 255, 70));
+        p.drawLine(band.topLeft(), band.topRight());
+        p.setPen(palette().color(QPalette::WindowText));
+        auto font = this->font();
+        font.setWeight(QFont::DemiBold);
+        p.setFont(font);
+        p.drawText(band.adjusted(14, 0, -14, 0), Qt::AlignVCenter | Qt::AlignLeft, tr("Library"));
+        const QString names[]{QStringLiteral("lock"), QStringLiteral("settings"), QStringLiteral("search")};
+        const auto ink = palette().color(QPalette::WindowText);
+        for (int i = 0; i < 3; ++i) {
+            p.drawPixmap(width() - 32 - i * 32, band.top() + 15, icons::lucideSolid(names[i], ink).pixmap(16, 16));
+        }
+    }
+private:
+    QImage scene_;
+    QImage blurred_;
+};
+
+// A miniature library shows what each mode changes. The underlying buttons
+// retain native selection, focus, keyboard and accessibility behavior.
+class ThemeChoice final : public QPushButton {
+public:
+    ThemeChoice(const QString& name, ThemeMode mode, QWidget* parent)
+        : QPushButton(name, parent), mode_(mode) {
+        setFixedHeight(104);
+        setMaximumWidth(110);
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        setCursor(Qt::PointingHandCursor);
+    }
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        const QRectF outer = QRectF(rect()).adjusted(3, 3, -3, -3);
+        QPainterPath clip;
+        clip.addRoundedRect(outer, 9, 9);
+        p.save();
+        p.setClipPath(clip);
+        p.fillPath(clip, palette().color(underMouse() ? QPalette::Midlight : QPalette::Button));
+        p.translate(outer.topLeft());
+        p.scale(outer.width() / 100., (outer.height() - 30.) / 68.);
+        p.setPen(Qt::NoPen);
+        for (int pass = 0; pass < (mode_ == ThemeMode::System ? 2 : 1); ++pass) {
+            const bool dark = mode_ == ThemeMode::Dark || pass == 1;
+            if (pass) p.setClipRect(QRectF(50, 0, 50, 68), Qt::IntersectClip);
+            p.fillRect(QRectF(0, 0, 100, 68), dark ? QColor(15, 15, 16) : QColor(242, 242, 243));
+            p.setBrush(dark ? QColor(90, 90, 94) : QColor(165, 165, 169));
+            for (int i = 0; i < 3; ++i)
+                p.drawRoundedRect(QRectF(9, 13 + i * 8, i == 1 ? 10 : 15, 3), 1.5, 1.5);
+            p.setBrush(dark ? QColor(27, 27, 29) : QColor(Qt::white));
+            p.drawRoundedRect(QRectF(40, 8, 54, 52), 5, 5);
+            QColor accent = accentColor();
+            if (dark) accent = accent.lighter(145);
+            p.setBrush(accent);
+            p.drawRoundedRect(QRectF(66, 43, 21, 10), 5, 5);
+            accent.setAlpha(55);
+            p.setBrush(accent);
+            p.drawRoundedRect(QRectF(47, 15, 40, 9), 4, 4);
+            p.setBrush(dark ? QColor(208, 208, 210) : QColor(65, 65, 66));
+            p.drawRoundedRect(QRectF(52, 18, 30, 3), 1.5, 1.5);
+            p.setOpacity(.5);
+            p.drawRect(QRectF(48, 29, 38, 1.5));
+            p.drawRect(QRectF(48, 35, 25, 1.5));
+            p.setOpacity(1.);
+        }
+        p.restore();
+        p.setPen(QPen(isChecked() ? accentTextColor() : palette().color(QPalette::Midlight),
+                      isChecked() ? 2 : 1));
+        p.drawPath(clip);
+        if (hasFocus()) {
+            p.setPen(QPen(palette().color(QPalette::WindowText), 1, Qt::DotLine));
+            p.drawRoundedRect(outer.adjusted(-2, -2, 2, 2), 11, 11);
+        }
+        auto labelFont = font();
+        labelFont.setBold(isChecked());
+        p.setFont(labelFont);
+        p.setPen(palette().color(QPalette::Text));
+        p.drawText(QRect(0, height() - 33, width(), 30), Qt::AlignCenter, text());
+    }
+private:
+    ThemeMode mode_;
+};
+
+class AccentChoice final : public QPushButton {
+public:
+    AccentChoice(Accent accent, QWidget* parent) : QPushButton(parent), accent_(accent) {
+        const auto name = QString::fromLatin1(accent.name);
+        setObjectName(QStringLiteral("accent_") + name.toLower());
+        setAccessibleName(name + QStringLiteral(" accent color"));
+        setToolTip(name);
+        setCheckable(true);
+        setChecked(QColor::fromRgb(accent.fill) == accentColor());
+        setFixedHeight(44);
+        setMaximumWidth(46);
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        setCursor(Qt::PointingHandCursor);
+    }
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        const QPointF center(width() / 2., height() / 2.);
+        const qreal radius = std::min(width(), height()) / 2. - 6;
+        if (radius <= 0) return;
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor::fromRgb(isDarkTheme() ? accent_.bright : accent_.fill));
+        p.drawEllipse(center, radius, radius);
+        if (isChecked() || hasFocus() || underMouse()) {
+            p.setBrush(Qt::NoBrush);
+            p.setPen(QPen(palette().color(isChecked() || hasFocus() ? QPalette::Text : QPalette::Mid),
+                          isChecked() ? 2 : 1, hasFocus() ? Qt::DotLine : Qt::SolidLine));
+            p.drawEllipse(center, radius + 3, radius + 3);
+        }
+    }
+private:
+    Accent accent_;
+};
+
+QIcon categoryIcon(const QString& key) {
+    static const QHash<QString, QPair<QString, QColor>> symbols{
+        {"appearance", {"layout-grid", QColor(68, 128, 233)}},
+        {"tags", {"bookmark-plus", QColor(221, 130, 42)}},
+        {"playback", {"rows-3", QColor(213, 78, 123)}},
+        {"thumbnails", {"scan", QColor(52, 155, 140)}},
+        {"templates", {"square-pen", QColor(120, 99, 213)}},
+        {"extensions", {"plus", QColor(89, 113, 156)}},
+        {"security", {"lock", QColor(51, 153, 94)}},
+        {"network", {"wifi", QColor(36, 140, 212)}},
+        {"updates", {"download", QColor(96, 114, 139)}}
+    };
+    const auto symbol = symbols.value(key);
+    QPixmap icon(48, 48);
+    icon.fill(Qt::transparent);
+    QPainter painter(&icon);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(symbol.second);
+    painter.drawRoundedRect(icon.rect(), 13, 13);
+    painter.drawPixmap(8, 8, icons::lucideSolid(symbol.first, Qt::white).pixmap(32, 32));
+    painter.end();
+    return QIcon(icon);
+}
+
 // Retain QCheckBox keyboard/accessibility semantics while drawing only a pill.
 class PillSwitch final : public QCheckBox {
 public:
@@ -102,12 +354,18 @@ QVBoxLayout* card(QVBoxLayout* section) {
     auto* frame = new QFrame;
     frame->setObjectName(QStringLiteral("settingsCard"));
     auto* layout = new QVBoxLayout(frame);
-    layout->setContentsMargins(16, 8, 16, 8);
-    layout->setSpacing(0);
+    layout->setContentsMargins(16, 14, 16, 14);
+    layout->setSpacing(6);
     section->addWidget(frame);
     return layout;
 }
 void row(QVBoxLayout* group, const QString& title, const QString& detail, QWidget* control) {
+    if (group->count()) {
+        auto* line = new QFrame;
+        line->setFixedHeight(1);
+        line->setStyleSheet(QStringLiteral("background: rgba(255, 255, 255, 28);"));
+        group->addWidget(line);
+    }
     auto* widget = new QWidget;
     widget->setMinimumHeight(56);
     auto* layout = new QHBoxLayout(widget);
@@ -117,11 +375,16 @@ void row(QVBoxLayout* group, const QString& title, const QString& detail, QWidge
     copy->setSpacing(3);
     auto* label = textLabel(title, widget);
     label->setBuddy(control);
+    auto font = label->font();
+    font.setWeight(QFont::DemiBold);
+    label->setFont(font);
     copy->addWidget(label);
     if (!detail.isEmpty()) copy->addWidget(textLabel(detail, widget, true));
     layout->addLayout(copy, 1);
     layout->addWidget(control, 0, Qt::AlignVCenter);
     control->setAccessibleName(title);
+    control->setProperty("settingsSearchTerm", title);
+    control->setAccessibleDescription(detail);
     group->addWidget(widget);
 }
 QPushButton* action(const QString& title, const QString& name, QWidget* parent) {
@@ -141,14 +404,14 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
     // Keep local styling palette-based; refresh Qt 5's cached brushes on palette changes.
     setStyleSheet(QStringLiteral(
         "QWidget#settingsPage { background: palette(window); color: palette(window-text); }"
-        "QFrame#settingsCard { background: palette(base); border: none; border-radius: 16px; }"
+        "QFrame#settingsCard { background: palette(base); border: 1px solid rgba(255, 255, 255, 24); border-radius: 16px; }"
         "QLabel { background: transparent; }"
-        "QLabel[secondary=\"true\"] { font-size: 12px; }"
-        "QPushButton[settingsAction=\"true\"] { color: palette(highlight); background: transparent; border: none; border-radius: 8px; padding: 0 12px; font-weight: 600; }"
+        "QLabel[secondary=\"true\"] { font-size: 13px; }"
+        "QPushButton[settingsAction=\"true\"] { color: #8ec8ff; background: transparent; border: none; border-radius: 8px; padding: 0 12px; font-weight: 600; }"
         "QPushButton[settingsAction=\"true\"]:hover { background: palette(alternate-base); }"
         "QPushButton[settingsAction=\"true\"]:focus { border: 1px solid palette(highlight); }"
         "QPushButton[settingsAction=\"true\"]:disabled { color: palette(mid); }"
-        "QLineEdit, QComboBox { background: palette(base); color: palette(text); border: 1px solid palette(midlight); border-radius: 8px; padding: 6px 10px; min-height: 30px; }"
+        "QLineEdit, QComboBox { color: palette(text); background: palette(base); border: 1px solid palette(midlight); border-radius: 8px; padding: 6px 10px; min-height: 30px; }"
         "QComboBox { padding-right: 30px; }"
         "QLineEdit:focus, QComboBox:focus { border-color: palette(highlight); }"
         "QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: center right; width: 26px; border: none; background: transparent; }"
@@ -158,19 +421,23 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
         "QListWidget { background: palette(base); color: palette(text); border: none; }"
         "QListWidget::item { min-height: 46px; border-bottom: 1px solid palette(midlight); }"
         "QListWidget::item:selected { background: palette(highlight); color: palette(highlighted-text); }"
-        "QListWidget#settingsNavigation { background: transparent; border: none; outline: none; padding: 2px; }"
-        "QListWidget#settingsNavigation::item { min-height: 32px; padding: 0 10px; border-radius: 8px; border-bottom: none; color: palette(window-text); }"
-        "QListWidget#settingsNavigation::item:selected { background: palette(highlight); color: palette(highlighted-text); }"
-        "QListWidget#settingsNavigation::item:hover:!selected { background: palette(alternate-base); }"
-        "QListWidget#settingsNavigation::item:disabled { color: palette(mid); }"
+        "QListWidget#settingsNavigation { background: transparent; border: none; padding: 2px; }"
+        "QListWidget#settingsNavigation::item { min-height: 42px; padding: 0 9px; border-radius: 11px; border: none; color: palette(window-text); }"
+        "QListWidget#settingsNavigation::item:selected { background: rgba(38, 114, 200, 90); color: palette(window-text); }"
+        "QListWidget#settingsNavigation::item:hover:!selected { background: rgba(255, 255, 255, 24); }"
+        "QListWidget#settingsNavigation::item:disabled { color: palette(placeholder-text); }"
         "QTabBar::tab { color: palette(window-text); background: transparent; padding: 11px 9px; border-bottom: 2px solid transparent; }"
-        "QTabBar::tab:selected { color: palette(highlight); border-bottom: 2px solid palette(highlight); }"
+        "QTabBar::tab:selected { color: palette(link); border-bottom: 2px solid palette(highlight); }"
         "QTabBar::tab:hover { background: palette(alternate-base); }"
-        "QPushButton[themeSegment=\"true\"] { background: palette(alternate-base); color: palette(text); border: 1px solid palette(midlight); border-radius: 9px; min-height: 48px; }"
-        "QPushButton[themeSegment=\"true\"]:checked { background: palette(highlight); color: palette(highlighted-text); border-color: palette(highlight); }"
+        "QPushButton[themeSegment=\"true\"] { min-height: 104px; padding: 0; border: 0; }"
+        "QPushButton[accentSwatch=\"true\"] { min-height: 44px; padding: 0; border: 0; }"
+        "QLineEdit#settingsSearch { border-radius: 18px; min-height: 26px; padding: 5px 14px; }"
+        "QLabel#sectionHeading { font-size: 24px; font-weight: 600; }"
+        "QLabel#groupHeading { font-size: 14px; font-weight: 600; }"
+        "QStackedWidget#settingsSections { background: transparent; }"
         "QScrollArea#settingsSection { border: none; background: transparent; }"));
     auto* outer = new QVBoxLayout(this);
-    outer->setContentsMargins(20, 16, 20, 12);
+    outer->setContentsMargins(16, 10, 16, 16);
     outer->setSpacing(12);
     // The header is its own widget so the frosted band can sit exactly behind
     // it: the same glass material as the library header.
@@ -180,28 +447,56 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
     headerHost->setAutoFillBackground(false);
     auto* header = new QHBoxLayout(headerHost);
     header->setContentsMargins(0, 0, 0, 0);
-    auto* back = action(QStringLiteral("‹ Back"), QStringLiteral("settingsBack"), this);
+    auto* back = action(QString(), QStringLiteral("settingsBack"), this);
+    icons::apply(back, QStringLiteral("arrow-left"));
+    back->setIconSize(QSize(20, 20));
+    back->setAccessibleName(QStringLiteral("Back to library"));
+    back->setToolTip(QStringLiteral("Back to library"));
     connect(back, &QPushButton::clicked, this, &SettingsDialog::reject);
     header->addWidget(back);
     auto* title = new QLabel(QStringLiteral("Settings"), headerHost);
-    QFont titleFont = title->font(); titleFont.setPointSize(21); titleFont.setBold(true); title->setFont(titleFont);
-    header->addWidget(title); header->addStretch(); outer->addWidget(headerHost);
+    QFont titleFont = title->font(); titleFont.setPointSize(17); titleFont.setWeight(QFont::DemiBold); title->setFont(titleFont);
+    header->addWidget(title);
+    header->addStretch();
+    auto* search = new QLineEdit(headerHost);
+    search->setObjectName(QStringLiteral("settingsSearch"));
+    search->setAccessibleName(QStringLiteral("Find settings"));
+    search->setPlaceholderText(QStringLiteral("Find settings  (Ctrl+F)"));
+    auto* magnifier = search->addAction(icons::lucide(QStringLiteral("search")), QLineEdit::LeadingPosition);
+    connect(magnifier, &QAction::triggered, search, [search] { search->setFocus(); search->selectAll(); });
+    search->setClearButtonEnabled(true);
+    search->setMinimumWidth(0);
+    search->setMaximumWidth(320);
+    search->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    header->addWidget(search, 2);
+    outer->addWidget(headerHost);
     auto* body = new QHBoxLayout;
     body->setSpacing(16);
-    auto* nav = new QListWidget(this);
+    auto* stack = qobject_cast<QStackedWidget*>(parent);
+    auto* rail = new SettingsGlass(this, stack ? stack->currentWidget() : nullptr);
+    rail->setObjectName(QStringLiteral("settingsGlass"));
+    rail->setFixedWidth(226);
+    auto* railLayout = new QVBoxLayout(rail);
+    railLayout->setContentsMargins(7, 9, 7, 9);
+    auto* nav = new QListWidget(rail);
+    nav->setIconSize(QSize(24, 24));
+    nav->setSpacing(1);
+    nav->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    nav->viewport()->setAutoFillBackground(false);
+    railLayout->addWidget(nav);
     nav->setObjectName(QStringLiteral("settingsNavigation"));
     nav->setAccessibleName(QStringLiteral("Settings sections"));
     nav->setFrameShape(QFrame::NoFrame);
-    nav->setMinimumWidth(148);
+    nav->setMinimumWidth(182);
     nav->setMaximumWidth(210);
     nav->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     nav->setSelectionMode(QAbstractItemView::SingleSelection);
     nav->setFocusPolicy(Qt::StrongFocus);
-    body->addWidget(nav);
+    body->addWidget(rail);
     auto* pages = new QStackedWidget(this);
     pages->setObjectName(QStringLiteral("settingsSections"));
     body->addWidget(pages, 1);
-    // Compact mode: below ~620px the sidebar becomes a switcher above the page.
+    // Compact mode replaces the sidebar with a section switcher.
     // A 210px column on a 480px window left the content narrower than its cards.
     auto* navCombo = new QComboBox(this);
     navCombo->setObjectName(QStringLiteral("settingsNavigationCompact"));
@@ -237,6 +532,7 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
         QStringLiteral("thumbnails"),
         QStringLiteral("templates"),
         QStringLiteral("extensions"),
+        QStringLiteral("|vault"),
         QStringLiteral("security"),
         QStringLiteral("network"),
         QStringLiteral("updates")};
@@ -248,13 +544,17 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
         scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         auto* content = new QWidget;
         auto* layout = new QVBoxLayout(content);
-        layout->setContentsMargins(0, 6, 4, 16); layout->setSpacing(14);
+        layout->setContentsMargins(4, 6, 8, 16);
+        layout->setSpacing(12);
         layout->setAlignment(Qt::AlignTop);
         auto* heading = new QLabel(name, content);
-        auto font = heading->font(); font.setPointSize(15); font.setBold(true); heading->setFont(font);
+        heading->setObjectName(QStringLiteral("sectionHeading"));
         layout->addWidget(heading);
         layout->addWidget(textLabel(description, content, true));
-        scroll->setWidget(content); pages->addWidget(scroll);
+        scroll->setWidget(content);
+        content->setAutoFillBackground(false);
+        scroll->viewport()->setAutoFillBackground(false);
+        pages->addWidget(scroll);
         pageForSection.insert(key, pages->count() - 1);
         Q_UNUSED(nav);
         return layout;
@@ -331,26 +631,91 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
 
     auto* appearance = section(QStringLiteral("appearance"), QStringLiteral("Appearance"),
         QStringLiteral("Choose a look for the whole app."));
+    const auto groupHeading = [this](QVBoxLayout* group, const QString& text) {
+        auto* label = textLabel(text, this);
+        label->setObjectName(QStringLiteral("groupHeading"));
+        group->addWidget(label);
+    };
     auto* appearanceCard = card(appearance);
+    groupHeading(appearanceCard, QStringLiteral("Theme and color"));
     auto* segments = new QHBoxLayout;
-    segments->setSpacing(8);
-    const QString savedTheme = QSettings().value(QStringLiteral("appearance/theme"), QStringLiteral("dark")).toString();
-    const QStringList themes{QStringLiteral("system"), QStringLiteral("light"), QStringLiteral("dark")};
-    const QStringList names{QStringLiteral("System"), QStringLiteral("Light"), QStringLiteral("Dark")};
-    for (int i = 0; i < themes.size(); ++i) {
-        auto* button = new QPushButton(names[i], this);
-        button->setObjectName(QStringLiteral("theme_") + themes[i]);
-        button->setProperty("themeSegment", true); button->setCheckable(true); button->setAutoExclusive(true);
-        button->setChecked(savedTheme == themes[i] || (!themes.contains(savedTheme) && i == 2));
-        button->setAccessibleName(names[i] + QStringLiteral(" appearance"));
+    segments->setSpacing(6);
+    auto* themeButtons = new QButtonGroup(this);
+    const auto addTheme = [this, segments, themeButtons](const QString& name, ThemeMode mode) {
+        auto* button = new ThemeChoice(name, mode, this);
+        button->setProperty("settingsSearchTerm", name + QStringLiteral(" theme"));
+        button->setObjectName(QStringLiteral("theme_") + name.toLower());
+        button->setProperty("themeSegment", true);
+        button->setCheckable(true);
+        button->setChecked(savedThemeMode() == mode);
+        button->setAccessibleName(name + QStringLiteral(" appearance"));
+        themeButtons->addButton(button);
         segments->addWidget(button, 1);
-        connect(button, &QPushButton::clicked, this, [this, theme = themes[i]] {
-            if (QSettings().value(QStringLiteral("appearance/theme"), QStringLiteral("dark")).toString() == theme) return;
-            QSettings().setValue(QStringLiteral("appearance/theme"), theme); emit appearanceChanged();
+        connect(button, &QPushButton::clicked, this, [this, name, mode] {
+            if (savedThemeMode() == mode) return;
+            QSettings().setValue(QStringLiteral("appearance/theme"), name.toLower());
+            emit appearanceChanged();
+        });
+    };
+    addTheme(QStringLiteral("Light"), ThemeMode::Light);
+    addTheme(QStringLiteral("Dark"), ThemeMode::Dark);
+    addTheme(QStringLiteral("System"), ThemeMode::System);
+    segments->addStretch();
+    appearanceCard->addLayout(segments);
+    appearanceCard->addWidget(textLabel(QStringLiteral("System follows the Windows light or dark setting."), this, true));
+
+    auto* selectedColor = new QLabel(this);
+    selectedColor->setForegroundRole(QPalette::PlaceholderText);
+    row(appearanceCard, QStringLiteral("Accent color"), QStringLiteral("Selection, focus and buttons"), selectedColor);
+    auto* swatches = new QHBoxLayout;
+    swatches->setSpacing(0);
+    auto* accentButtons = new QButtonGroup(this);
+    for (const auto& accent : accents) {
+        auto* button = new AccentChoice(accent, this);
+        button->setProperty("accentSwatch", true);
+        accentButtons->addButton(button);
+        swatches->addWidget(button, 1);
+        if (button->isChecked()) selectedColor->setText(button->toolTip());
+        connect(button, &QPushButton::clicked, this, [selectedColor, button, accent] {
+            if (QColor::fromRgb(accent.fill) == accentColor()) return;
+            selectedColor->setText(button->toolTip());
+            setAccent(accent);
         });
     }
-    appearanceCard->addLayout(segments);
-    appearance->addWidget(textLabel(QStringLiteral("System follows your device’s appearance. Your choice is saved for the next launch."), this, true));
+    swatches->addStretch();
+    appearanceCard->addLayout(swatches);
+
+    auto* glassCard = card(appearance);
+    groupHeading(glassCard, QStringLiteral("Mirror glass"));
+    glassCard->addWidget(textLabel(QStringLiteral(
+        "Adjust how much of your library shows through the frosted bars and sidebar."), this, true));
+    auto* preview = new GlassSample(this);
+    glassCard->addWidget(preview);
+    auto* glassRow = new QHBoxLayout;
+    auto* slider = new QSlider(Qt::Horizontal, this);
+    slider->setObjectName(QStringLiteral("glassTransparency"));
+    slider->setAccessibleName(QStringLiteral("Glass transparency"));
+    slider->setProperty("settingsSearchTerm", QStringLiteral("Mirror glass transparency and blur"));
+    slider->setRange(0, 100);
+    slider->setValue(glassTransparency());
+    slider->setPageStep(10);
+    auto* reset = action(QStringLiteral("Reset"), QStringLiteral("resetGlass"), this);
+    reset->setToolTip(QStringLiteral("Restore the original glass transparency"));
+    glassRow->addWidget(new QLabel(QStringLiteral("Frosted"), this));
+    glassRow->addWidget(slider, 1);
+    glassRow->addWidget(new QLabel(QStringLiteral("Clear"), this));
+    glassRow->addWidget(reset);
+    glassCard->addLayout(glassRow);
+    reset->setEnabled(slider->value() != 50);
+    connect(reset, &QPushButton::clicked, slider, [slider] { slider->setValue(50); });
+    connect(slider, &QSlider::valueChanged, this, [this, rail, reset, preview](int value) {
+        glassTransparency() = value;
+        QSettings().setValue(QStringLiteral("appearance/glassTransparency"), value);
+        reset->setEnabled(value != 50);
+        rail->update();
+        preview->update();
+        if (settingsHeader_) settingsHeader_->update();
+    });
 
     auto* plugins = section(QStringLiteral("extensions"), QStringLiteral("Extensions"),
         QStringLiteral("Local sandboxed tools and permission-controlled providers."));
@@ -389,7 +754,7 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
         if (index >= 0) { QSettings().setValue(QStringLiteral("security/autoLockMinutes"), lockAfter->itemData(index)); emit settingsChanged(); }
     });
     auto* passwordCard = card(security);
-    passwordCard->addWidget(textLabel(QStringLiteral("Change vault password"), this));
+    groupHeading(passwordCard, QStringLiteral("Change vault password"));
     auto password = [this, passwordCard](const QString& placeholder, const QString& name) {
         auto* edit = new QLineEdit(this); edit->setObjectName(name);
         edit->setEchoMode(QLineEdit::Password); edit->setPlaceholderText(placeholder); edit->setAccessibleName(placeholder);
@@ -414,7 +779,7 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
     auto* library = section(QStringLiteral("tags"), QStringLiteral("Tags"),
         QStringLiteral("Organize the tags you put on library items."));
     auto* tags = card(library);
-    tags->addWidget(textLabel(QStringLiteral("Tags"), this));
+    groupHeading(tags, QStringLiteral("Library tags"));
     tagList_ = new QListWidget(this); tagList_->setObjectName(QStringLiteral("tagList"));
     tagList_->setAccessibleName(QStringLiteral("Library tags"));
     tagList_->setMaximumHeight(240); tagList_->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -616,10 +981,12 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
     outer->addWidget(status_);
     // Build the sidebar from the explicit order above. Group headers are
     // unselectable labels, so keyboard and pointer navigation both skip them.
+    QHash<QString, int> destinations;
     nav->clear();
     for (const QString& key : navigationOrder) {
-        if (key == QStringLiteral("|library")) {
-            auto* group = new QListWidgetItem(QStringLiteral("LIBRARY & PLAYBACK"), nav);
+        if (key.startsWith(QLatin1Char('|'))) {
+            auto* group = new QListWidgetItem(key == QStringLiteral("|library")
+                ? QStringLiteral("LIBRARY & PLAYBACK") : QStringLiteral("VAULT & APP"), nav);
             group->setFlags(Qt::NoItemFlags);
             group->setData(Qt::UserRole, -1);
             QFont groupFont = group->font();
@@ -635,6 +1002,7 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
         }
         const int page = found.value();
         auto* item = new QListWidgetItem(nav);
+        item->setIcon(categoryIcon(key));
         // The visible label is the page's own heading, so the sidebar can never
         // drift from what the page calls itself.
         if (auto* scroll = qobject_cast<QScrollArea*>(pages->widget(page))) {
@@ -645,14 +1013,30 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
         }
         item->setData(Qt::UserRole, page);
         item->setData(Qt::AccessibleTextRole, item->text());
-        navCombo->addItem(item->text(), page);
+        navCombo->addItem(item->icon(), item->text(), page);
+        destinations.insert(item->text(), nav->row(item));
+        // Only index static setting names. Never index user-entered values,
+        // tags, template names, network credentials or extension output.
+        static const QHash<QString, QString> terms{
+            {"currentPassword", "Change password"}, {"securityProfile", "Encryption strength"},
+            {"newTag", "Add tag"}, {"regenerateMissing", "Regenerate previews"},
+            {"installPlugin", "Install extension"}, {"checkUpdatesNow", "Check for updates"}
+        };
+        for (auto* control : pages->widget(page)->findChildren<QWidget*>()) {
+            if (terms.contains(control->objectName()))
+                control->setProperty("settingsSearchTerm", terms.value(control->objectName()));
+            const QString label = control->property("settingsSearchTerm").toString();
+            if (!label.isEmpty()) {
+                destinations.insert(item->text() + QStringLiteral(" / ") + label, nav->row(item));
+            }
+        }
     }
     auto showPage = [nav, pages](const QListWidgetItem* item) {
         if (item == nullptr) {
             return;
         }
         const int page = item->data(Qt::UserRole).toInt();
-        if (page >= 0 && page < pages->count()) {
+        if (item->flags().testFlag(Qt::ItemIsSelectable) && page >= 0 && page < pages->count()) {
             pages->setCurrentIndex(page);
         }
     };
@@ -680,6 +1064,34 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
                 }
             }
         });
+    QStringList terms = destinations.keys();
+    terms.sort(Qt::CaseInsensitive);
+    auto* results = new QCompleter(terms, search);
+    results->setCaseSensitivity(Qt::CaseInsensitive);
+    results->setFilterMode(Qt::MatchContains);
+    search->setCompleter(results);
+    connect(results, qOverload<const QString&>(&QCompleter::activated), this,
+        [nav, destinations, search, pages](const QString& result) {
+            if (!destinations.contains(result)) return;
+            nav->setCurrentRow(destinations.value(result));
+            search->clear();
+            const QString prefix = nav->currentItem()->text() + QStringLiteral(" / ");
+            if (!result.startsWith(prefix)) return;
+            for (auto* control : pages->currentWidget()->findChildren<QWidget*>()) {
+                if (control->property("settingsSearchTerm").toString() == result.mid(prefix.size()) && control->isVisible()) {
+                    auto* scroll = qobject_cast<QScrollArea*>(pages->currentWidget());
+                    if (scroll) scroll->ensureWidgetVisible(control);
+                    if (control->isEnabled()) control->setFocus(Qt::ShortcutFocusReason);
+                    break;
+                }
+            }
+        });
+    auto* find = new QShortcut(QKeySequence::Find, this);
+    find->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(find, &QShortcut::activated, this, [search] {
+        search->setFocus(Qt::ShortcutFocusReason);
+        search->selectAll();
+    });
     navigationList_ = nav;
     navigationCombo_ = navCombo;
     navigationPages_ = pages;
@@ -687,6 +1099,9 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
     // rarely-used page in front of everything people actually change.
     nav->setCurrentRow(0);
     pages->setCurrentIndex(pageForSection.value(QStringLiteral("appearance"), 0));
+    connect(qApp, &QApplication::paletteChanged, search, [magnifier] {
+        magnifier->setIcon(icons::lucide(QStringLiteral("search")));
+    });
     const bool unlocked = vault_ && vault_->is_unlocked();
     changePasswordButton_->setEnabled(unlocked); regenerateButton_->setEnabled(unlocked); addTagButton_->setEnabled(unlocked);
     reloadTags();
@@ -721,13 +1136,14 @@ void SettingsDialog::resizeEvent(QResizeEvent* event) {
         || navigationPages_ == nullptr) {
         return;
     }
-    // One navigation control at a time: the sidebar needs ~210px, which a narrow
+    // One navigation control at a time: the sidebar needs 226px, which a narrow
     // window does not have, and hiding it must not lose the current section.
-    const bool compact = width() < 620;
+    const bool compact = width() < 760;
     // Already in the matching mode: sidebar visible and wide, or hidden and narrow.
     if (navigationList_->isHidden() == compact) {
         return;
     }
+    navigationList_->parentWidget()->setVisible(!compact);
     navigationList_->setVisible(!compact);
     navigationCombo_->setVisible(compact);
     if (compact) {

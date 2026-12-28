@@ -23,6 +23,7 @@
 #include <QDateTime>
 #include <QListWidget>
 #include <QTreeWidget>
+#include <QTabBar>
 #include <QStackedWidget>
 #include <QThreadPool>
 #include <QSettings>
@@ -47,6 +48,12 @@
 #include <QComboBox>
 #include <QLabel>
 #include <cstdio>
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace videovault::app {
 struct GalleryPerformanceTestAccess {
@@ -155,7 +162,10 @@ struct GalleryPerformanceTestAccess {
         if (!require(add->text().isEmpty() && !add->icon().isNull()
                 && add->toolTip().contains(QStringLiteral("Add files")),
                 "primary Add must have a plus icon and an explanatory tooltip")) return 80;
-        auto* row = add->parentWidget()->layout()->itemAt(0)->layout();
+        auto* group = window.shareButton_->parentWidget();
+        if (!require(window.libraryTop_->isAncestorOf(group) || window.libraryBottom_->isAncestorOf(group),
+                "command group is detached from the library")) return 86;
+        auto* row = group->layout();
         QList<QPushButton*> buttons;
         for (int i = 0; row && i < row->count(); ++i) {
             if (auto* button = qobject_cast<QPushButton*>(row->itemAt(i)->widget())) buttons.append(button);
@@ -1138,10 +1148,8 @@ struct GalleryPerformanceTestAccess {
         return 0;
     }
 
-    // The library chrome bar stacks three rows: title, filter (search, sort, view modes, tags) and
-    // the breadcrumb. layoutLibraryChrome() sizes the bar from a size *hint*, so a hint taken while
-    // one row is momentarily empty is short, and Qt then clips every row in the bar -- the title,
-    // the search field and the path all collapse together. Measured here rather than eyeballed.
+    // Check both layouts with a real vault. A breadcrumb rebuild or a narrow
+    // window must never clip the controls or expose the previous session.
     static int libraryChrome() {
         const auto scratch = qEnvironmentVariable("TMPDIR", QDir::tempPath());
         QTemporaryDir temp(scratch + QStringLiteral("/MVP-chrome-XXXXXX"));
@@ -1188,6 +1196,35 @@ struct GalleryPerformanceTestAccess {
             window.resize(width, 760);
             QApplication::processEvents();
             if (!measure("after resize")) return 12;
+#ifdef Q_OS_WIN
+            auto* title = window.explorerCaption_;
+            auto* search = window.searchEdit_;
+            if (!title || !title->isVisible() || window.captionBar_->isVisible()
+                || !title->isAncestorOf(search) || title->width() != window.libraryTop_->width()
+                || qAbs(search->geometry().center().x() - title->rect().center().x()) > 2
+                || title->mapTo(&window, QPoint(0,0)) != QPoint(0,0)) return 29;
+            auto* close = title->findChild<QAbstractButton*>(QStringLiteral("captionClose"));
+            if (!close || close->geometry().right() != title->width() - 1) return 30;
+            if (QGuiApplication::platformName() == QStringLiteral("windows")) {
+                auto hit = [&](QPoint pos) {
+                    MSG msg{};
+                    msg.hwnd = reinterpret_cast<HWND>(window.winId());
+                    const auto ratio = window.devicePixelRatioF();
+                    POINT pt{qRound(pos.x() * ratio), qRound(pos.y() * ratio)};
+                    if (!ClientToScreen(msg.hwnd, &pt)) return long(-1);
+                    msg.message = WM_NCHITTEST;
+                    msg.lParam = MAKELPARAM(pt.x, pt.y);
+                    long role = -1;
+                    window.nativeEvent("windows_generic_MSG", &msg, &role);
+                    return role;
+                };
+                if (hit(search->geometry().center()) != HTCLIENT
+                    || hit(close->geometry().center()) != HTCLIENT
+                    || hit(QPoint(search->x() - 8, 22)) != HTCAPTION
+                    || hit(QPoint(search->x() - 8, 1)) != HTTOP
+                    || hit(QPoint(2, 1)) != HTTOPLEFT) return 31;
+            }
+#endif
         }
         // The breadcrumb rebuild is the state that used to leave the bar short: it empties the
         // crumb row, the hint is taken then, and nothing re-lays the bar afterwards.
@@ -1195,7 +1232,66 @@ struct GalleryPerformanceTestAccess {
         QApplication::processEvents();
         if (!measure("after crumb rebuild")) return 13;
         if (clipped != 0) return 14;
-        std::printf("PASS library chrome keeps its rows at every width\n");
+        auto* tabs = window.findChild<QTabBar*>(QStringLiteral("libraryTabs"));
+        auto* addTab = window.findChild<QPushButton*>(QStringLiteral("newLibraryTab"));
+        auto* back = window.findChild<QPushButton*>(QStringLiteral("libraryBack"));
+        auto* forward = window.findChild<QPushButton*>(QStringLiteral("libraryForward"));
+        auto* preview = window.findChild<QPushButton*>(QStringLiteral("previewPane"));
+        auto* split = window.findChild<QPushButton*>(QStringLiteral("splitView"));
+        auto* alternate = window.findChild<QTreeWidget*>(QStringLiteral("splitFiles"));
+        auto* layout = window.findChild<QPushButton*>(QStringLiteral("libraryLayout"));
+        if (!tabs || !addTab || !back || !forward || !preview || !split || !alternate || !layout) return 15;
+        if (!layout->isChecked()) layout->click();
+        if (split->isChecked()) split->click();
+        if (preview->isChecked()) preview->click();
+        window.viewModeCombo_->setCurrentIndex(0);
+        window.setViewMode(0);
+        window.detailsTree_->setCurrentItem(window.detailsTree_->topLevelItem(0));
+        if (window.selectionFooterText().endsWith(QStringLiteral(" 0B"))) return 16;
+        preview->click();
+        QApplication::processEvents();
+        auto* info = window.findChild<QWidget*>(QStringLiteral("GalleryPreview"));
+        if (!info || !info->isVisible() || info->accessibleName().isEmpty()
+            || info->geometry().intersects(window.galleryStack_->geometry())) return 17;
+        auto createdFolder = window.vault_->create_folder(0, "Session folder");
+        if (!createdFolder) return 18;
+        window.openFolder(createdFolder.value());
+        drain(window);
+        if (!back->isEnabled() || tabs->tabText(0) != QStringLiteral("Session folder")) return 19;
+        back->click();
+        drain(window);
+        if (window.currentFolderId_ != 0 || !forward->isEnabled()) return 20;
+        forward->click();
+        drain(window);
+        if (window.currentFolderId_ != createdFolder.value()) return 21;
+        window.searchEdit_->setText(QStringLiteral("tab query"));
+        addTab->click();
+        drain(window);
+        if (tabs->count() != 2 || window.currentFolderId_ != 0 || !window.searchEdit_->text().isEmpty()) return 22;
+        tabs->setCurrentIndex(0);
+        drain(window);
+        if (window.currentFolderId_ != createdFolder.value()
+            || window.searchEdit_->text() != QStringLiteral("tab query")) return 23;
+        tabs->setCurrentIndex(1);
+        split->click();
+        drain(window);
+        if (!alternate->isVisible() || alternate->topLevelItemCount() != 4 || info->isVisible()) return 24;
+        alternate->itemActivated(alternate->topLevelItem(0), 0);
+        if (alternate->topLevelItemCount() || window.currentFolderId_ != 0) return 25;
+        split->click();
+        layout->click();
+        QApplication::processEvents();
+#ifdef Q_OS_WIN
+        if (!window.captionBar_->isVisible() || window.explorerCaption_->isVisible()) return 32;
+#endif
+        if (tabs->isVisible() || !measure("classic layout") || !window.searchEdit_->isVisible()) return 26;
+        layout->click();
+        QApplication::processEvents();
+        if (!tabs->isVisible() || !measure("explorer layout")) return 27;
+        window.lockVault();
+        if (tabs->count() != 1 || tabs->tabText(0) != QStringLiteral("Library")
+            || alternate->topLevelItemCount() || !window.searchEdit_->text().isEmpty()) return 28;
+        std::printf("PASS library chrome, tabs, history, split, preview, layout changes and lock cleanup\n");
         return 0;
     }
 

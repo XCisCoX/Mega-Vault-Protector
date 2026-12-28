@@ -16,6 +16,16 @@
 namespace videovault::app {
 namespace {
 constexpr auto themeKey = "appearance/theme";
+constexpr auto accentKey = "appearance/accent";
+constexpr auto defaultAccent = accents[1];
+Accent currentAccent = defaultAccent;
+
+Accent savedAccent() {
+    const auto name = QSettings().value(QString::fromLatin1(accentKey)).toString();
+    for (const auto& accent : accents)
+        if (name == QString::fromLatin1(accent.name)) return accent;
+    return defaultAccent;
+}
 
 class ThemeManager final : public QObject {
 public:
@@ -159,7 +169,17 @@ void setThemeMode(ThemeMode mode) {
     settings.sync();
     if (manager) manager->apply(mode);
 }
+QColor accentColor() { return QColor::fromRgb(currentAccent.fill); }
+QColor accentTextColor() {
+    return isDarkTheme() ? QColor::fromRgb(currentAccent.bright) : accentColor();
+}
+void setAccent(const Accent& accent) {
+    QSettings().setValue(QString::fromLatin1(accentKey), QString::fromLatin1(accent.name));
+    currentAccent = savedAccent();
+    refreshTheme();
+}
 void initializeTheme(QApplication& application) {
+    currentAccent = savedAccent();
     if (!manager) manager = new ThemeManager(application);
     manager->apply(savedThemeMode());
 }
@@ -179,7 +199,8 @@ QPalette lightPalette() {
     palette.setColor(QPalette::PlaceholderText, QColor(QStringLiteral("#636366")));
     palette.setColor(QPalette::Button, Qt::white);
     palette.setColor(QPalette::ButtonText, QColor(QStringLiteral("#1c1c1e")));
-    palette.setColor(QPalette::Highlight, QColor(QStringLiteral("#2672c8")));
+    palette.setColor(QPalette::Highlight, accentColor());
+    palette.setColor(QPalette::Link, accentColor());
     palette.setColor(QPalette::HighlightedText, Qt::white);
     palette.setColor(QPalette::Disabled, QPalette::Text, QColor(QStringLiteral("#8e8e93")));
     palette.setColor(QPalette::Disabled, QPalette::ButtonText, QColor(QStringLiteral("#8e8e93")));
@@ -188,7 +209,11 @@ QPalette lightPalette() {
     return palette;
 }
 QString themedStyleSheet(const QString& darkStyle) {
-    if (isDarkTheme()) return darkStyle;
+    const bool dark = isDarkTheme();
+    const bool custom = currentAccent.fill != defaultAccent.fill;
+    if (dark && !custom) return darkStyle;
+    static const QRegularExpression accentAlpha(QStringLiteral(
+        R"(rgba\(\s*(?:38\s*,\s*114\s*,\s*200|51\s*,\s*144\s*,\s*236)(\s*,\s*[^)]+)\))"));
     // Transform declarations, never selectors, strings, comments, or URLs.
     // A single token pass avoids cascades (a light output may be a dark input).
     static const QRegularExpression declarations(
@@ -208,6 +233,10 @@ QString themedStyleSheet(const QString& darkStyle) {
     // palettes can still contain the previous local stylesheet's white text
     // during a live repolish. RGB outputs also cannot cascade through hex keys.
     static const QHash<QString, QString> colors{
+        {"#151f30", "rgb(255, 255, 255)"}, {"#304159", "rgb(214, 223, 235)"},
+        {"#83baff", "rgb(22, 91, 180)"}, {"#a9bad0", "rgb(81, 99, 123)"},
+        {"#d3deef", "rgb(52, 70, 96)"}, {"#101a2a", "rgb(248, 250, 253)"},
+        {"#495e7a", "rgb(160, 177, 200)"}, {"#ff9f0a", "rgb(145, 78, 0)"},
         {"#000", "rgb(242, 242, 247)"}, {"#000000", "rgb(242, 242, 247)"},
         {"#101012", "rgb(234, 234, 239)"}, {"#101014", "rgb(242, 242, 247)"},
         {"#121214", "rgb(255, 255, 255)"}, {"#141416", "rgb(255, 255, 255)"},
@@ -261,14 +290,26 @@ QString themedStyleSheet(const QString& darkStyle) {
         while (colorMatches.hasNext()) {
             const auto token = colorMatches.next();
             const QString color = token.captured().toLower();
-            QString replacement = colors.value(color, token.captured());
-            if (whiteOnAccent && (color == QStringLiteral("white") || color == QStringLiteral("#ffffff")
+            QString replacement = dark ? token.captured() : colors.value(color, token.captured());
+            if (!dark && whiteOnAccent && (color == QStringLiteral("white") || color == QStringLiteral("#ffffff")
                                   || color == QStringLiteral("#fff") || color == QStringLiteral("#f2f2f7")))
                 replacement = QStringLiteral("palette(highlighted-text)");
             const auto alpha = rgba.match(color);
-            if (alpha.hasMatch())
+            if (!dark && alpha.hasMatch())
                 replacement = alpha.captured(1).isEmpty() ? QStringLiteral("rgb(28, 28, 30)")
                     : QStringLiteral("rgba(28, 28, 30%1)").arg(alpha.captured(1));
+            if (custom) {
+                const QColor fill = accentColor();
+                const auto tint = accentAlpha.match(color);
+                if (tint.hasMatch())
+                    replacement = QStringLiteral("rgba(%1, %2, %3%4)")
+                        .arg(fill.red()).arg(fill.green()).arg(fill.blue()).arg(tint.captured(1));
+                else if (color == "#2672c8" || color == "#3390ec" || color == "#4aa0f0" || color == "#4ba0f5")
+                    replacement = property == "color" ? accentTextColor().name() : fill.name();
+                else if (color == "#2168b8") replacement = fill.darker(110).name();
+                else if (color == "#1d5b96") replacement = fill.darker(140).name();
+                else if (color == "#8ec8ff" || color == "#83baff") replacement = accentTextColor().name();
+            }
             result += value.mid(valueCursor, token.capturedStart() - valueCursor) + replacement;
             valueCursor = token.capturedEnd();
         }
