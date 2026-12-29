@@ -198,6 +198,18 @@ void TagFilterButton::paintEvent(QPaintEvent*) {
     painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 7, 7);
     painter.setPen(isEnabled() ? palette().color(QPalette::Text) : disabledColor(palette()));
     painter.setFont(font());
+    if (width() < 80) {
+        const auto color = selected_.isEmpty() ? palette().color(QPalette::Text) : palette().color(QPalette::Highlight);
+        QPixmap icon(QStringLiteral(":/arke/tag.png"));
+        QPainter ink(&icon);
+        ink.setCompositionMode(QPainter::CompositionMode_SourceIn);
+        ink.fillRect(icon.rect(), color);
+        ink.end();
+        painter.drawPixmap(QRect((width()-18)/2, (height()-18)/2, 18,18), icon);
+        if (!selected_.isEmpty()) paintTagMarker(painter, QPointF(width()-8, height()/2.0+5),
+                                               selected_.first(), darkPaletteField(palette()));
+        return;
+    }
     int left = 15;
     if (selected_.isEmpty()) {
         painter.setBrush(secondaryColor(palette()));

@@ -311,19 +311,29 @@ SyncPage::SyncPage(SyncEngine* engine, std::shared_ptr<core::Vault> vault, QWidg
     signInButton_->setCursor(Qt::PointingHandCursor);
     signInButton_->setAutoDefault(false);
     signInButton_->setDefault(false);
-    signInButton_->setMinimumHeight(40);
+    signInButton_->setMinimumHeight(38);
 
     // One line, in place, under the button. Never a popup.
     signInStatus_ = new QLabel(signInCard_);
     signInStatus_->setObjectName(QStringLiteral("syncSignInStatus"));
-    signInStatus_->setWordWrap(false);
+    signInStatus_->setWordWrap(true);
+    signInStatus_->setTextFormat(Qt::PlainText);
+    signInStatus_->setAccessibleName(tr("Sign-in status"));
     signInStatus_->setStyleSheet(QStringLiteral(
         "color: #ff6b6b; background: transparent; font: 12px \"Segoe UI\";"));
     signInStatus_->hide();
 
-    cardLayout->addWidget(cardTitle);
+    auto* identity = new QHBoxLayout;
+    auto* cloud = new QLabel(signInCard_);
+    cloud->setPixmap(QIcon(QStringLiteral(":/arke/place-cloud.png")).pixmap(28,28));
+    identity->addWidget(cloud);
+    identity->addWidget(cardTitle, 1);
+    cardLayout->addLayout(identity);
     cardLayout->addWidget(cardText);
     cardLayout->addSpacing(6);
+    url_->setAccessibleName(url_->placeholderText());
+    email_->setAccessibleName(email_->placeholderText());
+    password_->setAccessibleName(password_->placeholderText());
     cardLayout->addWidget(url_);
     cardLayout->addWidget(email_);
     cardLayout->addWidget(password_);
@@ -554,6 +564,8 @@ SyncPage::SyncPage(SyncEngine* engine, std::shared_ptr<core::Vault> vault, QWidg
     // -- wiring -----------------------------------------------------------
     connect(back_, &QPushButton::clicked, this, [this] { emit closed(); });
     connect(signInButton_, &QPushButton::clicked, this, &SyncPage::signIn);
+    connect(url_, &QLineEdit::returnPressed, this, [this] { email_->setFocus(); });
+    connect(email_, &QLineEdit::returnPressed, this, [this] { password_->setFocus(); });
     connect(password_, &QLineEdit::returnPressed, this, &SyncPage::signIn);
     connect(chooseFolder_, &QPushButton::clicked, this, &SyncPage::chooseFolder);
     connect(run_, &QPushButton::clicked, this, &SyncPage::startSync);

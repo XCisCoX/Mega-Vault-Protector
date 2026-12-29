@@ -20,6 +20,8 @@
 #include <QItemSelectionModel>
 #include <QLabel>
 #include <QLineEdit>
+#include <QAction>
+#include <QShortcut>
 #include <QMenu>
 #include <QListWidget>
 
@@ -199,9 +201,20 @@ MusicLibraryPage::MusicLibraryPage(QWidget* parent) : QWidget(parent) {
     search_->setClearButtonEnabled(true);
     search_->setMinimumWidth(100);
     search_->setMaximumWidth(560);
-    search_->addAction(QIcon(QStringLiteral(":/arke/search.png")), QLineEdit::LeadingPosition);
+    auto* searchIcon = search_->addAction(icons::lucide(QStringLiteral("arke/search")), QLineEdit::LeadingPosition);
+    auto* focusSearch = new QShortcut(QKeySequence::Find, this);
+    focusSearch->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(focusSearch, &QShortcut::activated, this, [this] {
+        search_->setFocus();
+        search_->selectAll();
+    });
+    connect(searchIcon, &QAction::triggered, this, [this] { search_->setFocus(); });
+    search_->setAccessibleName(tr("Search music"));
+    search_->setToolTip(tr("Search music (Ctrl+F)"));
     section_ = new QComboBox(header);
     section_->setObjectName(QStringLiteral("musicSectionSelect"));
+    section_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+    section_->setMaximumWidth(185);
     section_->addItem(QStringLiteral("Songs"));
     section_->addItem(QStringLiteral("Artists"));
     section_->addItem(QStringLiteral("Recently added"));
@@ -323,13 +336,28 @@ MusicLibraryPage::MusicLibraryPage(QWidget* parent) : QWidget(parent) {
     connect(list_->verticalScrollBar(), &QScrollBar::valueChanged, this,
         [this] { startCoverLoads(); });
 
-    empty_ = new QLabel(this);
+    noTracks_ = new QWidget(this);
+    auto* center = new QVBoxLayout(noTracks_);
+    center->setSpacing(10);
+    center->setContentsMargins(22,16,22,16);
+    center->addStretch();
+    auto* artwork = new QLabel(noTracks_);
+    artwork->setPixmap(QIcon(QStringLiteral(":/arke/place-music.png")).pixmap(52,52));
+    center->addWidget(artwork, 0, Qt::AlignHCenter);
+    empty_ = new QLabel(noTracks_);
     empty_->setAlignment(Qt::AlignCenter);
     empty_->setWordWrap(true);
-    empty_->setText(QStringLiteral(
-        "No music yet.\nImport MP3, FLAC, WAV, M4A or OGG files and they appear here."));
-    empty_->hide();
-    root->addWidget(empty_, 1);
+    empty_->setTextFormat(Qt::PlainText);
+    center->addWidget(empty_);
+    addSongs_ = new QPushButton(tr("Import music"), noTracks_);
+    addSongs_->setObjectName(QStringLiteral("importMusic"));
+    addSongs_->setProperty("primary", true);
+    icons::withText(addSongs_, QStringLiteral("arke/plus"));
+    connect(addSongs_, &QPushButton::clicked, this, &MusicLibraryPage::importRequested);
+    center->addWidget(addSongs_, 0, Qt::AlignHCenter);
+    center->addStretch();
+    noTracks_->hide();
+    root->addWidget(noTracks_, 1);
 
     connect(back, &QPushButton::clicked, this, &MusicLibraryPage::closed);
     connect(section_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
@@ -471,7 +499,8 @@ MusicLibraryPage::MusicLibraryPage(QWidget* parent) : QWidget(parent) {
         }
     });
 
-    auto refreshPalette = [this] {
+    auto refreshPalette = [this, searchIcon] {
+        searchIcon->setIcon(icons::lucide(QStringLiteral("arke/search"), icons::Tone::Quiet));
         const QColor secondary = palette().color(QPalette::PlaceholderText);
         setStyleSheet(QStringLiteral(
             "QWidget#musicLibraryPage { background: palette(base); }"
@@ -483,7 +512,7 @@ MusicLibraryPage::MusicLibraryPage(QWidget* parent) : QWidget(parent) {
             .arg(secondary.name()));
         search_->setStyleSheet(QStringLiteral(
             "QLineEdit#musicSearchField { color: palette(window-text);"
-            " background: palette(alternate-base); border: 1px solid transparent;"
+            " background: rgba(135,135,145,23); border: 1px solid rgba(135,135,145,40);"
             " border-radius: 8px; padding: 4px 8px; min-height: 22px; }"
             "QLineEdit#musicSearchField:focus { background: palette(base); border-color: palette(highlight); }"));
         list_->setStyleSheet(QStringLiteral(
@@ -953,11 +982,12 @@ void MusicLibraryPage::applyFilter(const QString& text) {
         }
         empty_->setText(openPlaylistId_ && needle.isEmpty()
             ? QStringLiteral("This playlist is empty.\nChoose Add tracks to build it. Your library files stay encrypted.")
-            : tracks_.empty() ? QStringLiteral("No music yet.\nImport MP3, FLAC, WAV, M4A or OGG files and they appear here.")
+            : tracks_.empty() ? QStringLiteral("Add music to this vault\nChoose audio files to listen to them here.")
                              : QStringLiteral("No tracks match these filters. Clear search or choose another group."));
     }
     list_->setVisible(list_->count() != 0);
-    empty_->setVisible(list_->count() == 0);
+    noTracks_->setVisible(list_->count() == 0);
+    addSongs_->setVisible(vault_ && tracks_.empty() && !playlistList && !openPlaylistId_ && needle.isEmpty());
     search_->setPlaceholderText(playlistList ? QStringLiteral("Search playlists") : QStringLiteral("Search tracks, artists or albums"));
     updateActions();
     if (!playlistList) startCoverLoads();

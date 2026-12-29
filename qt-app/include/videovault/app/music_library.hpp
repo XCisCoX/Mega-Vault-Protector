@@ -40,6 +40,7 @@ public:
 
 signals:
     void closed();
+    void importRequested();
 
 protected:
     void resizeEvent(QResizeEvent* event) override;
@@ -109,6 +110,8 @@ private:
     QListWidget* list_{nullptr};
     QLabel* count_{nullptr};
     QLabel* empty_{nullptr};
+    QWidget* noTracks_{nullptr};
+    QPushButton* addSongs_{nullptr};
     QPushButton* playAll_{nullptr};
     QPushButton* newPlaylist_{nullptr};
     QPushButton* openPlaylist_{nullptr};

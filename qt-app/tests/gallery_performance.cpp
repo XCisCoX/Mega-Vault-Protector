@@ -24,7 +24,7 @@
 #include <QListWidget>
 #include <QTabBar>
 #include <QTreeWidget>
-#include <QTabBar>
+#include <QShortcut>
 #include <QStackedWidget>
 #include <QThreadPool>
 #include <QSettings>
@@ -1299,6 +1299,42 @@ struct GalleryPerformanceTestAccess {
         forward->click();
         drain(window);
         if (window.currentFolderId_ != createdFolder.value()) return 21;
+        auto showPicker = [&](const QKeySequence& sequence) -> QFrame* {
+            for (auto* shortcut : window.findChildren<QShortcut*>()) {
+                if (shortcut->key() != sequence || !shortcut->parentWidget()->isVisible()) continue;
+                shortcut->activated();
+                QApplication::processEvents();
+                for (auto* overlay : window.findChildren<QFrame*>(QStringLiteral("vaultSwitcher"))) {
+                    if (overlay->isVisible()) return overlay;
+                }
+                return nullptr;
+            }
+            return nullptr;
+        };
+        auto* picker = showPicker(QKeySequence("Ctrl+L"));
+        if (!picker || !picker->isVisible()) return 52;
+        auto* input = picker->findChild<QLineEdit*>();
+        auto* matches = picker->findChild<QListWidget*>();
+        if (!input || !matches) return 53;
+        input->setText(QStringLiteral("no such folder 472"));
+        if (matches->isVisible()) return 54;
+        input->setText(QStringLiteral("Session"));
+        if (!matches->isVisible() || !matches->currentItem()) return 55;
+        input->setText(QStringLiteral(">Preview pane"));
+        if (!matches->currentItem() || matches->currentItem()->text() != QStringLiteral("Preview pane")) return 56;
+        input->returnPressed();
+        drain(window);
+        if (preview->isChecked()) return 57;
+        auto* bolt = window.searchEdit_->findChild<QAction*>(QStringLiteral("libraryCommands"));
+#ifdef Q_OS_WIN
+        if (!bolt || bolt->icon().isNull()) return 60;
+        bolt->trigger();
+        QApplication::processEvents();
+        auto* commandList = QApplication::activePopupWidget();
+        if (!commandList || commandList->objectName() != QStringLiteral("vaultSwitcher")) return 66;
+        commandList->close();
+#endif
+        preview->click();
         window.searchEdit_->setText(QStringLiteral("tab query"));
         addTab->click();
         drain(window);
@@ -1355,7 +1391,11 @@ struct GalleryPerformanceTestAccess {
         if (tabs->isVisible() || !measure("classic layout") || !window.searchEdit_->isVisible()) return 26;
         if (!chooseLayout(0)) return 39;
         if (!tabs->isVisible() || !measure("explorer layout")) return 27;
+        auto* overlay = showPicker(QKeySequence("Ctrl+Shift+P"));
+        if (!overlay || !overlay->isVisible()) return 58;
+        QPointer<QWidget> guard(overlay);
         window.lockVault();
+        if (guard && guard->isVisible()) return 59;
         if (tabs->count() != 1 || tabs->tabToolTip(0) != QStringLiteral("Library")
             || alternate->topLevelItemCount() || !window.searchEdit_->text().isEmpty()) return 28;
         std::printf("PASS library chrome, tabs, history, split, preview, layout changes and lock cleanup\n");

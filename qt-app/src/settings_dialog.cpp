@@ -724,9 +724,10 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
     auto* libraryStyle = new QComboBox(this);
     libraryStyle->setObjectName(QStringLiteral("libraryStyle"));
     libraryStyle->setAccessibleName(QStringLiteral("Library layout"));
-    libraryStyle->addItems({QStringLiteral("Sidebar"), QStringLiteral("Classic")});
+    libraryStyle->addItem(icons::lucide(QStringLiteral("arke/sidebar")), QStringLiteral("Sidebar"));
+    libraryStyle->addItem(icons::lucide(QStringLiteral("arke/view-list")), QStringLiteral("Classic"));
     libraryStyle->setCurrentIndex(QSettings().value(QStringLiteral("gallery/explorer"), true).toBool() ? 0 : 1);
-    row(layoutCard, QStringLiteral("Library layout"), QStringLiteral("Choose where tabs and vault controls appear."), libraryStyle);
+    row(layoutCard, QStringLiteral("Library layout"), QStringLiteral("Choose between a sidebar with tabs at the top and a classic toolbar."), libraryStyle);
     connect(libraryStyle, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int index) {
         QSettings().setValue(QStringLiteral("gallery/explorer"), index == 0);
         emit appearanceChanged();

@@ -114,7 +114,6 @@
 #include <QScopedValueRollback>
 #include <QTimer>
 #include <QShortcut>
-#include <QToolButton>
 #include <QtMath>
 #include <QRandomGenerator>
 #include <QAbstractSlider>
@@ -1366,14 +1365,32 @@ void addEntryHeader(QVBoxLayout* layout, const QString& title, const QString& hi
     auto* brand = new QHBoxLayout;
     brand->setSpacing(8);
     auto* folder = new QLabel(card);
-    folder->setPixmap(QIcon(QStringLiteral(":/arke/folder-color.png")).pixmap(22,22));
+    folder->setPixmap(QIcon(QStringLiteral(":/arke/folder-color.png")).pixmap(24,24));
     brand->addWidget(folder);
     auto* name = new QLabel(QStringLiteral("Mega Vault Protect"), card);
     name->setObjectName(QStringLiteral("vaultBrand"));
     brand->addWidget(name, 1);
-    auto* lock = new QLabel(card);
-    lock->setPixmap(icons::lucide(QStringLiteral("arke/lock"), icons::Tone::Quiet).pixmap(16,16));
-    brand->addWidget(lock);
+    auto* appearance = new QComboBox(card);
+    appearance->setObjectName(QStringLiteral("entryTheme"));
+    appearance->setAccessibleName(QObject::tr("Appearance"));
+    appearance->setToolTip(QObject::tr("Change the app theme"));
+    appearance->addItem(icons::lucide(QStringLiteral("arke/window")), QObject::tr("System"), int(ThemeMode::System));
+    appearance->addItem(icons::lucide(QStringLiteral("arke/sun")), QObject::tr("Light"), int(ThemeMode::Light));
+    appearance->addItem(icons::lucide(QStringLiteral("arke/theme")), QObject::tr("Dark"), int(ThemeMode::Dark));
+    appearance->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+    auto syncChoice = [appearance] {
+        const QSignalBlocker block(appearance);
+        appearance->setCurrentIndex(appearance->findData(int(savedThemeMode())));
+    };
+    syncChoice();
+    QObject::connect(appearance, qOverload<int>(&QComboBox::activated), appearance, [appearance](int index) {
+        const ThemeMode mode = ThemeMode(appearance->itemData(index).toInt());
+        setThemeMode(mode);
+    });
+    QObject::connect(qApp, &QApplication::paletteChanged, appearance, [appearance,syncChoice] {
+        QTimer::singleShot(0, appearance, syncChoice);
+    });
+    brand->addWidget(appearance);
     layout->addLayout(brand);
     layout->addWidget(heading(title, card));
     layout->addWidget(description(hint, card));
@@ -1465,12 +1482,16 @@ QFrame* cardFor(QWidget* page) {
         QFrame#card { background: palette(button); border: 1px solid rgba(135,135,145,54); border-radius: 12px; }
         QLabel#pageTitle { font: 600 23px "Segoe UI"; color: palette(text); }
         QLabel#vaultBrand { color: palette(text); font: 600 13px "Segoe UI"; }
-        QLabel#description { color: #aeaeb2; font-size: 13px; }
+        QLabel#description { color: palette(text); font-size: 13px; }
         QLabel#fieldLabel { color: palette(text); font: 600 13px "Segoe UI"; padding-top: 3px; }
         QLineEdit, QComboBox { background: rgba(135,135,145,19); color: palette(text);
             border: 1px solid rgba(135,135,145,52); border-radius: 6px; padding-left: 9px; }
         QLineEdit:focus, QComboBox:focus { border-color: palette(highlight); }
         QPushButton { border-radius: 6px; font: 13px "Segoe UI"; }
+        QComboBox#entryTheme { background: rgba(136,136,148,17); padding-left: 6px; font-size: 12px;
+            min-height: 27px; border: 1px solid transparent; }
+        QComboBox#entryTheme:hover { background: rgba(136,136,148,30); }
+        QComboBox#entryTheme:focus { border-color:palette(highlight); }
         QPushButton:focus { border-color: palette(highlight); }
         QPushButton[primary="true"]:focus { border-color: palette(highlighted-text); }
         QPushButton[primary="true"] { color: palette(highlighted-text); font-weight: 600; background: palette(highlight); }
@@ -1607,6 +1628,12 @@ void placeCard(QWidget* page, QFrame* card) {
     inner->addWidget(card, 0, Qt::AlignHCenter);
     inner->addStretch();
     area->setWidget(host);
+    // Focus can move below the fold on a short setup page, including when
+    // Enter advances from the path field to password confirmation.
+    QObject::connect(qApp, &QApplication::focusChanged, area, [area, card](QWidget*, QWidget* next) {
+        if (next && card->isAncestorOf(next) && area->isVisible())
+            area->ensureWidgetVisible(next, 8, 12);
+    });
     outer->addWidget(area);
     // The scroll area's own size hint is small, which let the window shrink to
     // below the card once the auth page was shown. Floor the window at the
@@ -2563,7 +2590,7 @@ void MainWindow::buildInterface() {
     captionBar_->setObjectName(QStringLiteral("captionBar"));
     captionBar_->setAttribute(Qt::WA_StyledBackground, true);
     captionBar_->setStyleSheet(QStringLiteral(
-        "QWidget#captionBar { background: #000000; border: none; }"));
+        "QWidget#captionBar { background: palette(button); border-bottom: 1px solid rgba(135,135,145,35); }"));
     auto* captionLayout = new QHBoxLayout(captionBar_);
     captionLayout->setContentsMargins(14, 0, 0, 0);
     captionLayout->setSpacing(0);
@@ -2577,7 +2604,7 @@ void MainWindow::buildInterface() {
     QFont captionFont(QStringLiteral("Segoe UI"));
     captionFont.setPointSize(9);
     captionTitle->setFont(captionFont);
-    captionTitle->setStyleSheet(QStringLiteral("color: rgba(255, 255, 255, 210); background: transparent;"));
+    captionTitle->setStyleSheet(QStringLiteral("color: palette(text); background: transparent;"));
     captionLayout->addWidget(captionTitle);
     captionLayout->addStretch(1);
     addCaptionButtons(captionBar_, captionLayout);
@@ -2612,7 +2639,7 @@ QWidget* MainWindow::buildSetupPage() {
     auto* locationRow = new QHBoxLayout(locationHost);
     locationRow->setContentsMargins(0, 0, 0, 0);
     setupLocation_ = new QLineEdit(locationHost);
-    setupLocation_->setPlaceholderText(QStringLiteral("Vault storage folder"));
+    setupLocation_->setPlaceholderText(QStringLiteral("Choose a folder for the new vault"));
     setupLocation_->setTextMargins(10, 0, 8, 0);
     setupLocation_->setCursorPosition(0);
     auto* browse = new QPushButton(QStringLiteral("Browse…"), locationHost);
@@ -2628,6 +2655,8 @@ QWidget* MainWindow::buildSetupPage() {
     setupPassword_->setPlaceholderText(QStringLiteral("Choose a password"));
     setupConfirmation_ = new QLineEdit(card);
     setupConfirmation_->setEchoMode(QLineEdit::Password);
+    setupConfirmation_->setObjectName(QStringLiteral("confirmVaultPassword"));
+    setupPassword_->setObjectName(QStringLiteral("newVaultPassword"));
     setupConfirmation_->setPlaceholderText(QStringLiteral("Repeat your password"));
     addFieldLabel(layout, setupPassword_, QStringLiteral("Password"));
     layout->addWidget(setupPassword_);
@@ -2672,7 +2701,7 @@ QWidget* MainWindow::buildLoginPage() {
     auto* locationRow = new QHBoxLayout(loginLocationRow_);
     locationRow->setContentsMargins(0, 0, 0, 0);
     loginLocation_ = new QLineEdit(loginLocationRow_);
-    loginLocation_->setPlaceholderText(QStringLiteral("Vault storage folder"));
+    loginLocation_->setPlaceholderText(QStringLiteral("Browse or paste a vault path"));
     loginLocation_->setTextMargins(10, 0, 8, 0);
     loginLocation_->setCursorPosition(0);
     auto* browse = new QPushButton(QStringLiteral("Browse…"), loginLocationRow_);
@@ -2716,6 +2745,7 @@ QWidget* MainWindow::buildLoginPage() {
 
     loginPassword_ = new QLineEdit(card);
     loginPassword_->setEchoMode(QLineEdit::Password);
+    loginPassword_->setObjectName(QStringLiteral("unlockPassword"));
     connect(loginLocation_, &QLineEdit::returnPressed, this, [this] { loginPassword_->setFocus(); });
     connect(setupLocation_, &QLineEdit::returnPressed, this, [this] { setupPassword_->setFocus(); });
     connect(setupPassword_, &QLineEdit::returnPressed, this, [this] { setupConfirmation_->setFocus(); });
@@ -4283,14 +4313,18 @@ void MainWindow::beginCreate() {
     setError(setupError_, {});
     const auto root = pathFromText(setupLocation_->text());
     if (root.empty()) {
+        setupLocation_->setFocus();
         setError(setupError_, QStringLiteral("Choose a vault storage location."));
         return;
     }
     if (setupPassword_->text().isEmpty()) {
+        setupPassword_->setFocus();
         setError(setupError_, QStringLiteral("Enter a password."));
         return;
     }
     if (setupPassword_->text() != setupConfirmation_->text()) {
+        setupConfirmation_->setFocus();
+        setupConfirmation_->selectAll();
         setError(setupError_, QStringLiteral("The password confirmation does not match."));
         return;
     }
@@ -4337,10 +4371,12 @@ void MainWindow::beginOpen() {
     setError(loginError_, {});
     auto root = pathFromText(loginLocation_->text());
     if (root.empty()) {
+        loginLocation_->setFocus();
         setError(loginError_, QStringLiteral("Choose a vault storage location."));
         return;
     }
     if (loginPassword_->text().isEmpty()) {
+        loginPassword_->setFocus();
         setError(loginError_, QStringLiteral("Enter the vault password."));
         return;
     }
@@ -4724,6 +4760,19 @@ void MainWindow::openMusicLibrary() {
     closePdf();
     if (musicLibrary_ == nullptr) {
         musicLibrary_ = new MusicLibraryPage(contentStack_);
+        connect(musicLibrary_, &MusicLibraryPage::importRequested, this, [this] {
+            if (batchBusy_ || !vault_ || !vault_->is_unlocked()) return;
+            const auto session = vault_;
+            const auto destination = currentFolderId_;
+            const auto paths = QFileDialog::getOpenFileNames(this, tr("Import music"), {},
+                tr("Audio files (*.mp3 *.m4a *.flac *.ogg *.wav *.opus *.aac *.wma);;All files (*)"));
+            if (paths.isEmpty() || batchBusy_ || vault_ != session || !vault_->is_unlocked()) return;
+            std::vector<std::filesystem::path> inputs;
+            inputs.reserve(paths.size());
+            for (const auto& file : paths) inputs.push_back(pathFromText(file));
+            contentStack_->setCurrentWidget(pages_);
+            beginImportMany(std::move(inputs), destination);
+        });
         contentStack_->addWidget(musicLibrary_);
         connect(musicLibrary_, &MusicLibraryPage::closed, this, [this] {
             fadeStack(contentStack_, pages_);
@@ -6896,6 +6945,39 @@ const QString kCrumbStyle = QStringLiteral(
     " background: rgba(38, 114, 200, 150); border-radius: 8px; }");
 } // namespace
 
+// Let Qt assign space to the button before eliding. Fixed-width labels
+// were clipped in the middle of both words with a secondary pane open.
+class PathSegment final : public QPushButton {
+public:
+    PathSegment(const QString& name, QWidget* parent) : QPushButton(parent), fullName_(name) {
+        setText(QString(name).replace("&","&&"));
+        setAccessibleName(name);
+        setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+    }
+
+    QSize sizeHint() const override {
+        auto hint = QPushButton::sizeHint();
+        hint.setWidth(std::min(184, fontMetrics().horizontalAdvance(fullName_) + 18));
+        return hint;
+    }
+
+    QSize minimumSizeHint() const override {
+        auto hint = sizeHint();
+        hint.setWidth(0);
+        return hint;
+    }
+
+protected:
+    void resizeEvent(QResizeEvent* event) override {
+        QPushButton::resizeEvent(event);
+        const auto display = fontMetrics().elidedText(fullName_, Qt::ElideMiddle, std::max(0,width()-15));
+        const auto escaped = QString(display).replace("&","&&");
+        if (text() != escaped) setText(escaped);
+    }
+private:
+    QString fullName_;
+};
+
 void MainWindow::rebuildBreadcrumb() {
     if (crumbLayout_ == nullptr) {
         return;
@@ -6907,7 +6989,8 @@ void MainWindow::rebuildBreadcrumb() {
         delete item;
     }
     auto addButton = [this, compact](const QString& text, const std::int64_t id, const bool current) {
-        auto* button = new QPushButton(text, crumbHost_);
+        QPushButton* button = compact ? static_cast<QPushButton*>(new PathSegment(text, crumbHost_))
+                                      : new QPushButton(text, crumbHost_);
         button->setFlat(true);
         button->setCursor(Qt::PointingHandCursor);
         button->setAcceptDrops(true);
@@ -6928,13 +7011,10 @@ void MainWindow::rebuildBreadcrumb() {
             : kCrumbStyle);
         button->setToolTip(text);
         if (compact) {
-            button->setText(button->fontMetrics().elidedText(text, Qt::ElideMiddle, 145)
-                .replace(QStringLiteral("&"), QStringLiteral("&&")));
-            button->setMinimumWidth(0);
-            button->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+            button->setMaximumWidth(button->sizeHint().width());
         }
         connect(button, &QPushButton::clicked, this, [this, id] { openFolder(id); });
-        crumbLayout_->addWidget(button);
+        crumbLayout_->addWidget(button, compact && current ? 2 : 0);
     };
     std::vector<std::pair<std::int64_t, QString>> chain;
     std::int64_t id = currentFolderId_;
@@ -9207,7 +9287,8 @@ void MainWindow::showLogin(const std::filesystem::path& path) {
     setupConfirmation_->clear();
     fadeStack(pages_, loginPage_);
     loginPassword_->clear();
-    loginPassword_->setFocus();
+    if (loginLocation_->text().trimmed().isEmpty()) loginLocation_->setFocus();
+    else loginPassword_->setFocus();
 }
 
 void MainWindow::showUnlocked() {
@@ -10168,7 +10249,11 @@ void MainWindow::lockVault() {
     closeSync(); // A hidden-but-shared vault must not keep desktop sync running.
     if (pluginMusic_) { pluginMusic_->setVault({}); contentStack_->setCurrentWidget(pages_); }
     if (soundCloud_) { soundCloud_->setVault({}); contentStack_->setCurrentWidget(pages_); }
-    if (musicLibrary_) { musicLibrary_->setVault({}); contentStack_->setCurrentWidget(pages_); }
+    if (musicLibrary_) {
+        musicLibrary_->setPlayer(nullptr);
+        musicLibrary_->setVault({});
+        contentStack_->setCurrentWidget(pages_);
+    }
     if (extensionTools_) { extensionTools_->stopAndClear(); contentStack_->setCurrentWidget(pages_); }
     syncKeys_.wipe(); // The derived sync keys die with the unlock.
     finishPeerApproval(false);
