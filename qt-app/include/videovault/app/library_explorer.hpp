@@ -39,9 +39,13 @@ namespace videovault::app {
 // Navigation state lives only as long as this unlocked session.
 class LibraryExplorer final : public QObject {
     using Id = std::int64_t;
-    struct Tab {
+    struct Place {
         Id folder = 0;
-        QVector<Id> back, forward;
+        QString network, path, title;
+        bool operator==(const Place&) const = default;
+    };
+    struct Tab : Place {
+        QVector<Place> back, forward;
         QString query;
         QStringList tags;
         int view = 0;
@@ -76,6 +80,7 @@ class LibraryExplorer final : public QObject {
     QWidget* navigation;
     QPointer<QFrame> switcher;
     QPushButton* newDirectory = nullptr;
+    QVector<QToolButton*> localActions;
     QHBoxLayout* pathRow;
     std::function<void(bool)> switchLayout;
     std::function<void(bool, bool)> placeCommands;
@@ -92,7 +97,6 @@ class LibraryExplorer final : public QObject {
     QPushButton* parentFolder;
     QLineEdit* secondSearch;
     Id right = 0;
-    QVector<QShortcut*> libraryKeys;
     bool enabled = false;
     struct File { Id id; QString name; qint64 size; };
     QHash<Id, QVector<File>> splitRows;
@@ -115,9 +119,24 @@ class LibraryExplorer final : public QObject {
         return !id || std::any_of(w.folders_.begin(), w.folders_.end(),
             [id](const auto& f) { return f.id == id; });
     }
+    Place currentPlace() const {
+        return {w.currentFolderId_, w.activeNetworkId_, w.activeNetworkPath_, w.activeNetworkName_};
+    }
+    QString placeName(const Place& place) const {
+        if (place.network.isEmpty()) return name(place.folder);
+        return place.path.isEmpty() ? place.title : place.path.section('/', -1);
+    }
+    void restorePlace(const Place& place) {
+        w.currentFolderId_ = exists(place.folder) ? place.folder : 0;
+        w.leaveNetworkMode();
+        if (!place.network.isEmpty()) {
+            w.openNetworkById(place.network, place.path, false);
+        }
+        if (!w.networkMode_) w.refreshGallery();
+    }
     void saveTab() {
         auto& t = locations[active];
-        t.folder = w.currentFolderId_;
+        static_cast<Place&>(t) = currentPlace();
         t.query = w.searchEdit_->text();
         t.tags = w.tagFilterNames_;
         t.view = w.viewModeCombo_->currentIndex();
@@ -126,12 +145,12 @@ class LibraryExplorer final : public QObject {
         if (index < 0 || index >= locations.size() || w.pluginFolder_) return;
         active = index;
         auto& t = locations[index];
-        w.currentFolderId_ = exists(t.folder) ? t.folder : 0;
+        w.leaveNetworkMode();
         w.searchEdit_->setText(t.query);
         w.tagFilterButton_->setSelectedTags(t.tags);
         w.searchTimer_->stop();
         w.viewModeCombo_->setCurrentIndex(t.view);
-        w.refreshGallery();
+        restorePlace(t);
     }
     void newTab() {
         if (w.pluginFolder_) return;
@@ -160,11 +179,10 @@ class LibraryExplorer final : public QObject {
         auto& source = previous ? t.back : t.forward;
         auto& target = previous ? t.forward : t.back;
         while (!source.isEmpty()) {
-            const Id next = source.takeLast();
-            if (!exists(next) || next == w.currentFolderId_) continue;
-            target.append(w.currentFolderId_);
-            w.currentFolderId_ = next;
-            w.refreshGallery();
+            const Place next = source.takeLast();
+            if ((next.network.isEmpty() && !exists(next.folder)) || next == currentPlace()) continue;
+            target.append(currentPlace());
+            restorePlace(next);
             return;
         }
         sync();
@@ -357,12 +375,17 @@ class LibraryExplorer final : public QObject {
                 "QToolButton:focus { border-color:palette(highlight); }"
                 "QToolButton[sharing=\"true\"] { background:rgba(41,174,113,38); border-color:rgba(41,174,113,130); }"));
         };
+        localActions = {note, record};
         place(addFiles, "Import", "download", "Import files, a folder, or a package");
         place(note, "Note", "documents", "Create a note");
         place(record, "Record", "user", "Create a record");
         place(w.shareButton_, "Connect", "phone", w.shareButton_->toolTip());
         place(w.pluginMusicButton_, "Music", "music", w.pluginMusicButton_->toolTip());
         connect(addFiles, &QToolButton::clicked, this, [this, addFiles] {
+            if (w.networkMode_) {
+                w.beginNetworkImport();
+                return;
+            }
             if (!w.importButton_->isEnabled()) return;
             QMenu menu(addFiles);
             menu.setObjectName(QStringLiteral("importMenu"));
@@ -709,7 +732,6 @@ class LibraryExplorer final : public QObject {
     template<class Fn>
     void key(const QString& sequence, Fn fn) {
         auto* shortcut = new QShortcut(QKeySequence(sequence), page);
-        libraryKeys.append(shortcut);
         shortcut->setContext(Qt::WidgetWithChildrenShortcut);
         connect(shortcut, &QShortcut::activated, this, [this, fn] {
             if (enabled && !w.pluginFolder_ && page->isVisible()) fn();
@@ -717,8 +739,15 @@ class LibraryExplorer final : public QObject {
     }
 
 public:
+    void goBack() { step(true); }
     void setRemoteMode(bool remote) {
-        for (auto* shortcut : libraryKeys) shortcut->setEnabled(!remote);
+        if (newDirectory) newDirectory->setEnabled(!remote);
+        for (auto* action : localActions) action->setEnabled(!remote);
+        if (auto* add = w.folderPane_->findChild<QToolButton*>(QStringLiteral("libraryImport"))) {
+            add->setToolTip(remote ? tr("Import selected files or folders into your vault")
+                                   : tr("Import files, a folder, or a package"));
+        }
+        w.tagFilterButton_->setEnabled(!remote);
         if (auto* home = w.folderPane_->findChild<QPushButton*>(QStringLiteral("libraryHome"))) {
             home->setProperty("remote", remote);
             home->style()->unpolish(home);
@@ -975,25 +1004,31 @@ public:
     }
 
     void sync() {
-        locations[active].folder = w.currentFolderId_;
+        static_cast<Place&>(locations[active]) = currentPlace();
         updateTabButtons();
         for (int i = 0; i < tabs->count(); ++i) {
-            const auto label = name(locations[i].folder);
+            const auto label = placeName(locations[i]);
             tabs->setTabText(i, QString(label).replace("&","&&"));
             tabs->setTabToolTip(i, label);
         }
         back->setEnabled(!locations[active].back.isEmpty());
         forward->setEnabled(!locations[active].forward.isEmpty());
-        up->setEnabled(w.currentFolderId_ != 0);
-        if (editFolder) editFolder->setEnabled(w.currentFolderId_ != 0 && !w.pluginFolder_);
+        up->setEnabled(w.networkMode_ || w.currentFolderId_ != 0);
+        if (editFolder) editFolder->setEnabled(!w.networkMode_ && w.currentFolderId_ != 0 && !w.pluginFolder_);
         w.searchEdit_->setPlaceholderText(enabled
-            ? QStringLiteral("Search %1 (Ctrl+F)").arg(name(w.currentFolderId_))
+            ? QStringLiteral("Search %1 (Ctrl+F)").arg(placeName(locations[active]))
             : QStringLiteral("Search names or tags"));
     }
     void visit(Id id) {
-        if (id == w.currentFolderId_) return;
+        if (id == w.currentFolderId_ && !w.networkMode_) return;
+        rememberPlace();
+    }
+    void visitRemote(const QString& network, const QString& path) {
+        if (network != w.activeNetworkId_ || path != w.activeNetworkPath_) rememberPlace();
+    }
+    void rememberPlace() {
         auto& current = locations[active];
-        current.back.append(w.currentFolderId_);
+        current.back.append(currentPlace());
         if (current.back.size() > 100) current.back.removeFirst();
         current.forward.clear();
     }
@@ -1067,7 +1102,7 @@ public:
         if (w.explorerCaption_) {
             resizeTitleSearch();
             sidebarButton->setToolTip(w.folderPaneCollapsed_ ? tr("Show sidebar") : tr("Hide sidebar"));
-            editFolder->setEnabled(available && w.currentFolderId_ != 0);
+            editFolder->setEnabled(available && !w.networkMode_ && w.currentFolderId_ != 0);
             back->parentWidget()->setEnabled(available);
         }
         if (enabled) {

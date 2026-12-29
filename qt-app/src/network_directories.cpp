@@ -3,16 +3,9 @@
 #include "videovault/app/icons.hpp"
 #include "videovault/app/proxy_settings.hpp"
 
-#include "videovault/app/glass.hpp"
 
-#include <QGridLayout>
-#include <QResizeEvent>
-#include <QShortcut>
-#include <QStackedLayout>
 #include <QAction>
 #include <QApplication>
-#include <QCheckBox>
-#include <QComboBox>
 #include <QCryptographicHash>
 #include <QDesktopServices>
 #include <QDir>
@@ -24,7 +17,6 @@
 #include <QFutureWatcher>
 #include <QHBoxLayout>
 #include <QHash>
-#include <QHeaderView>
 #include <QIcon>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -40,14 +32,12 @@
 #include <QNetworkRequest>
 #include <QPalette>
 #include <QPointer>
-#include <QProgressBar>
 #include <QPushButton>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QStyle>
+#include <QTimer>
 #include <QToolButton>
-#include <QTreeWidget>
-#include <QTreeWidgetItem>
 #include <QUrl>
 #include <QUuid>
 #include <QVBoxLayout>
@@ -376,11 +366,6 @@ RemoteListing parseDavMultistatus(const QUrl& requestUrl, const QUrl& baseUrl, c
     }
     sortRemoteEntries(listing.entries);
     return listing;
-}
-
-QIcon iconForEntry(const bool directory) {
-    if (directory) return QIcon(QStringLiteral(":/arke/folder-color.png"));
-    return QIcon(QStringLiteral(":/arke/place-documents.png"));
 }
 
 #ifdef Q_OS_WIN
@@ -972,8 +957,8 @@ NetworkLocationDialog::NetworkLocationDialog(const Mode mode, const NetworkLocat
     const QString& password, QWidget* parent)
     : QDialog(parent), mode_(mode), initial_(initial) {
     setObjectName(QStringLiteral("networkDialog"));
-    setWindowTitle(mode == Mode::Add ? QStringLiteral("Add network location")
-        : mode == Mode::Edit ? QStringLiteral("Edit network location")
+    setWindowTitle(mode == Mode::Add ? tr("Connect vault")
+        : mode == Mode::Edit ? tr("Edit connected vault")
         : QStringLiteral("Sign in"));
     setModal(true);
     setMinimumWidth(460);
@@ -981,58 +966,20 @@ NetworkLocationDialog::NetworkLocationDialog(const Mode mode, const NetworkLocat
     outer->setContentsMargins(18, 16, 18, 16);
     outer->setSpacing(10);
 
-    auto* intro = new QLabel(mode == Mode::SignIn
-        ? QStringLiteral("Enter the user name and password for %1.").arg(initial.name)
-        : QStringLiteral("Browse a WebDAV server over HTTPS, or a shared folder (SMB) on Windows."), this);
-    intro->setTextFormat(Qt::PlainText);
-    intro->setWordWrap(true);
-    intro->setProperty("secondary", true);
-    intro->setForegroundRole(QPalette::PlaceholderText);
-    outer->addWidget(intro);
-
     auto* form = new QFormLayout;
-    form->setSpacing(8);
-    form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
-
-    protocol_ = new QComboBox(this);
-    protocol_->setObjectName(QStringLiteral("networkProtocol"));
-    protocol_->addItem(QStringLiteral("WebDAV (HTTPS)"), QStringLiteral("webdav"));
-#ifdef Q_OS_WIN
-    protocol_->addItem(QStringLiteral("Shared folder (SMB)"), QStringLiteral("smb"));
-#endif
-    const int protocolIndex = protocol_->findData(initial.protocol.isEmpty()
-        ? QStringLiteral("webdav") : initial.protocol);
-    protocol_->setCurrentIndex(protocolIndex < 0 ? 0 : protocolIndex);
-    if (mode_ != Mode::SignIn) form->addRow(QStringLiteral("Connection type"), protocol_);
-
-    QString server;
-    QString folder;
-    if (!initial.address.isEmpty()) {
-        splitLocationAddress(initial.protocol.isEmpty() ? QStringLiteral("webdav") : initial.protocol,
-            initial.address, &server, &folder);
-    }
-
-    name_ = new QLineEdit(initial.name, this);
-    name_->setObjectName(QStringLiteral("networkName"));
-    name_->setPlaceholderText(QStringLiteral("Optional name"));
-    name_->setAccessibleName(QStringLiteral("Location name"));
-    if (mode_ != Mode::SignIn) form->addRow(QStringLiteral("Name"), name_);
-
-    address_ = new QLineEdit(server, this);
+    form->setSpacing(10);
+    form->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    address_ = new QLineEdit(initial.address, this);
+    address_->setReadOnly(mode == Mode::SignIn);
     address_->setObjectName(QStringLiteral("networkAddress"));
-    address_->setAccessibleName(QStringLiteral("Server address"));
-    if (mode_ != Mode::SignIn) form->addRow(QStringLiteral("Server"), address_);
-
-    folder_ = new QLineEdit(folder, this);
-    folder_->setObjectName(QStringLiteral("networkFolder"));
-    folder_->setAccessibleName(QStringLiteral("Folder on the server"));
-    if (mode_ != Mode::SignIn) form->addRow(QStringLiteral("Folder"), folder_);
-
+    address_->setAccessibleName(tr("Address"));
+    address_->setPlaceholderText(tr("https://server/vault or \\\\server\\share"));
+    form->addRow(tr("Address"), address_);
     username_ = new QLineEdit(initial.username, this);
     username_->setObjectName(QStringLiteral("networkUsername"));
     username_->setPlaceholderText(QStringLiteral("User name"));
     username_->setAccessibleName(QStringLiteral("User name"));
-    form->addRow(QStringLiteral("User name"), username_);
+    form->addRow(tr("Username"), username_);
 
     password_ = new QLineEdit(password, this);
     password_->setObjectName(QStringLiteral("networkPassword"));
@@ -1041,17 +988,6 @@ NetworkLocationDialog::NetworkLocationDialog(const Mode mode, const NetworkLocat
     password_->setAccessibleName(QStringLiteral("Password"));
     form->addRow(QStringLiteral("Password"), password_);
 
-    allowSelfSigned_ = new QCheckBox(QStringLiteral("Allow self-signed certificate for this server"), this);
-    allowSelfSigned_->setObjectName(QStringLiteral("networkSelfSigned"));
-    allowSelfSigned_->setChecked(initial.allowSelfSigned);
-    allowSelfSigned_->setToolTip(QStringLiteral(
-        "Skip certificate authority and host-name checks for this location only. Enable only if you trust the server."));
-    if (mode_ != Mode::SignIn) form->addRow(QString(), allowSelfSigned_);
-
-    remember_ = new QCheckBox(QStringLiteral("Remember my credentials (kept by the OS credential store)"), this);
-    remember_->setObjectName(QStringLiteral("networkRemember"));
-    remember_->setChecked(initial.remember);
-    form->addRow(QString(), remember_);
     outer->addLayout(form);
 
     error_ = new QLabel(this);
@@ -1074,41 +1010,11 @@ NetworkLocationDialog::NetworkLocationDialog(const Mode mode, const NetworkLocat
     outer->addLayout(buttons);
     connect(cancel, &QPushButton::clicked, this, &QDialog::reject);
     connect(connectButton, &QPushButton::clicked, this, [this] { accept(); });
-    connect(address_, &QLineEdit::returnPressed, this, [this] { accept(); });
+    connect(address_, &QLineEdit::returnPressed, this, [this] { username_->setFocus(); });
     connect(password_, &QLineEdit::returnPressed, this, [this] { accept(); });
-    connect(protocol_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
-        syncProtocolFields();
-    });
-    syncProtocolFields();
-    if (mode_ == Mode::SignIn) {
-        // Children omitted from the form would otherwise appear at (0, 0) on show.
-        protocol_->hide();
-        name_->hide();
-        address_->hide();
-        folder_->hide();
-        username_->setFocus();
-        username_->selectAll();
-    } else {
-        name_->setFocus();
-        name_->selectAll();
-    }
-}
-
-void NetworkLocationDialog::syncProtocolFields() {
-    const QString protocol = protocol_ != nullptr ? protocol_->currentData().toString()
-                                                  : initial_.protocol;
-    const bool webdav = protocol.isEmpty() || protocol == QStringLiteral("webdav");
-    if (address_ != nullptr) {
-        address_->setPlaceholderText(webdav ? QStringLiteral("https://server:8443/dav")
-                                            : QStringLiteral("\\\\server\\share"));
-    }
-    if (folder_ != nullptr) {
-        folder_->setPlaceholderText(webdav ? QStringLiteral("Optional folder path")
-                                           : QStringLiteral("Optional subfolder"));
-    }
-    if (allowSelfSigned_ != nullptr) {
-        allowSelfSigned_->setVisible(webdav && mode_ != Mode::SignIn);
-    }
+    connect(username_, &QLineEdit::returnPressed, password_, [this] { password_->setFocus(); });
+    if (mode_ == Mode::SignIn && !username_->text().isEmpty()) password_->setFocus();
+    else address_->setFocus();
 }
 
 NetworkLocation NetworkLocationDialog::location() const {
@@ -1128,31 +1034,20 @@ void NetworkLocationDialog::accept() {
         }
         return;
     };
-    if (mode_ == Mode::SignIn) {
-        result_ = initial_;
-        result_.username = username_ != nullptr ? username_->text().trimmed() : initial_.username;
-        result_.remember = remember_ != nullptr && remember_->isChecked();
-        passwordValue_ = password_ != nullptr ? password_->text() : QString();
-        QDialog::accept();
-        return;
-    }
-    const QString protocol = protocol_ != nullptr ? protocol_->currentData().toString()
-                                                  : QStringLiteral("webdav");
-    if (protocol == QStringLiteral("smb")) {
+    QString raw = address_->text().trimmed();
+    const bool smb = raw.startsWith("\\\\") || raw.startsWith("//")
+        || raw.startsWith("smb://", Qt::CaseInsensitive);
+    if (raw.startsWith("smb://", Qt::CaseInsensitive)) raw.remove(0, 6);
 #ifndef Q_OS_WIN
-        fail(QStringLiteral("Shared folders (SMB) are available on Windows only."));
+    if (smb) {
+        fail(tr("Shared folders are available on Windows only."));
         return;
+    }
 #endif
-    }
+    if (!smb && !raw.isEmpty() && !raw.contains("://")) raw.prepend("https://");
     QString error;
-    QString address;
-    if (protocol == QStringLiteral("webdav")) {
-        address = normalizeWebDavAddress(address_ != nullptr ? address_->text() : QString(),
-            folder_ != nullptr ? folder_->text() : QString(), &error);
-    } else {
-        address = normalizeSmbAddress(address_ != nullptr ? address_->text() : QString(),
-            folder_ != nullptr ? folder_->text() : QString(), &error);
-    }
+    const auto address = smb ? normalizeSmbAddress(raw, {}, &error)
+                             : normalizeWebDavAddress(raw, {}, &error);
     if (address.isEmpty()) {
         fail(error.isEmpty() ? QStringLiteral("Enter a server address.") : error);
         return;
@@ -1160,15 +1055,15 @@ void NetworkLocationDialog::accept() {
     result_ = NetworkLocation();
     result_.id = initial_.id.isEmpty()
         ? QUuid::createUuid().toString(QUuid::WithoutBraces) : initial_.id;
-    result_.protocol = protocol;
+    result_.protocol = smb ? QStringLiteral("smb") : QStringLiteral("webdav");
     result_.address = address;
-    result_.username = username_ != nullptr ? username_->text().trimmed() : QString();
-    result_.remember = remember_ != nullptr && remember_->isChecked();
-    result_.allowSelfSigned = protocol == QStringLiteral("webdav")
-        && allowSelfSigned_ != nullptr && allowSelfSigned_->isChecked();
-    result_.name = name_ != nullptr ? name_->text().trimmed() : QString();
+    result_.username = username_->text().trimmed();
+    const bool sameServer = address == initial_.address && result_.protocol == initial_.protocol;
+    result_.remember = sameServer && initial_.remember;
+    result_.allowSelfSigned = sameServer && initial_.allowSelfSigned;
+    if (sameServer) result_.name = initial_.name;
     if (result_.name.isEmpty()) result_.name = defaultLocationName(result_);
-    passwordValue_ = password_ != nullptr ? password_->text() : QString();
+    passwordValue_ = password_->text();
     QDialog::accept();
 }
 
@@ -1203,7 +1098,7 @@ NetworkPanel::NetworkPanel(QWidget* parent) : QWidget(parent) {
     auto* add = new QToolButton(this);
     add->setObjectName(QStringLiteral("addNetworkLocation"));
     add->setToolTip(QStringLiteral("Add network location…"));
-    add->setAccessibleName(QStringLiteral("Add network location"));
+    add->setAccessibleName(tr("Connect vault"));
     auto tintControls = [this, icon, add] {
         auto ink = palette().color(QPalette::WindowText);
         icon->setPixmap(icons::lucideSolid(QStringLiteral("wifi"), ink).pixmap(15, 15));
@@ -1294,6 +1189,7 @@ void NetworkPanel::addLocation() {
     }
     setNetworkSessionPassword(location.id, dialog.password());
     reload();
+    emit locationsChanged();
     emit locationChosen(location);
 }
 
@@ -1318,10 +1214,11 @@ void NetworkPanel::editLocation(const NetworkLocation& location) {
         QMessageBox::warning(this, QStringLiteral("Network location"), error);
         return;
     }
-    if (!dialog.password().isEmpty()) {
-        setNetworkSessionPassword(edited.id, dialog.password());
-    }
+    if (edited.address != location.address || edited.username != location.username)
+        forgetNetworkCredential(location.id);
+    setNetworkSessionPassword(edited.id, dialog.password());
     reload();
+    emit locationsChanged();
 }
 
 void NetworkPanel::removeLocation(const NetworkLocation& location) {
@@ -1333,9 +1230,14 @@ void NetworkPanel::removeLocation(const NetworkLocation& location) {
     for (int i = locations.size() - 1; i >= 0; --i) {
         if (locations.at(i).id == location.id) locations.removeAt(i);
     }
-    saveNetworkLocations(locations);
+    QString error;
+    if (!saveNetworkLocations(locations, &error)) {
+        QMessageBox::warning(this, tr("Network location"), error);
+        return;
+    }
     forgetNetworkCredential(location.id);
     reload();
+    emit locationsChanged();
 }
 
 void NetworkPanel::showContextMenu(const QPoint& position) {
@@ -1364,375 +1266,149 @@ void NetworkPanel::showContextMenu(const QPoint& position) {
 // Remote directory browser
 // ---------------------------------------------------------------------------
 
-NetworkBrowser::NetworkBrowser(QWidget* parent) : QWidget(parent) {
-    setObjectName(QStringLiteral("networkBrowser"));
-    setAttribute(Qt::WA_StyledBackground, true);
-    setStyleSheet(QStringLiteral(
-        "QWidget#networkBrowser { background: palette(window); }"
-        "QLabel { background: transparent; color: palette(text); }"
-        "QLabel#networkPath, QLabel#networkMessage { font: 600 15px 'Segoe UI'; }"
-        "QLabel#networkStatus, QLabel#networkHint { font: 12px 'Segoe UI'; }"
-        "QLabel#networkStatus[problem=true] { font-weight: 600; }"
-        "QTreeWidget#networkFiles { background: palette(base); color: palette(text); border: none;"
-        " selection-background-color: palette(highlight); selection-color: palette(highlighted-text); }"
-        "QTreeWidget#networkFiles::item { padding: 3px 6px; min-height: 30px; border: 1px solid transparent; }"
-        "QTreeWidget#networkFiles::item:hover:!selected { background: rgba(130,130,140,28); }"
-        "QTreeWidget#networkFiles::item:selected { background: palette(highlight); color: palette(highlighted-text); }"
-        "QHeaderView::section { background: palette(window); color: palette(text);"
-        " border: none; border-bottom: 1px solid rgba(135,135,145,54); padding: 8px; font: 600 12px 'Segoe UI'; }"));
-
-    auto* outer = new QVBoxLayout(this);
-    outer->setContentsMargins(0, 0, 0, 0);
-    outer->setSpacing(0);
-    auto* bar = new FrostedBar(FrostedBar::Band::Top, this);
-    auto* grid = new QGridLayout(bar);
-    grid->setContentsMargins(12, 10, 12, 10);
-    grid->setSpacing(8);
-    grid->setColumnStretch(0, 1);
-    outer->addWidget(bar);
-    commands_ = new QWidget(bar);
-    auto* top = new QHBoxLayout(commands_);
-    top->setContentsMargins(0, 0, 0, 0);
-    actions_ = new QWidget(bar);
-    auto* actions = new QHBoxLayout(actions_);
-    actions->setContentsMargins(0, 0, 0, 0);
-    actions->setSpacing(8);
-    grid->addWidget(commands_, 0, 0);
-    grid->addWidget(actions_, 0, 1);
-
-    auto makeButton = [this](const QString& text, const QString& icon, const QString& tip) {
-        auto* button = new QPushButton(text, this);
-        if (!icon.isEmpty()) icons::apply(button, icon, icons::Tone::Normal);
-        button->setIconSize(QSize(16, 16));
-        button->setToolTip(tip);
-        button->setAccessibleName(text.isEmpty() ? tip : text);
-        button->setCursor(Qt::PointingHandCursor);
-        button->setFocusPolicy(Qt::StrongFocus);
-        button->setFixedHeight(34);
-        button->setStyleSheet(QStringLiteral(
-            "QPushButton { padding: 0 10px; border-radius: 7px; font: 600 12px 'Segoe UI';"
-            " background: rgba(132,132,142,24); border: 1px solid rgba(132,132,142,64); color: palette(text); }"
-            "QPushButton[nav=true] { padding: 0; background: transparent; border-color: transparent; }"
-            "QPushButton:hover { background: rgba(132,132,142,48); }"
-            "QPushButton#networkImport:enabled { color: palette(highlighted-text); background: palette(highlight); }"
-            "QPushButton#networkImport:hover { border-color: palette(highlighted-text); }"
-            "QPushButton:pressed { background: palette(mid); }"
-            "QPushButton:focus { border-color: palette(text); }"
-            "QPushButton:disabled { color: palette(text); background: rgba(132,132,142,14); }"
-            "QPushButton[nav=true]:disabled { background: transparent; }"));
-        if (text.isEmpty()) button->setProperty("nav", true);
-        return button;
-    };
-    back_ = makeButton({}, QStringLiteral("arrow-left"), tr("Back to library (Alt+Left)"));
-    back_->setObjectName(QStringLiteral("networkBack"));
-    back_->setFixedSize(34, 34);
-    up_ = makeButton(QString(), QStringLiteral("arrow-up"), QStringLiteral("Up one folder"));
-    up_->setObjectName(QStringLiteral("networkUp"));
-    up_->setFixedSize(32, 32);
-    up_->setIconSize(QSize(18, 18));
-    refresh_ = makeButton(QString(), QStringLiteral("refresh-cw"), QStringLiteral("Refresh (F5)"));
-    refresh_->setObjectName(QStringLiteral("networkRefresh"));
-    refresh_->setFixedSize(32, 32);
-    refresh_->setIconSize(QSize(18, 18));
-    pathLabel_ = new QLabel(this);
-    pathLabel_->setObjectName(QStringLiteral("networkPath"));
-    pathLabel_->setTextFormat(Qt::PlainText);
-    pathLabel_->setMinimumWidth(0);
-    pathLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    importButton_ = makeButton(QStringLiteral("Import to vault"), QStringLiteral("folder-plus"),
-        QStringLiteral("Download this file and import it into the open vault folder"));
-    importButton_->setObjectName(QStringLiteral("networkImport"));
-    saveButton_ = makeButton(QStringLiteral("Save as…"), QStringLiteral("download"),
-        QStringLiteral("Download this file to your computer"));
-    saveButton_->setObjectName(QStringLiteral("networkSave"));
-    busy_ = new QProgressBar(this);
-    busy_->setRange(0, 0);
-    busy_->setObjectName(QStringLiteral("networkBusy"));
-    busy_->setFixedWidth(64);
-    busy_->setFixedHeight(6);
-    busy_->setTextVisible(false);
-    busy_->hide();
-
-    top->setSpacing(4);
-    auto* pane = makeButton({}, QStringLiteral("arke/sidebar"), tr("Toggle folder pane"));
-    pane->setFixedSize(32, 32);
-    pane->setObjectName(QStringLiteral("networkSidebar"));
-    connect(pane, &QPushButton::clicked, this, &NetworkBrowser::togglePaneRequested);
-    top->addWidget(pane);
-    top->addWidget(back_);
-    top->addWidget(up_);
-    top->addWidget(refresh_);
-    top->addSpacing(8);
-    top->addWidget(pathLabel_, 1);
-    actions->addWidget(importButton_);
-    actions->addWidget(saveButton_);
-    auto* body = new QWidget(this);
-    body->setAutoFillBackground(true);
-    body->setBackgroundRole(QPalette::Base);
-    auto* stack = new QStackedLayout(body);
-    outer->addWidget(body, 1);
-    list_ = new QTreeWidget(body);
-    list_->setObjectName(QStringLiteral("networkFiles"));
-    list_->setAccessibleName(QStringLiteral("Network files"));
-    list_->setColumnCount(3);
-    list_->setHeaderLabels({QStringLiteral("Name"), QStringLiteral("Size"), QStringLiteral("Modified")});
-    list_->setRootIsDecorated(false);
-    list_->setUniformRowHeights(true);
-    list_->setMouseTracking(true);
-    list_->setTextElideMode(Qt::ElideMiddle);
-    list_->setSelectionBehavior(QAbstractItemView::SelectRows);
-    list_->header()->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
-    list_->setSelectionMode(QAbstractItemView::SingleSelection);
-    list_->setIconSize(QSize(18, 18));
-    list_->setContextMenuPolicy(Qt::NoContextMenu);
-    list_->header()->setStretchLastSection(false);
-    list_->header()->setSectionResizeMode(0, QHeaderView::Stretch);
-    list_->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    list_->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
-    stack->addWidget(list_);
-    auto* empty = new QWidget(body);
-    auto* center = new QVBoxLayout(empty);
-    center->setContentsMargins(18, 12, 18, 12);
-    center->setSpacing(8);
-    center->addStretch();
-    auto* mark = new QLabel(empty);
-    mark->setPixmap(iconForEntry(true).pixmap(48, 48));
-    center->addWidget(mark, 0, Qt::AlignHCenter);
-    message_ = new QLabel(empty);
-    message_->setObjectName(QStringLiteral("networkMessage"));
-    hint_ = new QLabel(empty);
-    hint_->setObjectName(QStringLiteral("networkHint"));
-    for (auto* label : {message_, hint_}) {
-        label->setAlignment(Qt::AlignCenter);
-        label->setWordWrap(true);
-        label->setTextFormat(Qt::PlainText);
-        center->addWidget(label);
-    }
-    center->addStretch();
-    stack->addWidget(empty);
-    auto* foot = new FrostedBar(FrostedBar::Band::Bottom, this);
-    auto* footer = new QHBoxLayout(foot);
-    footer->setContentsMargins(16, 7, 16, 7);
-    outer->addWidget(foot);
-
-    status_ = new QLabel(this);
-    status_->setObjectName(QStringLiteral("networkStatus"));
-    status_->setTextFormat(Qt::PlainText);
-    status_->setWordWrap(true);
-    footer->addWidget(status_, 1);
-    footer->addWidget(busy_);
-    setFocusProxy(list_);
-    auto bind = [this](QKeySequence key, QPushButton* button) {
-        auto* shortcut = new QShortcut(key, this, nullptr, nullptr, Qt::WidgetWithChildrenShortcut);
-        connect(shortcut, &QShortcut::activated, button, &QPushButton::click);
-    };
-    bind(Qt::Key_F5, refresh_);
-    bind(Qt::ALT | Qt::Key_Left, back_);
-    bind(Qt::ALT | Qt::Key_Up, up_);
-    bind(Qt::Key_Backspace, up_);
-
-    connect(back_, &QPushButton::clicked, this, &NetworkBrowser::backRequested);
-    connect(up_, &QPushButton::clicked, this, [this] {
-        if (listing_ || transferring_ || currentPath_.isEmpty()) return;
-        QString parent = currentPath_;
-        const int slash = parent.lastIndexOf('/');
-        parent = slash < 0 ? QString() : parent.left(slash);
-        beginList(parent);
-    });
-    connect(refresh_, &QPushButton::clicked, this, [this] {
-        if (!listing_ && !transferring_) beginList(currentPath_);
-    });
-    connect(list_, &QTreeWidget::itemActivated, this, [this](QTreeWidgetItem* item, int) {
-        if (item == nullptr || listing_ || transferring_) return;
-        const RemoteEntry entry = entryFor(item);
-        if (entry.directory) beginList(entry.path);
-        else startTransfer(TransferKind::Open, &entry);
-    });
-    connect(list_, &QTreeWidget::itemSelectionChanged, this, [this] { updateActions(); });
-    connect(importButton_, &QPushButton::clicked, this, [this] {
-        if (list_ == nullptr || list_->selectedItems().isEmpty()) return;
-        const RemoteEntry entry = entryFor(list_->selectedItems().constFirst());
-        if (!entry.directory) startTransfer(TransferKind::Import, &entry);
-    });
-    connect(saveButton_, &QPushButton::clicked, this, [this] {
-        if (list_ == nullptr || list_->selectedItems().isEmpty()) return;
-        const RemoteEntry entry = entryFor(list_->selectedItems().constFirst());
-        if (!entry.directory) startTransfer(TransferKind::Save, &entry);
-    });
-    updateActions();
-}
-
-void NetworkBrowser::resizeEvent(QResizeEvent* event) {
-    QWidget::resizeEvent(event);
-    const int available = event->size().width();
-    auto* grid = static_cast<QGridLayout*>(commands_->parentWidget()->layout());
-    const bool wrap = available < actions_->sizeHint().width() + 410;
-    int row, column, rows, columns;
-    grid->getItemPosition(grid->indexOf(actions_), &row, &column, &rows, &columns);
-    if ((row == 1) != wrap) {
-        grid->removeWidget(commands_);
-        grid->removeWidget(actions_);
-        grid->addWidget(commands_, 0, 0, 1, wrap ? 2 : 1);
-        grid->addWidget(actions_, wrap ? 1 : 0, wrap ? 0 : 1, 1, wrap ? 2 : 1, Qt::AlignRight);
-    }
-    list_->setColumnHidden(2, available < 520);
-    list_->setColumnHidden(1, available < 345);
-    grid->activate();
-    commands_->layout()->activate();
-    updatePath();
-}
-
-void NetworkBrowser::updatePath() {
-    QString path = locationLabel_;
-    if (!currentPath_.isEmpty())
-        path += QStringLiteral("   /   ") + QString(currentPath_).replace('/', QStringLiteral("   /   "));
-    pathLabel_->setToolTip(path);
-    pathLabel_->setAccessibleName(path);
-    pathLabel_->setText(pathLabel_->fontMetrics().elidedText(path, Qt::ElideMiddle, pathLabel_->width()));
-}
+NetworkBrowser::NetworkBrowser(QWidget* parent) : QObject(parent) {}
 
 void NetworkBrowser::clear() {
     ++listGeneration_;
-    listing_ = false;
-    transferring_ = false;
-    location_ = NetworkLocation();
+    location_ = {};
     password_.clear();
-    currentPath_.clear();
-    locationLabel_.clear();
+    entries_.clear();
+    error_.clear();
     transferDestination_.clear();
     transferName_.clear();
-    if (list_ != nullptr) list_->clear();
-    if (pathLabel_ != nullptr) {
-        pathLabel_->clear();
-        pathLabel_->setToolTip(QString());
-    }
-    if (status_ != nullptr) status_->clear();
-    if (busy_ != nullptr) busy_->hide();
-    updateActions();
+    transferring_ = listing_ = false;
 }
 
-void NetworkBrowser::setLocation(const NetworkLocation& location, const QString& password) {
+void NetworkBrowser::setLocation(const NetworkLocation& location, const QString& password,
+                                 const QString& path) {
+    clear();
     location_ = location;
     password_ = password;
-    locationLabel_ = defaultLocationName(location);
-    currentPath_.clear();
-    transferDestination_.clear();
-    transferName_.clear();
-    transferring_ = false;
-    beginList(QString());
-    list_->setFocus(Qt::OtherFocusReason);
-}
-
-void NetworkBrowser::beginList(const QString& path) {
-    if (location_.id.isEmpty()) return;
-    ++listGeneration_;
-    const int generation = listGeneration_;
-    currentPath_ = path;
-    updatePath();
-    // Enter and double-click still need the activated item until Qt returns.
-    // Hide the old rows while loading and replace them when the reply arrives.
     listing_ = true;
-    if (busy_ != nullptr) busy_->show();
-    if (isVisible()) back_->setFocus(Qt::OtherFocusReason);
-    setStatus(QStringLiteral("Loading…"));
-    updateActions();
+    const int generation = listGeneration_;
     auto* watcher = new QFutureWatcher<RemoteListing>(this);
     connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, generation] {
         const RemoteListing result = watcher->result();
         watcher->deleteLater();
         if (generation != listGeneration_) return;
         listing_ = false;
-        if (busy_ != nullptr) busy_->hide();
-        if (!result.error.isEmpty()) {
-            list_->clear();
-            setStatus(result.error, true);
-            updateActions();
-            if (result.authRequired) emit signInRequested();
-            return;
-        }
-        populate(result);
+        entries_ = result.entries;
+        error_ = result.error;
+        emit listingChanged();
+        if (generation != listGeneration_) return;
+        if (result.authRequired) emit signInRequested();
+        else if (result.error.isEmpty()) emit connected();
     });
-    const auto location = location_;
-    const auto password = password_;
     watcher->setFuture(QtConcurrent::run([location, password, path] {
         return listRemoteDirectory(location, path, password);
     }));
 }
 
-void NetworkBrowser::populate(const RemoteListing& listing) {
-    currentPath_ = listing.path;
-    if (list_ != nullptr) {
-        list_->clear();
-        for (const auto& entry : listing.entries) {
-            auto* item = new QTreeWidgetItem(list_);
-            item->setText(0, entry.name);
-            item->setIcon(0, iconForEntry(entry.directory));
-            item->setText(1, entry.directory ? QStringLiteral("Folder")
-                                             : QLocale().formattedDataSize(entry.size));
-            item->setText(2, entry.modified.isValid()
-                ? QLocale().toString(entry.modified.toLocalTime(), QLocale::ShortFormat) : QString());
-            item->setToolTip(0, entry.name);
-            item->setData(0, Qt::UserRole, entry.path);
-            item->setData(0, Qt::UserRole + 1, entry.directory);
-            item->setData(0, Qt::UserRole + 2, entry.size);
-            item->setData(0, Qt::UserRole + 3, entry.modified);
+QFuture<NetworkImport> NetworkBrowser::prepareImport(QVector<RemoteEntry> selected,
+    std::shared_ptr<std::atomic_bool> canceled) const {
+    // Capture the source before the user navigates away or refreshes the gallery.
+    return QtConcurrent::run([location = location_, password = password_, selected, canceled] {
+        NetworkImport result;
+        result.staging = std::make_shared<QTemporaryDir>(QDir::temp().filePath("vault-import-XXXXXX"));
+        if (!result.staging->isValid()) {
+            result.error = tr("Could not create a temporary download folder.");
+            return result;
         }
-    }
-    updatePath();
-    const int count = listing.entries.size();
-    setStatus(count == 1 ? tr("1 item") : tr("%1 items").arg(count));
-    updateActions();
-    if (isVisible() && back_->hasFocus()) {
-        if (!listing.entries.isEmpty()) list_->setFocus(Qt::OtherFocusReason);
-        else if (up_->isEnabled()) up_->setFocus(Qt::OtherFocusReason);
-    }
-    emit connected();
+        auto copy = [&](auto&& recurse, const QVector<RemoteEntry>& entries, const QString& parent,
+                        const QString& remoteParent, int depth) -> bool {
+            if (depth > 100) {
+                result.error = tr("This folder is nested too deeply to import.");
+                return false;
+            }
+            for (const auto& entry : entries) {
+                if (canceled->load()) return false;
+                const auto& name = entry.name;
+                // Keep server-supplied names inside the new, private staging directory.
+                if (name.isEmpty() || name == "." || name == ".." || name.contains('/')
+                    || name.contains('\\') || name.contains(':') || name.contains(QChar::Null)
+                    || name.endsWith('.') || name.endsWith(' ') || entry.path.isEmpty()
+                    || entry.path.contains('\\') || entry.path.contains(':')
+                    || entry.path.split('/').contains("..") || entry.path.split('/').contains(".")
+                    || (depth && entry.path.section('/', 0, -2) != remoteParent)) {
+                    result.error = tr("Cannot import this name: %1").arg(name);
+                    return false;
+                }
+                const auto destination = QDir(parent).filePath(name);
+                if (QFileInfo::exists(destination)) {
+                    result.error = tr("Two items have the same local name: %1").arg(name);
+                    return false;
+                }
+                if (entry.directory) {
+                    if (!QDir().mkdir(destination)) {
+                        result.error = tr("Could not create the temporary folder for %1.").arg(name);
+                        return false;
+                    }
+                    const auto listing = listRemoteDirectory(location, entry.path, password);
+                    if (!listing.error.isEmpty()) {
+                        result.error = listing.error;
+                        result.authRequired = listing.authRequired;
+                        return false;
+                    }
+                    if (!recurse(recurse, listing.entries, destination, entry.path, depth + 1)) return false;
+                } else {
+                    const auto download = downloadRemoteFile(location, entry.path, password, destination);
+                    if (!download.ok) {
+                        result.error = download.error.isEmpty() ? tr("Could not download %1.").arg(name) : download.error;
+                        result.authRequired = download.authRequired;
+                        return false;
+                    }
+                }
+                if (depth == 0) result.sources.append(destination);
+            }
+            return true;
+        };
+        if (!copy(copy, selected, result.staging->path(), {}, 0)) result.sources.clear();
+        return result;
+    });
 }
 
-void NetworkBrowser::startTransfer(const TransferKind kind, const RemoteEntry* entry) {
-    if (entry == nullptr || entry->directory || transferring_ || listing_) return;
+void NetworkBrowser::startTransfer(TransferKind kind, const RemoteEntry& file) {
+    if (file.directory || transferring_ || listing_) return;
+    // The Save dialog can run a nested event loop that replaces the listing.
+    const RemoteEntry entry = file;
+    const int generation = listGeneration_;
     QString destination;
     if (kind == TransferKind::Save) {
-        destination = QFileDialog::getSaveFileName(this, QStringLiteral("Save file"), entry->name);
-        if (destination.isEmpty()) return;
+        destination = QFileDialog::getSaveFileName(qobject_cast<QWidget*>(parent()), QStringLiteral("Save file"), entry.name);
+        if (generation != listGeneration_ || destination.isEmpty()) return;
     } else {
         QString base = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
         if (base.isEmpty()) base = QDir::tempPath();
         const QString dir = QDir(base).filePath(QStringLiteral("network/") + location_.id);
         if (!QDir().mkpath(dir)) {
-            setStatus(QStringLiteral("Could not create the download cache."), true);
+            emit statusChanged(QStringLiteral("Could not create the download cache."), true);
             return;
         }
-        QString name = QFileInfo(entry->name).fileName();
-        if (name.isEmpty()) name = QStringLiteral("download");
+        QString name = QFileInfo(entry.name).fileName();
+        if (name.isEmpty() || name == "." || name == "..") name = QStringLiteral("download");
         destination = QDir(dir).filePath(name);
     }
     transferring_ = true;
     transferKind_ = kind;
     transferDestination_ = destination;
-    transferName_ = entry->name;
-    if (busy_ != nullptr) busy_->show();
-    setStatus(QStringLiteral("Downloading %1…").arg(entry->name));
-    updateActions();
-    const int generation = listGeneration_;
+    transferName_ = entry.name;
+    emit statusChanged(QStringLiteral("Downloading %1…").arg(entry.name), false);
     auto* watcher = new QFutureWatcher<RemoteTransfer>(this);
     connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, generation] {
         const RemoteTransfer result = watcher->result();
         watcher->deleteLater();
         if (generation != listGeneration_) return;
         transferring_ = false;
-        if (busy_ != nullptr) busy_->hide();
         if (!result.ok) {
-            setStatus(result.error.isEmpty() ? QStringLiteral("Download failed.") : result.error, true);
+            emit statusChanged(result.error.isEmpty() ? QStringLiteral("Download failed.") : result.error, true);
             if (result.authRequired) emit signInRequested();
-            updateActions();
             return;
         }
         finishTransfer(result);
     });
     const auto location = location_;
     const auto password = password_;
-    const QString remotePath = entry->path;
+    const QString remotePath = entry.path;
     watcher->setFuture(QtConcurrent::run([location, password, remotePath, destination] {
         return downloadRemoteFile(location, remotePath, password, destination);
     }));
@@ -1740,66 +1416,15 @@ void NetworkBrowser::startTransfer(const TransferKind kind, const RemoteEntry* e
 
 void NetworkBrowser::finishTransfer(const RemoteTransfer& transfer) {
     if (!transfer.ok) {
-        setStatus(transfer.error, true);
-        updateActions();
+        emit statusChanged(transfer.error, true);
         return;
     }
     if (transferKind_ == TransferKind::Open) {
-        setStatus(QStringLiteral("Opened %1").arg(transferName_));
+        emit statusChanged(QStringLiteral("Opened %1").arg(transferName_), false);
         QDesktopServices::openUrl(QUrl::fromLocalFile(transferDestination_));
-    } else if (transferKind_ == TransferKind::Import) {
-        setStatus(QStringLiteral("Downloaded %1 for import").arg(transferName_));
-        emit importRequested(transferDestination_);
     } else {
-        setStatus(QStringLiteral("Saved to %1").arg(transferDestination_));
+        emit statusChanged(QStringLiteral("Saved to %1").arg(transferDestination_), false);
     }
-    updateActions();
-}
-
-void NetworkBrowser::updateActions() {
-    const bool busy = listing_ || transferring_;
-    const bool selection = list_ != nullptr && !list_->selectedItems().isEmpty();
-    RemoteEntry selected;
-    if (selection) selected = entryFor(list_->selectedItems().constFirst());
-    list_->setEnabled(!busy);
-    const auto hint = busy ? tr("Wait for the current operation to finish") :
-        !selection || selected.directory ? tr("Select a file first") : QString();
-    importButton_->setToolTip(hint.isEmpty() ? tr("Download and import into the current vault folder") : hint);
-    saveButton_->setToolTip(hint.isEmpty() ? tr("Download to your computer") : hint);
-    if (back_ != nullptr) back_->setEnabled(true);
-    if (up_ != nullptr) up_->setEnabled(!currentPath_.isEmpty() && !busy);
-    if (refresh_ != nullptr) refresh_->setEnabled(!busy && !location_.id.isEmpty());
-    if (importButton_ != nullptr) importButton_->setEnabled(selection && !selected.directory && !busy);
-    if (saveButton_ != nullptr) saveButton_->setEnabled(selection && !selected.directory && !busy);
-}
-
-void NetworkBrowser::setStatus(const QString& text, const bool error) {
-    if (status_ == nullptr) return;
-    auto* stack = static_cast<QStackedLayout*>(list_->parentWidget()->layout());
-    const bool empty = listing_ || list_->topLevelItemCount() == 0;
-    stack->setCurrentIndex(empty ? 1 : 0);
-    if (empty) {
-        message_->setText(listing_ ? tr("Loading folder…") :
-            error ? tr("Couldn’t open this folder") : tr("This folder is empty"));
-        hint_->setText(listing_ ? QString() : error ? tr("Refresh to try again, or return to the library.")
-            : tr("Files and folders added on the server will appear here."));
-    }
-    status_->setText(text);
-    status_->setToolTip(text);
-    status_->setProperty("problem", error);
-    status_->style()->unpolish(status_);
-    status_->style()->polish(status_);
-}
-
-RemoteEntry NetworkBrowser::entryFor(QTreeWidgetItem* item) const {
-    RemoteEntry entry;
-    if (item == nullptr) return entry;
-    entry.name = item->text(0);
-    entry.path = item->data(0, Qt::UserRole).toString();
-    entry.directory = item->data(0, Qt::UserRole + 1).toBool();
-    entry.size = item->data(0, Qt::UserRole + 2).toLongLong();
-    entry.modified = item->data(0, Qt::UserRole + 3).toDateTime();
-    return entry;
 }
 
 } // namespace videovault::app

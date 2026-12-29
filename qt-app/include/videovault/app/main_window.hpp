@@ -40,6 +40,7 @@ class QProgressBar;
 class QPushButton;
 class QThread;
 class QStackedWidget;
+class QTemporaryDir;
 class QTimer;
 class QEvent;
 class QLocalServer;
@@ -96,6 +97,7 @@ class NetworkPanel;
 class PeerBrowser;
 class ShareServer;
 struct NetworkLocation;
+struct RemoteEntry;
 struct PeerCopyPlan;
 
 class MainWindow final : public QMainWindow {
@@ -132,7 +134,9 @@ private:
     void beginImport();
     void beginImportFolder();
     void beginImportMany(std::vector<std::filesystem::path> sources, std::int64_t folder_id);
-    void beginImportTree(std::vector<std::filesystem::path> sources, std::int64_t folder_id);
+    void beginNetworkImport();
+    void beginImportTree(std::vector<std::filesystem::path> sources, std::int64_t folder_id,
+        std::shared_ptr<QTemporaryDir> staging = {});
     void flushExternalImports();
     bool handleExplorerDrag(QObject* watched, QEvent* event);
     void moveItemsToFolder(std::int64_t destination);
@@ -191,7 +195,7 @@ private:
     void beginRenameVideo(std::int64_t video_id);
     void beginMoveSelection(std::int64_t moving_folder_id);
     bool chooseFolder(const QString& title, const std::vector<std::int64_t>& blocked,
-        std::int64_t* chosen);
+        std::int64_t* chosen, const QString& action = {});
     int selectedGalleryKind() const;
     void activateCurrentItem();
     void beginRemoveSelected(bool ask = true);
@@ -259,7 +263,11 @@ private:
     QToolButton* extensionToolsButton_{nullptr};
     void openSync();
     void closeSync();
-    void openNetworkLocation(const NetworkLocation& location);
+    void openNetworkById(const QString& id, const QString& path = {}, bool record = true);
+    void openNetworkFolder(const QString& path);
+    void renderNetworkGallery();
+    void activateRemoteEntry(const QString& path, bool folder);
+    void openNetworkLocation(const NetworkLocation& location, const QString& path = {}, bool record = true);
     bool promptNetworkSignIn(NetworkLocation& location, QString* password);
     void leaveNetworkMode();
 
@@ -439,6 +447,8 @@ private:
     NetworkBrowser* networkBrowser_{nullptr};
     bool networkMode_{false};
     QString activeNetworkId_;
+    QString activeNetworkName_;
+    QString activeNetworkPath_;
     QString activeNetworkPassword_;
     bool networkRememberSaved_{false};
     QLabel* folderPaneLabel_{nullptr};
@@ -538,6 +548,8 @@ private:
     QThread* batchThread_{nullptr};
     BatchWorker* batchWorker_{nullptr};
     bool batchBusy_{false};
+    std::shared_ptr<std::atomic_bool> networkImportStop_;
+    std::int64_t networkImportTarget_{0};
     bool peerCopyActive_{false};
     struct PeerTransfer {
         quint64 id{0};

@@ -2,21 +2,18 @@
 
 #include <QDateTime>
 #include <QDialog>
+#include <QFuture>
+#include <QTemporaryDir>
+#include <atomic>
+#include <memory>
 #include <QString>
 #include <QVector>
 #include <QWidget>
 
-class QCheckBox;
-class QComboBox;
 class QLabel;
 class QLineEdit;
 class QListWidget;
 class QListWidgetItem;
-class QProgressBar;
-class QPushButton;
-class QTreeWidget;
-class QTreeWidgetItem;
-class QToolButton;
 
 namespace videovault::app {
 
@@ -66,6 +63,14 @@ struct RemoteTransfer {
     QString error;
 };
 
+// Only the selected roots are passed to the normal vault import worker.
+struct NetworkImport {
+    std::shared_ptr<QTemporaryDir> staging;
+    QStringList sources;
+    QString error;
+    bool authRequired{false};
+};
+
 // Blocking client calls; run them off the UI thread.
 RemoteListing listRemoteDirectory(const NetworkLocation& location, const QString& path,
     const QString& password);
@@ -83,19 +88,13 @@ public:
     [[nodiscard]] QString password() const;
 
 private:
-    void syncProtocolFields();
     void accept() override;
 
     Mode mode_;
     NetworkLocation initial_;
-    QComboBox* protocol_{nullptr};
-    QLineEdit* name_{nullptr};
     QLineEdit* address_{nullptr};
-    QLineEdit* folder_{nullptr};
     QLineEdit* username_{nullptr};
     QLineEdit* password_{nullptr};
-    QCheckBox* remember_{nullptr};
-    QCheckBox* allowSelfSigned_{nullptr};
     QLabel* error_{nullptr};
     NetworkLocation result_;
     QString passwordValue_;
@@ -107,14 +106,15 @@ class NetworkPanel final : public QWidget {
 public:
     explicit NetworkPanel(QWidget* parent = nullptr);
     void reload();
+    void editLocation(const NetworkLocation& location);
+    void removeLocation(const NetworkLocation& location);
 
 signals:
+    void locationsChanged();
     void locationChosen(const NetworkLocation& location);
 
 private:
     void addLocation();
-    void editLocation(const NetworkLocation& location);
-    void removeLocation(const NetworkLocation& location);
     void showContextMenu(const QPoint& position);
 
     QListWidget* list_{nullptr};
@@ -122,58 +122,39 @@ private:
 };
 
 // Read-only remote directory view: browse, open via cache, save as, or import
-// into the currently open vault folder.
-class NetworkBrowser final : public QWidget {
+// into the current library. The main window owns both gallery views.
+class NetworkBrowser final : public QObject {
     Q_OBJECT
 public:
-    explicit NetworkBrowser(QWidget* parent = nullptr);
-    void setLocation(const NetworkLocation& location, const QString& password);
+    explicit NetworkBrowser(QWidget* parent);
+    void setLocation(const NetworkLocation& location, const QString& password, const QString& path = {});
     void clear();
+    QFuture<NetworkImport> prepareImport(QVector<RemoteEntry> selected,
+        std::shared_ptr<std::atomic_bool> canceled) const;
+    enum class TransferKind { Open, Save };
+    void startTransfer(TransferKind kind, const RemoteEntry& entry);
+    const QVector<RemoteEntry>& entries() const { return entries_; }
+    bool loading() const { return listing_; }
+    QString error() const { return error_; }
 
 signals:
-    void togglePaneRequested();
-    void backRequested();
-    void importRequested(const QString& localPath);
+    void listingChanged();
+    void statusChanged(const QString& text, bool error);
     void signInRequested();
     void connected();
 
 private:
-    void resizeEvent(QResizeEvent* event) override;
-    void updatePath();
-    enum class TransferKind { Open, Save, Import };
-
-    void beginList(const QString& path);
-    void populate(const RemoteListing& listing);
-    void startTransfer(TransferKind kind, const RemoteEntry* entry);
     void finishTransfer(const RemoteTransfer& transfer);
-    void updateActions();
-    void setStatus(const QString& text, bool error = false);
-    [[nodiscard]] RemoteEntry entryFor(QTreeWidgetItem* item) const;
-
     NetworkLocation location_;
     QString password_;
-    QString currentPath_;
-    QString locationLabel_;
+    QVector<RemoteEntry> entries_;
+    QString error_;
     bool listing_{false};
     bool transferring_{false};
     int listGeneration_{0};
     TransferKind transferKind_{TransferKind::Open};
     QString transferDestination_;
     QString transferName_;
-
-    QWidget* commands_{nullptr};
-    QWidget* actions_{nullptr};
-    QLabel* message_{nullptr};
-    QLabel* hint_{nullptr};
-    QLabel* pathLabel_{nullptr};
-    QLabel* status_{nullptr};
-    QTreeWidget* list_{nullptr};
-    QPushButton* back_{nullptr};
-    QPushButton* up_{nullptr};
-    QPushButton* refresh_{nullptr};
-    QPushButton* importButton_{nullptr};
-    QPushButton* saveButton_{nullptr};
-    QProgressBar* busy_{nullptr};
 };
 
 } // namespace videovault::app

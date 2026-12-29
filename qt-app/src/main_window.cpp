@@ -168,6 +168,15 @@ constexpr int kLoginPage = 1;
 constexpr int kUnlockedPage = 2;
 // Gallery item kinds (Qt::UserRole + 12).
 constexpr int kKindPhone = 3;
+constexpr int kKindNetwork = 9;
+constexpr int kKindRemoteFolder = 10;
+constexpr int kKindRemoteFile = 11;
+constexpr int kRemotePathRole = Qt::UserRole + 24;
+constexpr int kNetworkIdRole = Qt::UserRole + 23;
+
+bool isSharedLibrary(int kind) {
+    return kind == kKindPhone || kind == kKindNetwork || kind == kKindRemoteFolder || kind == kKindRemoteFile;
+}
 // The library's search offers "Search <provider> for ..." as an entry that
 // opens the music provider with those results.
 constexpr int kKindPluginSearch = 4;
@@ -828,9 +837,12 @@ void addLibraryEntry(
     const int kind,
     const QString& name,
     const QString& meta,
-    const QPixmap& pixmap = folderPixmap()) {
+    const QPixmap& pixmap = folderPixmap(),
+    const QString& networkId = {}, const QString& remotePath = {}) {
     auto* iconItem = new QListWidgetItem(list);
     iconItem->setData(Qt::UserRole, role_id);
+    if (!remotePath.isEmpty()) iconItem->setData(kRemotePathRole, remotePath);
+    if (!networkId.isEmpty()) iconItem->setData(kNetworkIdRole, networkId);
     iconItem->setData(Qt::UserRole + 1, name);
     iconItem->setData(Qt::UserRole + 3, name);
     iconItem->setData(Qt::UserRole + 5, meta);
@@ -845,6 +857,11 @@ void addLibraryEntry(
     treeItem->setText(1, meta);
     treeItem->setIcon(0, QIcon(pixmap));
     treeItem->setData(0, Qt::UserRole, role_id);
+    if (!remotePath.isEmpty()) treeItem->setData(0, kRemotePathRole, remotePath);
+    if (!networkId.isEmpty()) {
+        treeItem->setData(0, kNetworkIdRole, networkId);
+        treeItem->setToolTip(1, meta);
+    }
     treeItem->setData(0, Qt::UserRole + 12, kind);
     treeItem->setToolTip(0, name);
 }
@@ -919,7 +936,7 @@ public:
             painter->fillRect(thumb, isDarkTheme() ? QColor(28, 28, 30) : option.palette.color(QPalette::AlternateBase));
             const QPixmap source = index.data(Qt::UserRole + 4).value<QPixmap>();
             const int rowKind = index.data(Qt::UserRole + 12).toInt();
-            const bool folderRow = rowKind == 1 || rowKind == 2 || rowKind == kKindPhone;
+            const bool folderRow = rowKind == 1 || rowKind == 2 || isSharedLibrary(rowKind);
             const bool kindTile = !index.data(Qt::UserRole + 15).toString().isEmpty()
                 && index.data(Qt::UserRole + 16).toInt() == 0;
             if (!source.isNull()) {
@@ -1030,7 +1047,7 @@ public:
         const bool sidebar = view->property("explorerLayout").toBool();
         const QPixmap source = index.data(Qt::UserRole + 4).value<QPixmap>();
         const int tileKind = index.data(Qt::UserRole + 12).toInt();
-        const bool folderTile = tileKind == 1 || tileKind == 2 || tileKind == kKindPhone;
+        const bool folderTile = tileKind == 1 || tileKind == 2 || isSharedLibrary(tileKind);
         if (folderTile && sidebar) {
             const bool selected = option.state.testFlag(QStyle::State_Selected);
             const bool hovered = option.state.testFlag(QStyle::State_MouseOver);
@@ -2276,7 +2293,7 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
                         return true;
                     }
                 }
-                if (kind == 1 || kind == 2 || kind == kKindPhone) {
+                if (kind == 1 || kind == 2 || isSharedLibrary(kind)) {
                     activateCurrentItem();
                     return true;
                 }
@@ -2450,6 +2467,10 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
         }
         if (galleryHasFocus() && key->key() == Qt::Key_Left
             && key->modifiers() == Qt::AltModifier) {
+            if (networkMode_ && explorer_) {
+                explorer_->goBack();
+                return true;
+            }
             goUpFolder();
             return true;
         }
@@ -2465,6 +2486,10 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
                     break;
                 }
                 if (widget == detailsTree_ || widget == iconList_) {
+                    if (networkMode_) {
+                        goUpFolder();
+                        return true;
+                    }
                     if (currentFolderId_ != 0) {
                         std::int64_t parent = 0;
                         for (const auto& folder : folders_) {
@@ -2624,7 +2649,7 @@ void MainWindow::addCaptionButtons(QWidget* host, QHBoxLayout* row) {
 
 void MainWindow::updateCaption() {
     if (!captionBar_) return;
-    const bool explorerPage = !networkMode_ && explorerCaption_ && unlockedPage_
+    const bool explorerPage = explorerCaption_ && unlockedPage_
         && pages_->currentWidget() == unlockedPage_ && contentStack_->currentWidget() == pages_
         && !explorerCaption_->isHidden();
     captionBar_->setVisible(!isFullScreen() && !explorerPage);
@@ -3188,20 +3213,8 @@ QWidget* MainWindow::buildUnlockedPage() {
     galleryStack_->addWidget(detailsTree_);
     galleryStack_->addWidget(iconList_);
     networkBrowser_ = new NetworkBrowser(page);
-    networkBrowser_->hide();
-    connect(networkBrowser_, &NetworkBrowser::togglePaneRequested, this, [this] {
-        setFolderPaneCollapsed(!folderPaneCollapsed_);
-    });
-    connect(networkBrowser_, &NetworkBrowser::backRequested, this, [this] { leaveNetworkMode(); });
-    connect(networkBrowser_, &NetworkBrowser::importRequested, this, [this](const QString& localPath) {
-        if (batchBusy_) {
-            showNotice(QStringLiteral("Wait for the current import to finish first."));
-            return;
-        }
-        std::vector<std::filesystem::path> sources;
-        sources.push_back(pathFromText(localPath));
-        beginImportMany(std::move(sources), currentFolderId_);
-    });
+    connect(networkBrowser_, &NetworkBrowser::listingChanged, this, &MainWindow::renderNetworkGallery);
+    connect(networkBrowser_, &NetworkBrowser::statusChanged, this, &MainWindow::showStatus);
     connect(networkBrowser_, &NetworkBrowser::connected, this, [this] {
         if (activeNetworkId_.isEmpty() || networkRememberSaved_) return;
         for (const auto& location : loadNetworkLocations()) {
@@ -3240,7 +3253,8 @@ QWidget* MainWindow::buildUnlockedPage() {
                 return;
             }
         }
-        networkBrowser_->setLocation(location, password);
+        networkBrowser_->setLocation(location, password, activeNetworkPath_);
+        renderNetworkGallery();
     });
     // The footer follows the selection: four selected files report their own
     // combined size instead of the whole folder's.
@@ -3279,6 +3293,18 @@ QWidget* MainWindow::buildUnlockedPage() {
     paneLayout->setSpacing(4);
     networkPanel_ = new NetworkPanel(folderPane_);
     paneLayout->insertWidget(0, networkPanel_);
+    connect(networkPanel_, &NetworkPanel::locationsChanged, this, [this] {
+        if (!vault_ || !vault_->is_unlocked()) return;
+        if (networkMode_) {
+            for (const auto& saved : loadNetworkLocations()) {
+                if (saved.id == activeNetworkId_) {
+                    openNetworkLocation(saved, activeNetworkPath_, false);
+                    return;
+                }
+            }
+            openFolder(0);
+        } else if (currentFolderId_ == 0) refreshGallery();
+    });
     connect(networkPanel_, &NetworkPanel::locationChosen, this,
         [this](const NetworkLocation& location) { openNetworkLocation(location); });
     auto* paneHeader = new QHBoxLayout();
@@ -3323,7 +3349,7 @@ QWidget* MainWindow::buildUnlockedPage() {
                 return;
             }
             const auto id = item->data(0, Qt::UserRole).toLongLong();
-            if (id != currentFolderId_) {
+            if (networkMode_ || id != currentFolderId_) {
                 openFolder(id);
             }
         });
@@ -3410,6 +3436,10 @@ QWidget* MainWindow::buildUnlockedPage() {
     connect(lockButton, &QPushButton::clicked, this, [this] { lockVault(); });
     connect(updateButton_, &QToolButton::clicked, this, [this] { beginUpdateInstall(); });
     connect(importButton_, &QPushButton::clicked, this, [this] {
+        if (networkMode_) {
+            beginNetworkImport();
+            return;
+        }
         CommandPopup menu(this);
         icons::apply(menu.addCommand(QStringLiteral("Import files…"), 1), QStringLiteral("arke/open"));
         icons::apply(menu.addCommand(QStringLiteral("Import folder…"), 2), QStringLiteral("arke/folder"));
@@ -3503,7 +3533,8 @@ QWidget* MainWindow::buildUnlockedPage() {
         });
     connect(searchEdit_, &QLineEdit::textChanged, this, [this](const QString& text) {
         searchText_ = text.trimmed();
-        searchTimer_->start();
+        if (networkMode_) renderNetworkGallery();
+        else searchTimer_->start();
     });
     connect(detailsTree_, &QTreeWidget::itemDoubleClicked,
         this, [this](QTreeWidgetItem* item, int) {
@@ -3519,6 +3550,10 @@ QWidget* MainWindow::buildUnlockedPage() {
                 openFolder(id);
             } else if (kind == kKindPhone) {
                 openPeerBrowser();
+            } else if (kind == kKindNetwork) {
+                openNetworkById(item->data(0, kNetworkIdRole).toString());
+            } else if (kind == kKindRemoteFolder || kind == kKindRemoteFile) {
+                activateRemoteEntry(item->data(0, kRemotePathRole).toString(), kind == kKindRemoteFolder);
             } else if (kind == kKindPluginSearch) {
                 enterPluginFolder(searchText_);
             } else {
@@ -3539,6 +3574,10 @@ QWidget* MainWindow::buildUnlockedPage() {
                 openFolder(id);
             } else if (kind == kKindPhone) {
                 openPeerBrowser();
+            } else if (kind == kKindNetwork) {
+                openNetworkById(item->data(kNetworkIdRole).toString());
+            } else if (kind == kKindRemoteFolder || kind == kKindRemoteFile) {
+                activateRemoteEntry(item->data(kRemotePathRole).toString(), kind == kKindRemoteFolder);
             } else if (kind == kKindPluginSearch) {
                 enterPluginFolder(searchText_);
             } else {
@@ -3619,18 +3658,6 @@ void MainWindow::layoutLibraryChrome() {
     if (networkPanel_ != nullptr) {
         networkPanel_->setVisible(paneVisible && !folderPaneCollapsed_
             && vault_ && vault_->is_unlocked());
-    }
-    if (networkMode_ && networkBrowser_ != nullptr) {
-        const int paneInset = sidebar ? 0 : (folderPaneCollapsed_ ? 4 : 8);
-        if (paneVisible) {
-            folderPane_->setGeometry(paneInset, 0, std::max(0, paneWidth - paneInset), page->height());
-        }
-        networkBrowser_->setGeometry(paneWidth, 0,
-            std::max(0, page->width() - paneWidth), page->height());
-        networkBrowser_->show();
-        networkBrowser_->raise();
-        if (sidebar && paneVisible) folderPane_->raise();
-        return;
     }
     const int rightWidth = explorer_ ? explorer_->arrange(paneWidth, topHeight, bottomHeight) : 0;
     const int galleryWidth = std::max(0, page->width() - paneWidth - rightWidth);
@@ -3857,15 +3884,8 @@ void MainWindow::sortGalleryItems() {
         QSignalBlocker blockTree(detailsTree_);
         QSignalBlocker blockTreeSelection(detailsTree_->selectionModel());
 
-        QList<qlonglong> selected;
-        for (auto* item : iconList_->selectedItems()) {
-            if (item != nullptr) {
-                selected.append(item->data(Qt::UserRole).toLongLong());
-            }
-        }
-        const qlonglong currentId = iconList_->currentItem() == nullptr
-            ? -1
-            : iconList_->currentItem()->data(Qt::UserRole).toLongLong();
+        const auto selected = iconList_->selectedItems();
+        const auto* previous = iconList_->currentItem();
         QList<QListWidgetItem*> items;
         items.reserve(iconList_->count());
         for (int i = 0; i < iconList_->count(); ++i) {
@@ -3880,10 +3900,10 @@ void MainWindow::sortGalleryItems() {
             }
             auto rank = [](QListWidgetItem* item) {
                 const int kind = item->data(Qt::UserRole + 12).toInt();
-                if (kind == 2 || kind == kKindPhone) {
+                if (kind == 2 || kind == kKindPhone || kind == kKindNetwork) {
                     return 0;
                 }
-                return kind == 1 ? 1 : 2;
+                return kind == 1 || kind == kKindRemoteFolder ? 1 : 2;
             };
             const int leftRank = rank(left);
             const int rightRank = rank(right);
@@ -3986,13 +4006,14 @@ void MainWindow::sortGalleryItems() {
         struct RowKey {
             int kind{0};
             qlonglong id{0};
+            QString remote;
             bool operator==(const RowKey& other) const {
-                return kind == other.kind && id == other.id;
+                return kind == other.kind && id == other.id && remote == other.remote;
             }
         };
         struct RowKeyHash {
             std::size_t operator()(const RowKey& key) const {
-                return std::hash<qlonglong>{}(key.id) ^ (static_cast<std::size_t>(key.kind) << 1);
+                return std::hash<qlonglong>{}(key.id) ^ (static_cast<std::size_t>(key.kind) << 1) ^ qHash(key.remote);
             }
         };
         std::unordered_map<RowKey, QTreeWidgetItem*, RowKeyHash> treeById;
@@ -4005,7 +4026,8 @@ void MainWindow::sortGalleryItems() {
             }
             const RowKey row{
                 treeItem->data(0, Qt::UserRole + 12).toInt(),
-                treeItem->data(0, Qt::UserRole).toLongLong()};
+                treeItem->data(0, Qt::UserRole).toLongLong(),
+                treeItem->data(0, kNetworkIdRole).toString() + treeItem->data(0, kRemotePathRole).toString()};
             const auto inserted = treeById.emplace(row, treeItem);
             if (!inserted.second) {
                 treeExtras.append(treeItem);
@@ -4021,19 +4043,20 @@ void MainWindow::sortGalleryItems() {
             iconList_->addItem(item);
             const qlonglong id = item->data(Qt::UserRole).toLongLong();
             QTreeWidgetItem* treeItem = nullptr;
-            const auto found = treeById.find(RowKey{item->data(Qt::UserRole + 12).toInt(), id});
+            const auto found = treeById.find(RowKey{item->data(Qt::UserRole + 12).toInt(), id,
+                item->data(kNetworkIdRole).toString() + item->data(kRemotePathRole).toString()});
             if (found != treeById.end()) {
                 treeItem = found->second;
                 treeById.erase(found);
                 detailsTree_->addTopLevelItem(treeItem);
             }
-            if (selected.contains(id)) {
+            if (selected.contains(item)) {
                 item->setSelected(true);
                 if (treeItem != nullptr) {
                     treeItem->setSelected(true);
                 }
             }
-            if (id == currentId) {
+            if (item == previous) {
                 currentItem = item;
                 currentTree = treeItem;
             }
@@ -4374,6 +4397,7 @@ private:
 
 void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
     qlonglong role = -1;
+    QString networkId, remotePath;
     int kind = 0;
     bool on_item = false;
     if (galleryStack_->currentWidget() == detailsTree_) {
@@ -4381,6 +4405,8 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
             detailsTree_->viewport()->mapFromGlobal(global_position));
         if (item != nullptr) {
             on_item = true;
+            networkId = item->data(0, kNetworkIdRole).toString();
+            remotePath = item->data(0, kRemotePathRole).toString();
             role = item->data(0, Qt::UserRole).toLongLong();
             kind = item->data(0, Qt::UserRole + 12).toInt();
             if (!item->isSelected()) {
@@ -4394,6 +4420,8 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
             iconList_->viewport()->mapFromGlobal(global_position));
         if (item != nullptr) {
             on_item = true;
+            networkId = item->data(kNetworkIdRole).toString();
+            remotePath = item->data(kRemotePathRole).toString();
             role = item->data(Qt::UserRole).toLongLong();
             kind = item->data(Qt::UserRole + 12).toInt();
             if (!item->isSelected()) {
@@ -4409,6 +4437,47 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
     // synthetic id. Their own rows carry open and download instead.
     if (pluginFolder_ && (kind == kKindPluginBack || kind == kKindPluginAlbum
             || kind == kKindPluginEntry)) {
+        return;
+    }
+    if (networkMode_) {
+        const auto generation = galleryGeneration_;
+        const bool folder = kind == kKindRemoteFolder;
+        const bool file = kind == kKindRemoteFile;
+        if (folder || file) menu.row(tr("Open"), 1, QStringLiteral("arke/open"), tr("Enter"));
+        if (!networkBrowser_->entries().isEmpty()) {
+            menu.row(on_item ? tr("Import to vault…") : tr("Import folder contents…"),
+                2, QStringLiteral("folder-plus"));
+        }
+        if (file) menu.row(tr("Save as…"), 3, QStringLiteral("download"));
+        if (!on_item) menu.row(tr("Refresh"), 4, QStringLiteral("refresh-cw"), QStringLiteral("F5"));
+        const int choice = menu.execAt(global_position);
+        if (generation != galleryGeneration_ || !networkMode_) return;
+        if (choice == 1) activateRemoteEntry(remotePath, folder);
+        if (choice == 2) beginNetworkImport();
+        if (choice == 3) {
+            for (const auto& entry : networkBrowser_->entries()) {
+                if (entry.path != remotePath) continue;
+                networkBrowser_->startTransfer(NetworkBrowser::TransferKind::Save, entry);
+                break;
+            }
+        }
+        if (choice == 4) refreshGallery();
+        return;
+    }
+    if (on_item && kind == kKindNetwork) {
+        for (const auto& location : loadNetworkLocations()) {
+            if (location.id != networkId) continue;
+            menu.row(tr("Open"), 1, QStringLiteral("folder-open"), tr("Enter"));
+            menu.divider();
+            menu.row(tr("Edit network location…"), 2, QStringLiteral("pencil"));
+            menu.row(tr("Remove network location…"), 3, QStringLiteral("trash"), {}, true);
+            switch (menu.execAt(global_position)) {
+            case 1: openNetworkById(networkId); break;
+            case 2: networkPanel_->editLocation(location); break;
+            case 3: networkPanel_->removeLocation(location); break;
+            }
+            break;
+        }
         return;
     }
     if (on_item && kind == kKindPhone) {
@@ -4777,7 +4846,88 @@ void MainWindow::finishOperation() {
     showUnlocked();
 }
 
+void MainWindow::beginNetworkImport() {
+    if (!networkMode_ || !vault_ || !vault_->is_unlocked()) return;
+    if (batchBusy_ || networkBrowser_->loading()) {
+        showStatus(tr("Wait for the current operation to finish first."), true);
+        return;
+    }
+
+    QSet<QString> paths;
+    auto* view = qobject_cast<QAbstractItemView*>(galleryStack_->currentWidget());
+    for (const auto& index : view->selectionModel()->selectedIndexes()) {
+        if (index.column() == 0) paths.insert(index.data(kRemotePathRole).toString());
+    }
+    QVector<RemoteEntry> selected;
+    for (const auto& entry : networkBrowser_->entries()) {
+        if (paths.isEmpty() ? entry.name.contains(searchText_, Qt::CaseInsensitive)
+                            : paths.contains(entry.path)) {
+            selected.append(entry);
+        }
+    }
+    if (selected.isEmpty()) {
+        showStatus(tr("There are no items here to import."), true);
+        return;
+    }
+
+    const auto vault = vault_;
+    const auto generation = galleryGeneration_;
+    auto listed = vault->list_folders();
+    if (!listed) {
+        showStatus(vaultErrorText(listed.error()), true);
+        return;
+    }
+    folders_ = std::move(listed.value());
+    auto destination = currentFolderId_;
+    const auto title = paths.isEmpty() ? tr("Import all %1 visible items").arg(selected.size()) :
+        selected.size() == 1 ? (selected.first().directory ? tr("Import folder to vault") : tr("Import file to vault")) :
+                               tr("Import %1 selected items").arg(selected.size());
+    if (!chooseFolder(title, {}, &destination, tr("Import"))) return;
+    if (!networkMode_ || galleryGeneration_ != generation || vault_ != vault || !vault->is_unlocked()) return;
+    if (batchBusy_) {
+        showStatus(tr("Another import is in progress. Try again when it finishes."), true);
+        return;
+    }
+
+    // Keep this batch independent of gallery refreshes and navigation.
+    batchBusy_ = true;
+    networkImportTarget_ = destination;
+    networkImportStop_ = std::make_shared<std::atomic_bool>(false);
+    batchLabel_ = tr("Downloading");
+    progressBar_->setRange(0, 0);
+    progressBar_->show();
+    importButton_->setEnabled(false);
+    importFolderButton_->setEnabled(false);
+    settingsButton_->setEnabled(false);
+    showStatus(tr("Downloading from %1…").arg(activeNetworkName_), false);
+    auto* watcher = new QFutureWatcher<NetworkImport>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, vault, destination,
+            stop = networkImportStop_, source = activeNetworkId_] {
+        const auto result = watcher->result();
+        watcher->deleteLater();
+        if (stop->load() || vault != vault_ || !vault->is_unlocked()) {
+            finishBatch(false, tr("Import canceled."), 0);
+            return;
+        }
+        if (!result.error.isEmpty() || result.sources.isEmpty()) {
+            finishBatch(false, result.error.isEmpty() ? tr("No files were downloaded.") : result.error, 0);
+            if (result.authRequired && networkMode_ && activeNetworkId_ == source)
+                emit networkBrowser_->signInRequested();
+            return;
+        }
+        std::vector<std::filesystem::path> sources;
+        for (const auto& path : result.sources) sources.push_back(pathFromText(path));
+        batchBusy_ = false;
+        beginImportTree(std::move(sources), destination, result.staging);
+    });
+    watcher->setFuture(networkBrowser_->prepareImport(std::move(selected), networkImportStop_));
+}
+
 void MainWindow::beginImport() {
+    if (networkMode_) {
+        beginNetworkImport();
+        return;
+    }
     if (!vault_ || !vault_->is_unlocked()) {
         return;
     }
@@ -4797,6 +4947,7 @@ void MainWindow::beginImport() {
 }
 
 void MainWindow::beginImportFolder() {
+    if (networkMode_) return;
     if (!vault_ || !vault_->is_unlocked() || batchBusy_) {
         return;
     }
@@ -4811,7 +4962,8 @@ void MainWindow::beginImportFolder() {
 }
 
 void MainWindow::beginImportTree(
-    std::vector<std::filesystem::path> sources, const std::int64_t folder_id) {
+    std::vector<std::filesystem::path> sources, const std::int64_t folder_id,
+    std::shared_ptr<QTemporaryDir> staging) {
     if (sources.empty()) {
         return;
     }
@@ -4834,7 +4986,9 @@ void MainWindow::beginImportTree(
     progressBar_->show();
     const auto folderId = folder_id;
     QMetaObject::invokeMethod(batchWorker_,
-        [worker = batchWorker_, vault, sources = std::move(shared_sources), folderId] {
+        [worker = batchWorker_, vault, sources = std::move(shared_sources), folderId,
+         staging = std::move(staging)] {
+            // The private download directory lives until the worker has read every file.
             worker->importTree(sources, vault, folderId);
         },
         Qt::QueuedConnection);
@@ -4920,7 +5074,8 @@ void MainWindow::beginImportMany(
 }
 
 void MainWindow::finishBatch(const bool ok, const QString& message, const int count) {
-    Q_UNUSED(count)
+    const bool importedRemote = networkImportStop_ && !networkImportStop_->load();
+    networkImportStop_.reset();
     const bool wasPeer = peerCopyActive_;
     batchBusy_ = false;
     peerCopyActive_ = false;
@@ -4939,8 +5094,12 @@ void MainWindow::finishBatch(const bool ok, const QString& message, const int co
         return;
     }
     progressBar_->hide();
+    if (importedRemote && ok && networkMode_ && vault_ && vault_->is_unlocked()) {
+        openFolder(networkImportTarget_);
+    }
     if (!ok) {
-        setError(galleryStatus_, message);
+        if (importedRemote) showStatus(message, true);
+        else setError(galleryStatus_, message);
         pumpPeerCopies();
         flushExternalImports();
         return;
@@ -6475,6 +6634,7 @@ void MainWindow::beginExportPackage(const std::int64_t only_folder_id) {
 }
 
 void MainWindow::beginImportPackage() {
+    if (networkMode_) return;
     if (!vault_ || !vault_->is_unlocked() || batchBusy_) {
         return;
     }
@@ -6882,6 +7042,7 @@ void MainWindow::cutSelection() {
 }
 
 void MainWindow::pasteCutSelection() {
+    if (networkMode_) return;
     if (cutItems_.empty()) {
         showStatus(QStringLiteral("Nothing is cut. Select items and press Ctrl+X first."), false);
         return;
@@ -6932,6 +7093,11 @@ void MainWindow::applyCutDimming() {
 }
 
 void MainWindow::goUpFolder() {
+    if (networkMode_) {
+        if (activeNetworkPath_.isEmpty()) openFolder(0);
+        else openNetworkFolder(activeNetworkPath_.left(std::max(0, activeNetworkPath_.lastIndexOf('/'))));
+        return;
+    }
     if (currentFolderId_ == 0) {
         return;
     }
@@ -7026,6 +7192,7 @@ void MainWindow::rebuildFolderTree() {
             open = hit;
         }
     }
+    if (networkMode_) return;
     QColor selectedColor = accentColor();
     selectedColor.setAlpha(70);
     const QBrush mark(selectedColor);
@@ -7091,6 +7258,10 @@ bool MainWindow::handleExplorerDrag(QObject* watched, QEvent* event) {
         return false;
     }
     auto* drop = static_cast<QDropEvent*>(event);
+    if (networkMode_) {
+        drop->ignore();
+        return true;
+    }
     const bool internal = drop->source() == detailsTree_ || drop->source() == iconList_;
     const bool external = drop->mimeData()->hasUrls();
     const QByteArray folderMime = drop->mimeData()->data(QString::fromLatin1(kFolderDragMime));
@@ -7139,12 +7310,12 @@ bool MainWindow::handleExplorerDrag(QObject* watched, QEvent* event) {
         return true;
     }
 
-    const auto rejectPhoneDrop = [this, event, drop] {
+    const auto rejectRemoteDrop = [this, event, drop] {
         highlightDropFolder(0, false);
         drop->ignore();
         if (event->type() == QEvent::Drop) {
             setError(galleryStatus_, QStringLiteral(
-                "The phone's library is read-only. Open it to copy from it."));
+                "Shared libraries are read-only. Open one to copy files from it."));
             galleryStatus_->setVisible(true);
         }
         return true;
@@ -7179,8 +7350,8 @@ bool MainWindow::handleExplorerDrag(QObject* watched, QEvent* event) {
         if (item != nullptr) {
             const int kind = item->data(0, Qt::UserRole + 12).toInt();
             const auto role = item->data(0, Qt::UserRole).toLongLong();
-            if (kind == kKindPhone) {
-                return rejectPhoneDrop();
+            if (isSharedLibrary(kind)) {
+                return rejectRemoteDrop();
             }
             if (kind == 1) {
                 destination = -role;
@@ -7195,8 +7366,8 @@ bool MainWindow::handleExplorerDrag(QObject* watched, QEvent* event) {
         if (item != nullptr) {
             const int kind = item->data(Qt::UserRole + 12).toInt();
             const auto role = item->data(Qt::UserRole).toLongLong();
-            if (kind == kKindPhone) {
-                return rejectPhoneDrop();
+            if (isSharedLibrary(kind)) {
+                return rejectRemoteDrop();
             }
             if (kind == 1) {
                 destination = -role;
@@ -7258,6 +7429,7 @@ bool MainWindow::handleExplorerDrag(QObject* watched, QEvent* event) {
 }
 
 void MainWindow::dragEnterEvent(QDragEnterEvent* event) {
+    if (networkMode_) { event->ignore(); return; }
     if (vault_ && vault_->is_unlocked() && event->mimeData()->hasUrls()) {
         const auto urls = event->mimeData()->urls();
         for (const auto& url : urls) {
@@ -7271,6 +7443,7 @@ void MainWindow::dragEnterEvent(QDragEnterEvent* event) {
 }
 
 void MainWindow::dropEvent(QDropEvent* event) {
+    if (networkMode_) { event->ignore(); return; }
     std::vector<std::filesystem::path> sources;
     const auto urls = event->mimeData()->urls();
     for (const auto& url : urls) {
@@ -7288,8 +7461,8 @@ void MainWindow::dropEvent(QDropEvent* event) {
 
 void MainWindow::openFolder(const std::int64_t folder_id) {
     if (pluginFolder_) return;
-    if (networkMode_) leaveNetworkMode();
     if (explorer_) explorer_->visit(std::max<std::int64_t>(0, folder_id));
+    if (networkMode_) leaveNetworkMode();
     currentFolderId_ = folder_id < 0 ? 0 : folder_id;
     refreshGallery();
 }
@@ -7317,7 +7490,18 @@ bool MainWindow::promptNetworkSignIn(NetworkLocation& location, QString* passwor
     return true;
 }
 
-void MainWindow::openNetworkLocation(const NetworkLocation& chosen) {
+void MainWindow::openNetworkById(const QString& id, const QString& path, bool record) {
+    for (const auto& location : loadNetworkLocations()) {
+        if (location.id == id) {
+            openNetworkLocation(location, path, record);
+            return;
+        }
+    }
+    leaveNetworkMode();
+    refreshGallery();
+}
+
+void MainWindow::openNetworkLocation(const NetworkLocation& chosen, const QString& path, bool record) {
     if (!vault_ || !vault_->is_unlocked()) return;
     if (pluginFolder_) leavePluginFolder();
     NetworkLocation location = chosen;
@@ -7337,41 +7521,109 @@ void MainWindow::openNetworkLocation(const NetworkLocation& chosen) {
             }
         }
     }
+    if (record && explorer_) explorer_->visitRemote(location.id, path);
+    if (!networkMode_) tagFilterButton_->setSelectedTags({});
     activeNetworkId_ = location.id;
+    activeNetworkName_ = location.name;
+    activeNetworkPath_ = path;
     activeNetworkPassword_ = password;
     networkRememberSaved_ = false;
     networkMode_ = true;
-    if (explorer_) explorer_->setRemoteMode(networkMode_);
-    updateCaption();
-    if (libraryTop_ != nullptr) libraryTop_->hide();
-    if (libraryBottom_ != nullptr) libraryBottom_->hide();
-    if (galleryStack_ != nullptr) galleryStack_->hide();
-    if (networkBrowser_ != nullptr) {
-        networkBrowser_->show();
-        networkBrowser_->raise();
+    if (auto* locations = networkPanel_->findChild<QListWidget*>(QStringLiteral("networkList"))) {
+        for (int i = 0; i < locations->count(); ++i) {
+            if (locations->item(i)->data(Qt::UserRole).toString() == activeNetworkId_) {
+                locations->setCurrentRow(i);
+                break;
+            }
+        }
     }
+    if (explorer_) explorer_->setRemoteMode(true);
+    if (record) searchEdit_->clear();
+    searchTimer_->stop();
+    refreshGallery();
+    restoreGalleryFocus();
+}
+
+void MainWindow::openNetworkFolder(const QString& path) {
+    if (!networkMode_) return;
+    if (explorer_) explorer_->visitRemote(activeNetworkId_, path);
+    activeNetworkPath_ = path;
+    searchEdit_->clear();
+    searchTimer_->stop();
+    refreshGallery();
+}
+
+void MainWindow::activateRemoteEntry(const QString& path, bool folder) {
+    if (!networkMode_ || path.isEmpty()) return;
+    if (folder) {
+        openNetworkFolder(path);
+        return;
+    }
+    for (const auto& entry : networkBrowser_->entries()) {
+        if (entry.path == path) {
+            networkBrowser_->startTransfer(NetworkBrowser::TransferKind::Open, entry);
+            return;
+        }
+    }
+}
+
+void MainWindow::renderNetworkGallery() {
+    if (!networkMode_ || !vault_ || !vault_->is_unlocked()) return;
+    galleryListing_ = networkBrowser_->loading();
+    detailsTree_->clear();
+    iconList_->clear();
+    const QString error = networkBrowser_->error();
+    emptyState_->setTextFormat(Qt::PlainText);
+    static const QPixmap document(QStringLiteral(":/arke/place-documents.png"));
+    static const QPixmap audio(QStringLiteral(":/arke/place-music.png"));
+    int count = 0;
+    qint64 bytes = 0;
+    for (const auto& entry : networkBrowser_->entries()) {
+        if (!entry.name.contains(searchText_, Qt::CaseInsensitive)) continue;
+        const auto size = entry.directory ? tr("Folder") : QLocale().formattedDataSize(entry.size);
+        addLibraryEntry(iconList_, detailsTree_, 0, entry.directory ? kKindRemoteFolder : kKindRemoteFile,
+            entry.name, size, entry.directory ? folderPixmap() : (isAudioFileName(entry.name) ? audio : document), {}, entry.path);
+        auto* tile = iconList_->item(count);
+        auto* row = detailsTree_->topLevelItem(count);
+        tile->setData(Qt::UserRole + 6, entry.size);
+        row->setData(1, Qt::UserRole, entry.size);
+        if (entry.modified.isValid()) {
+            row->setText(6, QLocale().toString(entry.modified.toLocalTime(), QLocale::ShortFormat));
+            row->setData(6, Qt::UserRole, entry.modified.toSecsSinceEpoch());
+            tile->setData(Qt::UserRole + 7, entry.modified.toSecsSinceEpoch());
+        }
+        if (!entry.directory) bytes += std::max<qint64>(0, entry.size);
+        ++count;
+    }
+    if (count) sortGalleryItems();
+    emptyState_->setVisible(!count);
+    if (!count) {
+        QString message = searchText_.isEmpty() ? tr("This folder is empty") : tr("No matches");
+        if (!error.isEmpty()) message = error;
+        if (galleryListing_) message = tr("Loading…");
+        emptyState_->setText(message);
+    }
+    setFooterSummary(galleryListing_ ? tr("Loading…") :
+        tr("%1 items · %2").arg(count).arg(compactSize(bytes)));
+    iconList_->doItemsLayout();
+    detailsTree_->doItemsLayout();
     layoutLibraryChrome();
-    if (networkBrowser_ != nullptr) {
-        networkBrowser_->setLocation(location, password);
-    }
 }
 
 void MainWindow::leaveNetworkMode() {
     if (!networkMode_) return;
     networkMode_ = false;
+    searchEdit_->clear();
+    searchTimer_->stop();
     if (auto* locations = networkPanel_->findChild<QListWidget*>(QStringLiteral("networkList")))
         locations->clearSelection();
-    if (explorer_) explorer_->setRemoteMode(networkMode_);
-    updateCaption();
-    if (networkBrowser_ != nullptr) {
-        networkBrowser_->clear();
-        networkBrowser_->hide();
-    }
-    if (libraryTop_ != nullptr) libraryTop_->show();
-    if (libraryBottom_ != nullptr) libraryBottom_->show();
-    if (galleryStack_ != nullptr) galleryStack_->show();
-    layoutLibraryChrome();
-    restoreGalleryFocus();
+    if (explorer_) explorer_->setRemoteMode(false);
+    networkBrowser_->clear();
+    activeNetworkId_.clear();
+    activeNetworkName_.clear();
+    activeNetworkPath_.clear();
+    activeNetworkPassword_.clear();
+    showStatus({}, false);
 }
 
 namespace {
@@ -7429,12 +7681,13 @@ void MainWindow::rebuildBreadcrumb() {
         delete item->widget();
         delete item;
     }
-    auto addButton = [this, compact](const QString& text, const std::int64_t id, const bool current) {
+    auto addButton = [this, compact](const QString& text, const std::int64_t id, const bool current,
+                                   const QString& remote = QString()) {
         QPushButton* button = compact ? static_cast<QPushButton*>(new PathSegment(text, crumbHost_))
                                       : new QPushButton(text, crumbHost_);
         button->setFlat(true);
         button->setCursor(Qt::PointingHandCursor);
-        button->setAcceptDrops(true);
+        button->setAcceptDrops(!networkMode_);
         button->setProperty("mvpDropFolder", static_cast<qlonglong>(id));
         button->setProperty("crumbCurrent", current);
         button->setProperty("dropTarget", false);
@@ -7454,9 +7707,28 @@ void MainWindow::rebuildBreadcrumb() {
         if (compact) {
             button->setMaximumWidth(button->sizeHint().width());
         }
-        connect(button, &QPushButton::clicked, this, [this, id] { openFolder(id); });
+        connect(button, &QPushButton::clicked, this, [this, id, remote] {
+            if (remote.isNull()) openFolder(id);
+            else openNetworkFolder(remote);
+        });
         crumbLayout_->addWidget(button, compact && current ? 2 : 0);
     };
+    if (networkMode_) {
+        addButton(tr("Library"), 0, false);
+        QStringList labels{activeNetworkName_};
+        if (!activeNetworkPath_.isEmpty()) labels += activeNetworkPath_.split('/');
+        QString path = QStringLiteral("");
+        for (int i = 0; i < labels.size(); ++i) {
+            if (i) path += (path.isEmpty() ? QString() : QStringLiteral("/")) + labels[i];
+            if (compact && i > 0 && i < labels.size() - 2) continue;
+            auto* separator = new QLabel(QStringLiteral("›"), crumbHost_);
+            crumbLayout_->addWidget(separator);
+            addButton(labels[i], 0, i == labels.size() - 1, path);
+        }
+        crumbLayout_->addStretch(1);
+        layoutLibraryChrome();
+        return;
+    }
     std::vector<std::pair<std::int64_t, QString>> chain;
     std::int64_t id = currentFolderId_;
     for (int guard = 0; guard < 64 && id != 0; ++guard) {
@@ -7503,6 +7775,7 @@ void MainWindow::rebuildBreadcrumb() {
 }
 
 void MainWindow::beginNewFolder() {
+    if (networkMode_) return;
     if (!vault_ || !vault_->is_unlocked() || batchBusy_) {
         return;
     }
@@ -7665,6 +7938,7 @@ void MainWindow::beginRenameVideo(const std::int64_t video_id) {
 }
 
 void MainWindow::beginNewRecord() {
+    if (networkMode_) return;
     if (!vault_ || !vault_->is_unlocked()) {
         return;
     }
@@ -7818,7 +8092,7 @@ void MainWindow::beginMoveSelection(const std::int64_t moving_folder_id) {
 }
 
 bool MainWindow::chooseFolder(const QString& title, const std::vector<std::int64_t>& blocked,
-    std::int64_t* chosen) {
+    std::int64_t* chosen, const QString& action) {
     auto blockedHas = [&blocked](const std::int64_t id) {
         for (const auto id_value : blocked) {
             if (id_value == id) {
@@ -7850,6 +8124,11 @@ bool MainWindow::chooseFolder(const QString& title, const std::vector<std::int64
     InWindowSheet dialog(this);
     dialog.setTitle(title);
     auto* layout = dialog.body();
+    if (!action.isEmpty()) {
+        auto* hint = new QLabel(tr("Choose a destination in your local vault."));
+        hint->setWordWrap(true);
+        layout->addWidget(hint);
+    }
     auto* list = new QListWidget();
     if (!blockedHas(0)) {
         auto* root = new QListWidgetItem(QStringLiteral("Library"), list);
@@ -7881,7 +8160,7 @@ bool MainWindow::chooseFolder(const QString& title, const std::vector<std::int64
     list->setMinimumHeight(240);
     layout->addWidget(list);
     dialog.addButton(QStringLiteral("Cancel"), 0, false, QStringLiteral("x"));
-    dialog.addButton(QStringLiteral("Move"), 1, true, QStringLiteral("arrow-right"));
+    dialog.addButton(action.isEmpty() ? tr("Move") : action, 1, true, QStringLiteral("arrow-right"));
     connect(list, &QListWidget::itemDoubleClicked, &dialog, [&dialog] { dialog.finish(1); });
     if (dialog.run() != 1 || list->currentItem() == nullptr) {
         return false;
@@ -7928,6 +8207,10 @@ void MainWindow::activateCurrentItem() {
             openFolder(id);
         } else if (kind == kKindPhone) {
             openPeerBrowser();
+        } else if (kind == kKindNetwork) {
+            openNetworkById(item->data(0, kNetworkIdRole).toString());
+        } else if (kind == kKindRemoteFolder || kind == kKindRemoteFile) {
+            activateRemoteEntry(item->data(0, kRemotePathRole).toString(), kind == kKindRemoteFolder);
         } else if (id > 0) {
             beginPlayback(id);
         }
@@ -7949,6 +8232,10 @@ void MainWindow::activateCurrentItem() {
         openFolder(id);
     } else if (kind == kKindPhone) {
         openPeerBrowser();
+    } else if (kind == kKindNetwork) {
+        openNetworkById(item->data(kNetworkIdRole).toString());
+    } else if (kind == kKindRemoteFolder || kind == kKindRemoteFile) {
+        activateRemoteEntry(item->data(kRemotePathRole).toString(), kind == kKindRemoteFolder);
     } else if (id > 0) {
         beginPlayback(id);
     }
@@ -7957,10 +8244,10 @@ void MainWindow::activateCurrentItem() {
 namespace {
 
 int rowRank(const int kind) {
-    if (kind == 2 || kind == 3) {
+    if (kind == 2 || kind == kKindPhone || kind == kKindNetwork) {
         return 0;
     }
-    return kind == 1 ? 1 : 2;
+    return kind == 1 || kind == kKindRemoteFolder ? 1 : 2;
 }
 
 int compareArrival(const int key, const bool ascending, const qlonglong id, const QString& name,
@@ -8023,6 +8310,7 @@ int insertIndex(QListWidget* list, const int wantedRank, const int key, const bo
 
 void MainWindow::revealVideo(const qlonglong id, const QString& name, const qlonglong size,
     const qlonglong folderId, const qlonglong importedAt) {
+    if (networkMode_) return;
     if (id <= 0 || findListItemById(iconList_, id) != nullptr) {
         return;
     }
@@ -8048,6 +8336,7 @@ void MainWindow::revealVideo(const qlonglong id, const QString& name, const qlon
 }
 
 void MainWindow::revealFolder(const qlonglong id, const qlonglong parentId, const QString& name) {
+    if (networkMode_) return;
     if (id <= 0 || findListItemById(iconList_, -id) != nullptr) {
         return;
     }
@@ -8818,6 +9107,17 @@ void MainWindow::refreshGallery() {
         galleryListing_ = false;
         return;
     }
+    if (networkMode_) {
+        for (const auto& location : loadNetworkLocations()) {
+            if (location.id != activeNetworkId_) continue;
+            rebuildBreadcrumb();
+            rebuildFolderTree();
+            networkBrowser_->setLocation(location, activeNetworkPassword_, activeNetworkPath_);
+            renderNetworkGallery();
+            return;
+        }
+        leaveNetworkMode();
+    }
     auto listed = vault_->list_folders();
     if (!listed) {
         setError(galleryStatus_, vaultErrorText(listed.error()));
@@ -8913,6 +9213,17 @@ void MainWindow::refreshGallery() {
             if (searchText_.isEmpty() || phone.contains(searchText_, Qt::CaseInsensitive)) {
                 addLibraryEntry(iconList_, detailsTree_, 0, kKindPhone, phone,
                     QStringLiteral("Phone · shared with you"), phoneFolderPixmap());
+                ++folderCount;
+            }
+        }
+        // Shared roots are navigation targets. Keep the vault item id at zero
+        // and route by the saved location id, even when display names coincide.
+        if (openId == 0) {
+            const QPixmap cloud(QStringLiteral(":/arke/place-cloud.png"));
+            for (const auto& location : loadNetworkLocations()) {
+                if (!location.name.contains(searchText_, Qt::CaseInsensitive)) continue;
+                addLibraryEntry(iconList_, detailsTree_, 0, kKindNetwork, location.name,
+                    tr("Network"), cloud, location.id);
                 ++folderCount;
             }
         }
@@ -10233,6 +10544,7 @@ void MainWindow::showTemplateChooser(const QVector<QPair<QString, RecordEntry>>&
 }
 
 void MainWindow::beginNewNote() {
+    if (networkMode_) return;
     if (!vault_ || !vault_->is_unlocked() || batchBusy_ || contentStack_ == nullptr) {
         return;
     }
@@ -10688,6 +11000,7 @@ void MainWindow::lockVault() {
         delete page;
     }
     closeSync(); // A hidden-but-shared vault must not keep desktop sync running.
+    if (networkImportStop_) networkImportStop_->store(true);
     leaveNetworkMode();
     clearNetworkSessionPasswords();
     activeNetworkId_.clear();
