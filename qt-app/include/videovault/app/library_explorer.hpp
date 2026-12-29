@@ -92,6 +92,7 @@ class LibraryExplorer final : public QObject {
     QPushButton* parentFolder;
     QLineEdit* secondSearch;
     Id right = 0;
+    QVector<QShortcut*> libraryKeys;
     bool enabled = false;
     struct File { Id id; QString name; qint64 size; };
     QHash<Id, QVector<File>> splitRows;
@@ -205,6 +206,7 @@ class LibraryExplorer final : public QObject {
         w.explorerCaption_ = host;
         host->setObjectName(QStringLiteral("explorerCaption"));
         host->setFixedHeight(44);
+        host->setAcceptDrops(true);
         auto* row = new QHBoxLayout(host);
         row->setContentsMargins(0, 0, 0, 0);
         row->setSpacing(0);
@@ -319,7 +321,7 @@ class LibraryExplorer final : public QObject {
         }
     }
 
-    void makeQuickLinks(QHBoxLayout* top, QToolButton* sync, QPushButton* lock) {
+    void makeQuickLinks(QHBoxLayout* top, QPushButton* lock) {
         quick = new QWidget(w.folderPane_);
         quick->setObjectName(QStringLiteral("vaultShortcuts"));
         auto* panel = static_cast<QVBoxLayout*>(w.folderPane_->layout());
@@ -338,6 +340,7 @@ class LibraryExplorer final : public QObject {
             w.openFolder(0);
         });
         auto* addFiles = new QToolButton(quick);
+        addFiles->setObjectName(QStringLiteral("libraryImport"));
         auto* note = new QToolButton(quick);
         auto* record = new QToolButton(quick);
         auto place = [](QToolButton* b, const QString& text, const QString& icon, const QString& hint) {
@@ -354,25 +357,42 @@ class LibraryExplorer final : public QObject {
                 "QToolButton:focus { border-color:palette(highlight); }"
                 "QToolButton[sharing=\"true\"] { background:rgba(41,174,113,38); border-color:rgba(41,174,113,130); }"));
         };
-        place(addFiles, "Import", "download", "Import files into this folder");
+        place(addFiles, "Import", "download", "Import files, a folder, or a package");
         place(note, "Note", "documents", "Create a note");
         place(record, "Record", "user", "Create a record");
-        place(sync, "Sync", "cloud", sync->toolTip());
         place(w.shareButton_, "Connect", "phone", w.shareButton_->toolTip());
         place(w.pluginMusicButton_, "Music", "music", w.pluginMusicButton_->toolTip());
-        connect(addFiles, &QToolButton::clicked, this, [this] { if (w.importButton_->isEnabled()) w.beginImport(); });
+        connect(addFiles, &QToolButton::clicked, this, [this, addFiles] {
+            if (!w.importButton_->isEnabled()) return;
+            QMenu menu(addFiles);
+            menu.setObjectName(QStringLiteral("importMenu"));
+            QAction* files = menu.addAction(icons::lucide(QStringLiteral("arke/open")),
+                tr("Import file(s)"));
+            QAction* folder = menu.addAction(icons::lucide(QStringLiteral("arke/folder")),
+                tr("Import folder"));
+            QAction* package = menu.addAction(icons::lucide(QStringLiteral("arke/update")),
+                tr("Import package"));
+            QAction* chosen = menu.exec(addFiles->mapToGlobal(QPoint(0, addFiles->height())));
+            if (chosen == files) w.beginImport();
+            else if (chosen == folder) w.beginImportFolder();
+            else if (chosen == package) w.beginImportPackage();
+        });
         connect(note, &QToolButton::clicked, &w, &MainWindow::beginNewNote);
         connect(record, &QToolButton::clicked, &w, &MainWindow::beginNewRecord);
-        for (auto* b : {lock, w.settingsButton_, w.updateButton_, w.extensionToolsButton_}) {
+        for (auto* b : {lock, w.settingsButton_}) {
             b->setIconSize(QSize(17,17));
             b->setStyleSheet(home->styleSheet());
             b->setFixedSize(30,30);
             b->setAccessibleName(b->toolTip());
             b->setFocusPolicy(Qt::StrongFocus);
         }
+        for (auto* b : {w.updateButton_, w.extensionToolsButton_}) {
+            b->setAccessibleName(b->toolTip());
+            b->setFocusPolicy(Qt::StrongFocus);
+        }
         // Move the same controls between layouts, preserving their connections,
         // sharing indicator, disabled states and conditional visibility.
-        const QList<QToolButton*> tiles{addFiles, note, record, w.pluginMusicButton_, sync, w.shareButton_};
+        const QList<QToolButton*> tiles{addFiles, note, record, w.pluginMusicButton_, w.shareButton_};
         placeCommands = [=](bool sidebar, bool narrow) {
             const int mode = !sidebar ? 0 : narrow ? 1 : 2;
             if (commandMode == mode) return;
@@ -384,23 +404,56 @@ class LibraryExplorer final : public QObject {
             home->setText(narrow ? QString() : tr("Home"));
             home->setFixedWidth(narrow ? 32 : 126);
             home->setStyleSheet(QStringLiteral(
+                "QPushButton[remote=true] { font-weight:400; }"
                 "QPushButton { background: transparent; padding: 0 6px; border: 0; border-radius:6px;"
                 " min-height:28px; text-align:left; color:palette(text); font:600 13px 'Segoe UI'; }"
                 "QPushButton:hover { background:rgba(140,140,150,32); }"
                 "QPushButton:focus { border:1px solid palette(highlight); }"));
+            const bool tile = sidebar && !narrow;
             if (sidebar) {
                 grid->addWidget(home, 0, 0, 1, narrow ? 1 : 4, Qt::AlignLeft);
                 grid->addWidget(w.settingsButton_, narrow ? 1 : 0, narrow ? 0 : 4, Qt::AlignCenter);
                 grid->addWidget(lock, narrow ? 2 : 0, narrow ? 0 : 5, Qt::AlignCenter);
-                grid->addWidget(w.updateButton_, narrow ? 6 : 3, 0, 1, narrow ? 1 : 3, Qt::AlignCenter);
-                grid->addWidget(w.extensionToolsButton_, narrow ? 7 : 3, narrow ? 0 : 3, 1, narrow ? 1 : 3, Qt::AlignCenter);
+                // Update and Tools live in the same tile grid as the other
+                // destinations: same cells, same centres, same 65x49 surface.
+                const auto placeUtility = [&](QToolButton* b, const QString& label,
+                                              const int slot) {
+                    b->setText(tile ? label : QString());
+                    b->setToolButtonStyle(tile ? Qt::ToolButtonTextUnderIcon : Qt::ToolButtonIconOnly);
+                    b->setIconSize(tile ? QSize(22, 22) : QSize(18, 18));
+                    b->setFixedSize(tile ? QSize(65, 49) : QSize(32, 32));
+                    b->setStyleSheet(tile
+                        ? QStringLiteral(
+                            "QToolButton { font: 12px 'Segoe UI'; color:palette(text); background:transparent;"
+                            " padding:1px; border: 1px solid transparent; border-radius:6px; }"
+                            "QToolButton:hover { background:rgba(135,135,145,32); }"
+                            "QToolButton:focus { border-color:palette(highlight); }")
+                        : QStringLiteral(
+                            "QToolButton { background:transparent; border:none; border-radius:16px; padding:0; }"
+                            "QToolButton:hover { background:rgba(135,135,145,32); }"
+                            "QToolButton:focus { border:1px solid palette(highlight); }"));
+                    b->setAccessibleName(tile ? label : b->toolTip());
+                    if (tile) grid->addWidget(b, 1 + slot / 3, 2 * (slot % 3), 1, 2, Qt::AlignCenter);
+                    else grid->addWidget(b, narrow ? (slot == 6 ? 5 : 6) : 0, 0, Qt::AlignCenter);
+                };
+                placeUtility(w.updateButton_, QStringLiteral("Update"), 6);
+                placeUtility(w.extensionToolsButton_, QStringLiteral("Tools"), 7);
             } else {
                 top->addWidget(w.updateButton_);
                 top->addWidget(w.extensionToolsButton_);
+                for (auto* b : {w.updateButton_, w.extensionToolsButton_}) {
+                    b->setText({});
+                    b->setToolButtonStyle(Qt::ToolButtonIconOnly);
+                    b->setIconSize(QSize(17, 17));
+                    b->setFixedSize(30, 30);
+                    b->setStyleSheet(QStringLiteral(
+                        "QToolButton { background: transparent; border: none; border-radius: 15px; padding: 0; }"
+                        "QToolButton:hover { background: rgba(255, 255, 255, 28); }"));
+                    b->setAccessibleName(b->toolTip());
+                }
             }
             for (int i = 0; i < tiles.size(); ++i) {
                 auto* b = tiles[i];
-                const bool tile = sidebar && !narrow;
                 b->setToolButtonStyle(tile ? Qt::ToolButtonTextUnderIcon : Qt::ToolButtonIconOnly);
                 b->setIconSize(tile ? QSize(22,22) : QSize(18,18));
                 b->setFixedSize(tile ? QSize(65,49) : QSize(32,32));
@@ -471,7 +524,6 @@ class LibraryExplorer final : public QObject {
             {tr("Details"), w.viewModeGroup_->button(0)}, {tr("Icons"), w.viewModeGroup_->button(1)},
             {tr("List"), w.viewModeGroup_->button(2)}, {tr("Music"), w.pluginMusicButton_},
             {tr("Connect a phone"), w.shareButton_}, {tr("Settings"), w.settingsButton_},
-            {tr("Sync"), page->findChild<QToolButton*>(QStringLiteral("syncSection"))},
             {tr("Lock this PC"), page->findChild<QPushButton*>(QStringLiteral("libraryLock"))}
         };
         auto add = [results](const QString& label, const QIcon& icon, Choice kind, qlonglong id) {
@@ -582,10 +634,12 @@ class LibraryExplorer final : public QObject {
 
     void makeTabs() {
         navigation = new QWidget(w.libraryTop_);
+        navigation->setAcceptDrops(true);
         auto* row = new QHBoxLayout(navigation);
         row->setContentsMargins(0,0,0,0);
         row->setSpacing(2);
         tabs = new TitleTabs(navigation);
+        tabs->setAcceptDrops(true);
         tabs->setObjectName(QStringLiteral("libraryTabs"));
         tabs->setAccessibleName(tr("Open tabs"));
         tabs->setDocumentMode(true);
@@ -655,6 +709,7 @@ class LibraryExplorer final : public QObject {
     template<class Fn>
     void key(const QString& sequence, Fn fn) {
         auto* shortcut = new QShortcut(QKeySequence(sequence), page);
+        libraryKeys.append(shortcut);
         shortcut->setContext(Qt::WidgetWithChildrenShortcut);
         connect(shortcut, &QShortcut::activated, this, [this, fn] {
             if (enabled && !w.pluginFolder_ && page->isVisible()) fn();
@@ -662,8 +717,18 @@ class LibraryExplorer final : public QObject {
     }
 
 public:
+    void setRemoteMode(bool remote) {
+        for (auto* shortcut : libraryKeys) shortcut->setEnabled(!remote);
+        if (auto* home = w.folderPane_->findChild<QPushButton*>(QStringLiteral("libraryHome"))) {
+            home->setProperty("remote", remote);
+            home->style()->unpolish(home);
+            home->style()->polish(home);
+            if (remote) home->clearFocus();
+        }
+    }
+
     LibraryExplorer(MainWindow& owner, QWidget* parent, QWidget* side, const QIcon& folder,
-                    QLabel* title, QWidget* modes, QLabel* mark, QToolButton* syncButton, QPushButton* lock)
+                    QLabel* title, QWidget* modes, QLabel* mark, QPushButton* lock)
         : QObject(parent), w(owner), page(parent), preview(side), folderIcon(folder) {
         auto* bar = w.libraryTop_;
         auto* layout = static_cast<QVBoxLayout*>(bar->layout());
@@ -692,7 +757,7 @@ public:
             b->setCheckable(true);
             filter->addWidget(b);
         }
-        makeQuickLinks(top, syncButton, lock);
+        makeQuickLinks(top, lock);
         makeSplit();
         connect(back, &QPushButton::clicked, this, [this] { step(true); });
         connect(forward, &QPushButton::clicked, this, [this] { step(false); });
@@ -813,6 +878,11 @@ public:
             w.searchEdit_->setMinimumWidth(on ? 110 : 160);
             w.searchEdit_->setMaximumWidth(on ? 430 : QWIDGETSIZE_MAX);
             resizeTitleSearch();
+            // Leave enough text space for "Extra large" beside the drop-down arrow.
+            w.tileSizeCombo_->setMaximumWidth(128);
+            w.tileSizeCombo_->setStyleSheet(on ? QStringLiteral(
+                "QComboBox { padding: 0 24px 0 8px; font: 13px 'Segoe UI'; }"
+                "QComboBox::drop-down { width: 22px; }") : QString());
             w.tagFilterButton_->setMinimumWidth(on ? 105 : 150);
             w.tagFilterButton_->setMaximumWidth(on ? 138 : QWIDGETSIZE_MAX);
             modes->setStyleSheet(on ? QStringLiteral("QWidget#viewModes { background: transparent; border: none; }") : oldModes);
@@ -847,7 +917,7 @@ public:
             header->moveSection(header->visualIndex(6), on ? 1 : 6);
             header->moveSection(header->visualIndex(5), on ? 3 : 5);
             header->setStretchLastSection(!on);
-            if (!on) for (int i = 1; i < 7; ++i) w.detailsTree_->showColumn(i);
+            w.applyGalleryColumnPreferences();
             applyColors();
             w.updateSortButton();
             w.rebuildBreadcrumb();
@@ -862,6 +932,23 @@ public:
     }
 
     bool isEnabled() const { return enabled; }
+    QTabBar* tabBar() const { return tabs; }
+    // Drop/middle-click target: open a folder in a fresh tab without touching
+    // the current tab's back/forward history.
+    void openInNewTab(Id id) {
+        if (w.pluginFolder_ || !exists(id)) return;
+        saveTab();
+        Tab next;
+        next.folder = id;
+        next.view = locations[active].view;
+        locations.append(next);
+        tabs->addTab(folderIcon, name(id));
+        tabs->setCurrentIndex(tabs->count() - 1);
+    }
+    void refreshColumns() {
+        lastWidth = -1;
+        w.layoutLibraryChrome();
+    }
 
     void applyColors() {
         if (searchIcon) {
@@ -879,7 +966,8 @@ public:
             "QTreeWidget::item { padding: 3px 6px; min-height: 27px; }"
             "QTreeWidget::item:hover { background: rgba(140,140,150,30); }"
             "QTreeWidget::item:selected { background: rgba(38, 114, 200, 90); color: palette(text); }"
-            "QHeaderView, QHeaderView::section { color: palette(text); background: palette(button);"
+            "QHeaderView { background: palette(button); border:none; padding:0; }"
+            "QHeaderView::section { color: palette(text); background: palette(button);"
             " border: none; font: 12px 'Segoe UI'; padding: 7px; }");
         files->setStyleSheet(style);
         w.detailsTree_->setStyleSheet(enabled ? style : QString());
@@ -1007,7 +1095,8 @@ public:
             int rest = space - 38;
             for (int i : {1, 6, 5, 2, 3, 4}) {
                 const int needed = i == 6 ? 168 : i == 1 ? 80 : i == 5 ? 66 : 96;
-                const bool fits = rest >= minName + needed;
+                const bool userHidden = (w.hiddenGalleryColumns_ & (1 << i)) != 0;
+                const bool fits = !userHidden && rest >= minName + needed;
                 w.detailsTree_->setColumnHidden(i, !fits);
                 if (fits) {
                     w.detailsTree_->setColumnWidth(i, needed);

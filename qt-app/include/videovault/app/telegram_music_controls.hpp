@@ -30,14 +30,14 @@ struct BarGeometry {
     QRect previous, play, next, name, time, volume, order, repeat, speed, close, seek;
 };
 inline BarGeometry geometry(int width, bool skip, bool controls, int timeWidth,
-                            int textHeight, int ascent) {
+                            int textHeight, int ascent, int trailing = 0) {
     BarGeometry g;
     int x = 9;
     if (skip) { g.previous = {x, 0, 24, 30}; x += 25; }
     g.play = {x, 0, 24, 30}; x += 24;
     if (skip) { ++x; g.next = {x, 0, 24, 30}; x += 24; }
     x += 8;
-    int right = width;
+    int right = width - trailing;
     g.close = {right - 39, 0, 39, 30}; right -= 39;
     if (controls) {
         g.speed = {right - 30, 0, 30, 30}; right -= 30;

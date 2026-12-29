@@ -363,7 +363,7 @@ void row(QVBoxLayout* group, const QString& title, const QString& detail, QWidge
     if (group->count()) {
         auto* line = new QFrame;
         line->setFixedHeight(1);
-        line->setStyleSheet(QStringLiteral("background: rgba(255, 255, 255, 28);"));
+        line->setStyleSheet(QStringLiteral("background: rgba(140, 140, 150, 60);"));
         group->addWidget(line);
     }
     auto* widget = new QWidget;
@@ -391,7 +391,7 @@ QPushButton* action(const QString& title, const QString& name, QWidget* parent) 
     auto* button = new QPushButton(title, parent);
     button->setObjectName(name);
     button->setProperty("settingsAction", true);
-    button->setMinimumHeight(44);
+    button->setMinimumHeight(34);
     button->setCursor(Qt::PointingHandCursor);
     return button;
 }
@@ -404,15 +404,17 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
     // Keep local styling palette-based; refresh Qt 5's cached brushes on palette changes.
     setStyleSheet(QStringLiteral(
         "QWidget#settingsPage { background: palette(window); color: palette(window-text); }"
-        "QFrame#settingsCard { background: palette(base); border: 1px solid rgba(255, 255, 255, 24); border-radius: 9px; }"
+        "QFrame#settingsCard { background: palette(base); border: 1px solid rgba(140, 140, 150, 55); border-radius: 9px; }"
         "QLabel { background: transparent; }"
         "QLabel[secondary=\"true\"] { font-size: 13px; }"
-        "QPushButton[settingsAction=\"true\"] { color: #8ec8ff; background: transparent; border: none; border-radius: 8px; padding: 0 12px; font-weight: 600; }"
+        "QPushButton[settingsAction=\"true\"] { color: palette(text); background: palette(button); border: 1px solid palette(midlight); border-radius: 8px; padding: 0 14px; min-height: 34px; font-weight: 600; }"
         "QPushButton[settingsAction=\"true\"]:hover { background: palette(alternate-base); }"
-        "QPushButton[settingsAction=\"true\"]:focus { border: 1px solid palette(highlight); }"
-        "QPushButton[settingsAction=\"true\"]:disabled { color: palette(mid); }"
+        "QPushButton[settingsAction=\"true\"]:pressed { background: palette(mid); }"
+        "QPushButton[settingsAction=\"true\"]:focus { border-color: palette(highlight); }"
+        "QPushButton[settingsAction=\"true\"]:disabled { color: palette(placeholder-text); background: palette(button); border-color: palette(mid); }"
         "QLineEdit, QComboBox { color: palette(text); background: palette(base); border: 1px solid palette(midlight); border-radius: 8px; padding: 6px 10px; min-height: 30px; }"
         "QComboBox { padding-right: 30px; }"
+        "QPushButton[settingsAction=\"true\"]:disabled { color: palette(placeholder-text); border-color: palette(midlight); }"
         "QLineEdit:focus, QComboBox:focus { border-color: palette(highlight); }"
         "QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: center right; width: 26px; border: none; background: transparent; }"
         "QComboBox::down-arrow { image: url(:/icons/chevron_down.png); width: 12px; height: 12px; }"
@@ -421,6 +423,10 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
         "QListWidget { background: palette(base); color: palette(text); border: none; }"
         "QListWidget::item { min-height: 46px; border-bottom: 1px solid palette(midlight); }"
         "QListWidget::item:selected { background: palette(highlight); color: palette(highlighted-text); }"
+        "QListWidget#tagList, QListWidget#proxyList { background: palette(base); border: 1px solid palette(midlight); border-radius: 8px; padding: 2px; }"
+        "QListWidget#tagList::item, QListWidget#proxyList::item { padding: 0 10px; border-radius: 6px; border-bottom: none; }"
+        "QListWidget#tagList::item:hover, QListWidget#proxyList::item:hover { background: palette(alternate-base); }"
+        "QListWidget#tagList::item:selected, QListWidget#proxyList::item:selected { background: palette(highlight); color: palette(highlighted-text); }"
         "QListWidget#settingsNavigation { background: transparent; border: none; padding: 2px; }"
         "QListWidget#settingsNavigation::item { min-height: 38px; padding: 0 9px; border-radius: 6px; border: none; color: palette(window-text); }"
         "QListWidget#settingsNavigation::item:selected { background: rgba(38, 114, 200, 90); color: palette(window-text); }"
@@ -733,6 +739,49 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
         emit appearanceChanged();
     });
 
+    auto* musicCard = card(appearance);
+    groupHeading(musicCard, QStringLiteral("Music player"));
+    musicCard->addWidget(textLabel(QStringLiteral(
+        "Style and transparency of the library music bar and its floating card."), this, true));
+    auto* musicStyle = new QComboBox(this);
+    musicStyle->setObjectName(QStringLiteral("musicStyle"));
+    musicStyle->setAccessibleName(QStringLiteral("Music player style"));
+    musicStyle->addItem(QStringLiteral("Bar"), 0);
+    musicStyle->addItem(QStringLiteral("Collapsible thumbnail"), 1);
+    const int savedMusicStyle = QSettings().value(QStringLiteral("player/displayStyle"), 0).toInt();
+    const int musicStyleIndex = musicStyle->findData(savedMusicStyle);
+    musicStyle->setCurrentIndex(musicStyleIndex < 0 ? 0 : musicStyleIndex);
+    row(musicCard, QStringLiteral("Player style"),
+        QStringLiteral("Collapsible shows a thumbnail with three transport buttons and an expand button."),
+        musicStyle);
+    connect(musicStyle, qOverload<int>(&QComboBox::currentIndexChanged), this,
+        [this, musicStyle](int) {
+            QSettings().setValue(QStringLiteral("player/displayStyle"), musicStyle->currentData().toInt());
+            emit musicPlayerChanged();
+        });
+    auto* musicOpacityRow = new QHBoxLayout;
+    auto* musicSlider = new QSlider(Qt::Horizontal, this);
+    musicSlider->setObjectName(QStringLiteral("musicTransparency"));
+    musicSlider->setAccessibleName(QStringLiteral("Music player transparency"));
+    musicSlider->setProperty("settingsSearchTerm", QStringLiteral("Music player transparency or opacity"));
+    musicSlider->setRange(0, 80);
+    musicSlider->setPageStep(10);
+    musicSlider->setValue(qBound(0, QSettings().value(QStringLiteral("player/transparency"), 0).toInt(), 80));
+    auto* musicReset = action(QStringLiteral("Reset"), QStringLiteral("resetMusicTransparency"), this);
+    musicReset->setToolTip(QStringLiteral("Restore the opaque player background"));
+    musicOpacityRow->addWidget(new QLabel(QStringLiteral("Solid"), this));
+    musicOpacityRow->addWidget(musicSlider, 1);
+    musicOpacityRow->addWidget(new QLabel(QStringLiteral("Clear"), this));
+    musicOpacityRow->addWidget(musicReset);
+    musicCard->addLayout(musicOpacityRow);
+    musicReset->setEnabled(musicSlider->value() != 0);
+    connect(musicReset, &QPushButton::clicked, musicSlider, [musicSlider] { musicSlider->setValue(0); });
+    connect(musicSlider, &QSlider::valueChanged, this, [this, musicReset](int value) {
+        QSettings().setValue(QStringLiteral("player/transparency"), value);
+        musicReset->setEnabled(value != 0);
+        emit musicPlayerChanged();
+    });
+
     auto* plugins = section(QStringLiteral("extensions"), QStringLiteral("Extensions"),
         QStringLiteral("Local sandboxed tools and permission-controlled providers."));
     if (!pluginHost) pluginHost = new PluginHost({}, this);
@@ -801,12 +850,20 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
     tagList_->setMaximumHeight(240); tagList_->setSelectionMode(QAbstractItemView::SingleSelection);
     tagList_->setEditTriggers(QAbstractItemView::DoubleClicked | QAbstractItemView::EditKeyPressed);
     tags->addWidget(tagList_);
+    tagEmpty_ = textLabel(QStringLiteral("No tags yet. Add one below to organize your library."), this, true);
+    tagEmpty_->setObjectName(QStringLiteral("tagEmptyState"));
+    tagEmpty_->setAlignment(Qt::AlignCenter);
+    tagEmpty_->setMinimumHeight(52);
+    tags->addWidget(tagEmpty_);
     auto* tagActions = new QHBoxLayout;
+    tagActions->setContentsMargins(0, 4, 0, 0);
+    tagActions->setSpacing(8);
     newTagEdit_ = new QLineEdit(this); newTagEdit_->setObjectName(QStringLiteral("newTag"));
     newTagEdit_->setPlaceholderText(QStringLiteral("New tag")); newTagEdit_->setAccessibleName(QStringLiteral("New tag"));
     tagActions->addWidget(newTagEdit_, 1);
-    addTagButton_ = action(QStringLiteral("Add"), QStringLiteral("addTag"), this); tagActions->addWidget(addTagButton_); tags->addLayout(tagActions);
+    addTagButton_ = action(QStringLiteral("Add tag"), QStringLiteral("addTag"), this); tagActions->addWidget(addTagButton_); tags->addLayout(tagActions);
     auto* selectionActions = new QHBoxLayout;
+    selectionActions->setSpacing(8);
     renameTagButton_ = action(QStringLiteral("Rename"), QStringLiteral("renameTag"), this);
     removeTagButton_ = action(QStringLiteral("Delete tag"), QStringLiteral("removeTag"), this);
     selectionActions->addWidget(renameTagButton_); selectionActions->addWidget(removeTagButton_); selectionActions->addStretch(); tags->addLayout(selectionActions);
@@ -815,7 +872,7 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
     connect(renameTagButton_, &QPushButton::clicked, this, &SettingsDialog::renameSelectedTag);
     connect(removeTagButton_, &QPushButton::clicked, this, &SettingsDialog::removeSelectedTag);
     connect(tagList_, &QListWidget::itemSelectionChanged, this, [this] {
-        const bool selected = tagList_->currentItem() != nullptr;
+        const bool selected = !tagList_->selectedItems().isEmpty();
         renameTagButton_->setEnabled(selected); removeTagButton_->setEnabled(selected);
     });
     connect(tagList_, &QListWidget::itemChanged, this, [this](QListWidgetItem* item) {
@@ -862,6 +919,10 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
     row(proxyCard, QStringLiteral("Use proxy"), QStringLiteral("Applies to new sync, update, provider and audio requests."), useProxy);
     auto* proxyStatus = textLabel(proxyError, this, true); proxyStatus->setObjectName("proxyStatus");
     proxyCard->addWidget(proxyStatus);
+    auto* proxyEmpty = textLabel(QStringLiteral("No saved proxies. Add a proxy to configure a connection."), this, true);
+    proxyEmpty->setAlignment(Qt::AlignCenter);
+    proxyEmpty->setMinimumHeight(52);
+    proxyCard->addWidget(proxyEmpty);
     auto* proxyList = new QListWidget(this); proxyList->setObjectName("proxyList");
     proxyList->setAccessibleName("Saved proxies"); proxyList->setMinimumHeight(120); proxyList->setMaximumHeight(240);
     proxyList->setTextElideMode(Qt::ElideMiddle); proxyCard->addWidget(proxyList);
@@ -871,7 +932,10 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
     auto* deleteProxy = action("Delete", "deleteProxy", this);
     proxyActions->addWidget(addProxy); proxyActions->addWidget(editProxy); proxyActions->addWidget(deleteProxy);
     proxyCard->addLayout(proxyActions);
-    auto refreshProxies = [proxyState, proxyList, useProxy, editProxy, deleteProxy] {
+    auto refreshProxies = [proxyState, proxyList, proxyEmpty, proxyStatus, useProxy, editProxy, deleteProxy] {
+        proxyStatus->setVisible(!proxyStatus->text().isEmpty());
+        proxyEmpty->setVisible(proxyState->entries.isEmpty() && proxyStatus->text().isEmpty());
+        proxyList->setVisible(!proxyState->entries.isEmpty());
         QSignalBlocker blocker(proxyList); QSignalBlocker switchBlock(useProxy);
         proxyList->clear(); useProxy->setChecked(proxyState->enabled);
         for (const auto& entry : proxyState->entries) {
@@ -993,6 +1057,7 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
         proxyStatus->setText(error); refreshProxies();
     });
     proxies->addWidget(textLabel(QStringLiteral("Credentials are kept in your operating system’s protected credential store, not plaintext preferences. HTTP proxies and SOCKS5 authentication are not encrypted on the proxy hop; use a trusted local or secure-network proxy. Existing transfers finish on their original connection."), this, true));
+    proxies->addStretch();
     status_ = textLabel(QString(), this); status_->setObjectName(QStringLiteral("settingsStatus")); status_->hide();
     outer->addWidget(status_);
     // Build the sidebar from the explicit order above. Group headers are
@@ -1059,7 +1124,7 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
     connect(nav, &QListWidget::currentItemChanged, pages,
         [showPage, navCombo](QListWidgetItem* current, QListWidgetItem*) {
             showPage(current);
-            if (current == nullptr || navCombo->isHidden()) {
+            if (current == nullptr) {
                 return;
             }
             const QSignalBlocker block(navCombo);
@@ -1155,7 +1220,6 @@ void SettingsDialog::resizeEvent(QResizeEvent* event) {
     // One navigation control at a time: the sidebar needs 226px, which a narrow
     // window does not have, and hiding it must not lose the current section.
     const bool compact = width() < 760;
-    // Already in the matching mode: sidebar visible and wide, or hidden and narrow.
     if (navigationList_->isHidden() == compact) {
         return;
     }
@@ -1269,6 +1333,11 @@ void SettingsDialog::reloadTags() {
     }
     // A tag list is as tall as its tags: two tags used to sit under ~150px of
     // empty panel, which read as a broken table rather than a settings list.
+    const bool empty = tagList_->count() == 0 && tags.value().empty();
+    tagList_->setVisible(!empty);
+    if (tagEmpty_ != nullptr) {
+        tagEmpty_->setVisible(empty);
+    }
     tagList_->setFixedHeight(std::min(240, std::max(52, tagList_->count() * 48 + 4)));
 }
 void SettingsDialog::renameSelectedTag() {

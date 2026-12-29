@@ -251,20 +251,27 @@ void TagFilterButton::showPopup() {
             QLabel { color: palette(text); background: transparent; border: none; }
             QLabel#tagHeading { font-weight: 600; }
             QLabel#tagEmptyState { color: palette(placeholder-text); }
-            QLineEdit#tagSearch {
+            QLineEdit#tagSearch, QLineEdit#tagAddEdit {
                 color: palette(text); background: palette(alternate-base);
                 border: 1px solid palette(midlight);
                 border-radius: 7px; min-height: 30px; padding: 0 10px;
                 selection-background-color: palette(highlight);
                 selection-color: palette(highlighted-text);
             }
-            QLineEdit#tagSearch:focus { border-color: palette(highlight); }
+            QLineEdit#tagSearch:focus, QLineEdit#tagAddEdit:focus { border-color: palette(highlight); }
+            QPushButton#addTagFromFilter {
+                color: palette(highlight); background: transparent; border: none;
+                border-radius: 6px; min-height: 30px; padding: 0 8px; font-weight: 600;
+            }
+            QPushButton#addTagFromFilter:hover, QPushButton#addTagFromFilter:focus {
+                background: palette(alternate-base);
+            }
             QPushButton#clearTagFilter {
                 color: palette(highlight); background: transparent; border: none;
                 border-radius: 6px; min-height: 28px; padding: 0 6px;
             }
             QPushButton#clearTagFilter:hover, QPushButton#clearTagFilter:focus { background: palette(alternate-base); }
-            QPushButton#clearTagFilter:disabled { color: palette(mid); }
+            QPushButton#clearTagFilter:disabled, QPushButton#addTagFromFilter:disabled { color: palette(mid); }
             QListWidget#tagList { background: transparent; color: palette(text); border: none; outline: none; }
             QScrollBar:vertical { background: transparent; width: 8px; }
             QScrollBar::handle:vertical { background: palette(mid); border-radius: 4px; min-height: 24px; }
@@ -286,6 +293,7 @@ void TagFilterButton::showPopup() {
         clear_->setCursor(Qt::PointingHandCursor);
         clear_->installEventFilter(this);
         header->addWidget(clear_);
+        layout->addLayout(header);
 
         search_ = new QLineEdit(popup_);
         search_->setObjectName(QStringLiteral("tagSearch"));
@@ -316,11 +324,48 @@ void TagFilterButton::showPopup() {
         divider->setFixedHeight(1);
         divider->setStyleSheet(QStringLiteral("background: rgba(128, 128, 128, 45);"));
         layout->addWidget(divider);
-        layout->addLayout(header);
+        auto* addRow = new QHBoxLayout;
+        addRow->setSpacing(4);
+        addEdit_ = new QLineEdit(popup_);
+        addEdit_->setObjectName(QStringLiteral("tagAddEdit"));
+        addEdit_->setPlaceholderText(tr("Add a tag\u2026"));
+        addEdit_->setAccessibleName(tr("Add a tag"));
+        addEdit_->installEventFilter(this);
+        addRow->addWidget(addEdit_, 1);
+        addButton_ = new QPushButton(tr("Add tag"), popup_);
+        addButton_->setObjectName(QStringLiteral("addTagFromFilter"));
+        addButton_->setAccessibleName(tr("Add tag"));
+        addButton_->setCursor(Qt::PointingHandCursor);
+        addButton_->installEventFilter(this);
+        addButton_->setEnabled(false);
+        connect(addEdit_, &QLineEdit::textChanged, this, [this](const QString& text) {
+            addButton_->setEnabled(!text.trimmed().isEmpty());
+        });
+        addRow->addWidget(addButton_);
+        layout->addLayout(addRow);
         QWidget::setTabOrder(search_, list_);
         QWidget::setTabOrder(list_, clear_);
+        QWidget::setTabOrder(clear_, addEdit_);
+        QWidget::setTabOrder(addEdit_, addButton_);
         connect(search_, &QLineEdit::textChanged, this, &TagFilterButton::filterRows);
         connect(clear_, &QPushButton::clicked, this, [this] { setSelectedTags({}); });
+        const auto submitNewTag = [this] {
+            const QString name = addEdit_ != nullptr ? addEdit_->text().trimmed() : QString();
+            if (name.isEmpty()) return;
+            emit addTagRequested(name);
+            addEdit_->clear();
+            // The vault refreshes the available tags synchronously on success.
+            // A previous search should not hide the newly created tag.
+            if (std::any_of(tags_.cbegin(), tags_.cend(), [&](const TagFilterOption& tag) {
+                    return tag.name.compare(name, Qt::CaseInsensitive) == 0;
+                })) {
+                search_->clear();
+                positionPopup();
+                addEdit_->setFocus(Qt::OtherFocusReason);
+            }
+        };
+        connect(addEdit_, &QLineEdit::returnPressed, this, submitNewTag);
+        connect(addButton_, &QPushButton::clicked, this, submitNewTag);
         connect(list_, &QListWidget::itemChanged, this, [this](QListWidgetItem*) {
             QStringList checked;
             for (int i = 0; i < list_->count(); ++i)
@@ -334,6 +379,7 @@ void TagFilterButton::showPopup() {
         refreshSelection(selected_);
     }
     search_->clear();
+    if (addEdit_ != nullptr) addEdit_->clear();
     filterRows();
     positionPopup();
     popup_->show();
@@ -391,7 +437,7 @@ void TagFilterButton::positionPopup() {
     if (!screen) return;
     const QRect available = screen->availableGeometry().adjusted(4, 4, -4, -4);
     const int width = std::min(available.width(), std::max(244, std::min(this->width(), 360)));
-    const int height = std::min(available.height(), 92 + std::clamp(static_cast<int>(tags_.size()), 2, 8) * TagRowHeight);
+    const int height = std::min(available.height(), 132 + std::clamp(static_cast<int>(tags_.size()), 2, 8) * TagRowHeight);
     // Polish and activate before clamping: fonts and styles can enlarge the popup.
     popup_->ensurePolished();
     popup_->layout()->activate();

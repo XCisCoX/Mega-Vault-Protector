@@ -39,6 +39,9 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QComboBox>
+#include <QPlainTextEdit>
+#include <QTextEdit>
+#include <QAbstractSpinBox>
 #include <QMouseEvent>
 #include <QWindow>
 #include <QPainter>
@@ -226,6 +229,8 @@ enum class Glyph {
     Reverse,
     Shuffle,
     Close,
+    Collapse,
+    Expand,
 };
 
 class GlyphButton final : public QAbstractButton {
@@ -340,6 +345,20 @@ private:
     }
 
     void paintGlyph(QPainter& painter, const QRect& box) const {
+        if (glyph_ == Glyph::Collapse || glyph_ == Glyph::Expand) {
+            const QPointF c = QRectF(box).center();
+            const qreal dir = glyph_ == Glyph::Collapse ? 1.0 : -1.0;
+            QPainterPath chevron;
+            chevron.moveTo(c.x() - 5.0, c.y() - 2.0 * dir);
+            chevron.lineTo(c.x(), c.y() + 3.0 * dir);
+            chevron.lineTo(c.x() + 5.0, c.y() - 2.0 * dir);
+            painter.save();
+            painter.setBrush(Qt::NoBrush);
+            painter.setPen(QPen(ink(), 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            painter.drawPath(chevron);
+            painter.restore();
+            return;
+        }
         // Real Telegram artwork, not approximate hand-painted arrows/speakers.
         const char* asset = nullptr;
         switch (glyph_) {
@@ -353,6 +372,7 @@ private:
         case Glyph::Reverse: asset = "player_order"; break;
         case Glyph::Shuffle: asset = "player_shuffle"; break;
         case Glyph::Close: asset = "panel_close"; break;
+        case Glyph::Collapse: case Glyph::Expand: break;
         case Glyph::Play: case Glyph::Pause: {
             painter.save();
             painter.translate(box.topLeft());
@@ -1038,6 +1058,11 @@ public:
         }
     }
 
+    void setTransparency(const int value) {
+        transparency_ = std::clamp(value, 0, 80);
+        update();
+    }
+
     void setTimeline(const int value) {
         if (timelineScrub_ || timeline_ == nullptr || timeline_->value() == value) {
             return;
@@ -1086,8 +1111,12 @@ protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing, true);
-        painter.setPen(QPen(playerHairline()));
-        painter.setBrush(playerCard());
+        QColor fill = playerCard();
+        fill.setAlpha(std::max(51, 255 - transparency_ * 255 / 100));
+        QColor hairline = playerHairline();
+        hairline.setAlpha(std::max(24, hairline.alpha() * fill.alpha() / 255));
+        painter.setPen(QPen(hairline));
+        painter.setBrush(fill);
         painter.drawRoundedRect(rect().adjusted(1, 1, -2, -2), 16, 16);
     }
     void resizeEvent(QResizeEvent* event) override {
@@ -1145,6 +1174,7 @@ private:
     bool timelineScrub_{false};
     bool dragging_{false};
     QPoint dragOffset_{};
+    int transparency_{0};
 };
 
 struct MusicWindow::SystemMediaSession {
@@ -1439,6 +1469,10 @@ MusicWindow::MusicWindow(QWidget* parent)
     repeatButton_->setObjectName(QStringLiteral("musicRepeat"));
     speedButton_->setObjectName(QStringLiteral("musicSpeed"));
     closeButton_->setObjectName(QStringLiteral("musicClose"));
+    collapseButton_ = new GlyphButton(Glyph::Collapse, this);
+    collapseButton_->setObjectName(QStringLiteral("musicCollapse"));
+    collapseButton_->setToolTip(QStringLiteral("Collapse to thumbnail"));
+    collapseButton_->setAccessibleName(collapseButton_->toolTip());
     playButton_->setActive(true);
     volumeButton_->setActive(true);
     previousButton_->setToolTip(QStringLiteral("Previous"));
@@ -1449,7 +1483,7 @@ MusicWindow::MusicWindow(QWidget* parent)
     repeatButton_->setToolTip(QStringLiteral("Repeat"));
     speedButton_->setToolTip(QStringLiteral("Playback speed"));
     closeButton_->setToolTip(QStringLiteral("Close"));
-    for (auto* button : {previousButton_, playButton_, nextButton_, volumeButton_, orderButton_, repeatButton_, speedButton_, closeButton_})
+    for (auto* button : {previousButton_, playButton_, nextButton_, volumeButton_, orderButton_, repeatButton_, speedButton_, closeButton_, collapseButton_})
         button->setAccessibleName(button->toolTip());
 
     nameLabel_ = new QLabel(this);
@@ -1481,11 +1515,12 @@ MusicWindow::MusicWindow(QWidget* parent)
     nextButton_->entered = [this] { showOnly(nullptr, nullptr, false); };
     playButton_->entered = [this] { showOnly(nullptr, nullptr, false); };
     closeButton_->entered = [this] { showOnly(nullptr, nullptr, false); };
+    collapseButton_->entered = [this] { showOnly(nullptr, nullptr, false); };
     repeatButton_->entered = [this] { showOnly(nullptr, nullptr, false); };
     volumeButton_->entered = [this] { showOnly(volumeMenu_, volumeButton_, true); };
     orderButton_->entered = [this] { showOnly(orderMenu_, orderButton_, true); };
     speedButton_->entered = [this] { showOnly(speedMenu_, speedButton_, true); };
-    for (auto* button : {previousButton_, playButton_, nextButton_, volumeButton_, orderButton_, repeatButton_, speedButton_, closeButton_}) {
+    for (auto* button : {previousButton_, playButton_, nextButton_, volumeButton_, orderButton_, repeatButton_, speedButton_, closeButton_, collapseButton_}) {
         button->left = [this] { armHide(); };
     }
 
@@ -1493,6 +1528,7 @@ MusicWindow::MusicWindow(QWidget* parent)
     connect(nextButton_, &QAbstractButton::clicked, this, [this] { advance(1); });
     connect(playButton_, &QAbstractButton::clicked, this, [this] { togglePlay(); });
     connect(closeButton_, &QAbstractButton::clicked, this, &QWidget::close);
+    connect(collapseButton_, &QAbstractButton::clicked, this, [this] { toggleCollapsed(); });
     connect(repeatButton_, &QAbstractButton::clicked, this, [this] {
         invalidateNextTrack();
         adoptPendingTrack(false);
@@ -1608,6 +1644,7 @@ MusicWindow::MusicWindow(QWidget* parent)
         showTrayCard();
     });
     loadPlayback();
+    loadDisplaySettings();
 }
 
 MusicWindow::~MusicWindow() {
@@ -2384,7 +2421,65 @@ void MusicWindow::onTrackEnded() {
     }
 }
 
+void MusicWindow::loadDisplaySettings() {
+    QSettings settings;
+    displayStyle_ = std::clamp(settings.value(QStringLiteral("player/displayStyle"), 0).toInt(), 0, 1);
+    transparency_ = std::clamp(settings.value(QStringLiteral("player/transparency"), 0).toInt(), 0, 80);
+    collapsed_ = displayStyle_ == 1 && settings.value(QStringLiteral("player/collapsed"), false).toBool();
+    if (trayCard_ != nullptr) {
+        trayCard_->setTransparency(transparency_);
+    }
+    layoutControls();
+    update();
+}
+
+void MusicWindow::reloadDisplaySettings() {
+    loadDisplaySettings();
+}
+
+void MusicWindow::toggleCollapsed() {
+    if (displayStyle_ != 1) {
+        return;
+    }
+    hidePopups();
+    collapsed_ = !collapsed_;
+    QSettings().setValue(QStringLiteral("player/collapsed"), collapsed_);
+    layoutControls();
+    update();
+}
+
 void MusicWindow::layoutControls() {
+    const bool collapsible = displayStyle_ == 1;
+    if (collapsible && collapsed_) {
+        // Compact style: album-art thumbnail, the three transport buttons and
+        // one expand button. Everything else in the bar is hidden.
+        thumbRect_ = QRect(6, 1, 28, 28);
+        const int top = 0;
+        previousButton_->setGeometry(40, top, 24, 30);
+        playButton_->setGeometry(64, top, 24, 30);
+        nextButton_->setGeometry(89, top, 24, 30);
+        collapseButton_->setGeometry(143, top, 24, 30);
+        previousButton_->setVisible(true);
+        playButton_->setVisible(true);
+        nextButton_->setVisible(true);
+        collapseButton_->setVisible(true);
+        collapseButton_->setGlyph(Glyph::Expand);
+        collapseButton_->setToolTip(QStringLiteral("Expand player"));
+        collapseButton_->setAccessibleName(collapseButton_->toolTip());
+        volumeButton_->setVisible(false);
+        orderButton_->setVisible(false);
+        repeatButton_->setVisible(false);
+        speedButton_->setVisible(false);
+        closeButton_->setVisible(false);
+        nameLabel_->setVisible(false);
+        timeLabel_->setVisible(false);
+        nameRect_ = QRect();
+        progress_->setGeometry(0, kBarHeight - telegram_music::seekHeight, width(), telegram_music::seekHeight);
+        progress_->raise();
+        update();
+        return;
+    }
+    thumbRect_ = QRect();
     const bool wide = width() >= telegram_music::wideWidth || barOver_ || cursorOnChrome();
     const bool skip = previousAvailable() || nextAvailable();
     previousButton_->setVisible(skip);
@@ -2393,10 +2488,28 @@ void MusicWindow::layoutControls() {
     orderButton_->setVisible(wide);
     repeatButton_->setVisible(wide);
     speedButton_->setVisible(wide);
+    closeButton_->setVisible(true);
+    nameLabel_->setVisible(true);
+    timeLabel_->setVisible(wide); // Telegram hides the entire right-controls wrap.
+    if (collapseButton_ != nullptr) {
+        collapseButton_->setVisible(collapsible);
+        if (collapsible) {
+            collapseButton_->setGlyph(Glyph::Collapse);
+            collapseButton_->setToolTip(QStringLiteral("Collapse to thumbnail"));
+            collapseButton_->setAccessibleName(collapseButton_->toolTip());
+        }
+    }
 
     const int timeWidth = std::max(32, timeLabel_->fontMetrics().horizontalAdvance(timeLabel_->text()) + 2);
-    const auto g = telegram_music::geometry(width(), skip, wide, timeWidth,
-        nameLabel_->fontMetrics().height(), nameLabel_->fontMetrics().ascent());
+    const int trailing = collapsible ? 28 : 0;
+    auto g = telegram_music::geometry(width(), skip, wide, timeWidth,
+        nameLabel_->fontMetrics().height(), nameLabel_->fontMetrics().ascent(), trailing);
+    // A long duration and the collapse button can squeeze the title out
+    // of a narrow bar. Keep the track identifiable while hovering controls.
+    if (wide && g.name.width() < 60) {
+        timeLabel_->hide();
+        g.name.setRight(g.volume.left() - 9);
+    }
     previousButton_->setGeometry(g.previous);
     playButton_->setGeometry(g.play);
     nextButton_->setGeometry(g.next);
@@ -2405,9 +2518,11 @@ void MusicWindow::layoutControls() {
     repeatButton_->setGeometry(g.repeat);
     orderButton_->setGeometry(g.order);
     volumeButton_->setGeometry(g.volume);
-    timeLabel_->setVisible(wide); // Telegram hides the entire right-controls wrap.
     timeLabel_->setGeometry(g.time);
     nameLabel_->setGeometry(g.name);
+    if (collapseButton_ != nullptr && collapsible) {
+        collapseButton_->setGeometry(width() - 26, 0, 24, 30);
+    }
     nameRect_ = QRect(g.name.x(), 0, g.name.width(), kBarHeight - telegram_music::seekHeight);
     progress_->setGeometry(g.seek);
     progress_->raise();
@@ -2637,11 +2752,33 @@ void MusicWindow::resizeEvent(QResizeEvent* event) {
 
 void MusicWindow::paintEvent(QPaintEvent*) {
     QPainter painter(this);
-    painter.fillRect(rect(), playerCard());
-    painter.fillRect(0, 0, width(), 1, playerHairline());
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    QColor fill = playerCard();
+    fill.setAlpha(std::max(51, 255 - transparency_ * 255 / 100));
+    QColor hairline = playerHairline();
+    hairline.setAlpha(std::max(24, hairline.alpha() * fill.alpha() / 255));
+    painter.fillRect(rect(), fill);
+    painter.fillRect(0, 0, width(), 1, hairline);
+    if (displayStyle_ == 1 && collapsed_ && !thumbRect_.isEmpty()) {
+        const std::int64_t id = tracks_.empty() ? 0 : tracks_[static_cast<std::size_t>(index_)].id;
+        QImage art = (id > 0 && coverId_ == id) ? cover_ : QImage();
+        if (art.isNull() && id > 0) {
+            const auto found = art_.find(id);
+            if (found != art_.end()) {
+                art = found->second;
+            }
+        }
+        painter.drawPixmap(thumbRect_.topLeft(), roundedCover(art, thumbRect_.width()));
+    }
 }
 
 void MusicWindow::mousePressEvent(QMouseEvent* event) {
+    if (event->button() == Qt::LeftButton && displayStyle_ == 1 && collapsed_
+        && thumbRect_.contains(event->pos())) {
+        toggleCollapsed();
+        event->accept();
+        return;
+    }
     if (event->button() == Qt::LeftButton && nameRect_.contains(event->pos())) {
         hidePopups();
         showTrayCard();
@@ -2652,6 +2789,12 @@ void MusicWindow::mousePressEvent(QMouseEvent* event) {
 }
 
 void MusicWindow::mouseDoubleClickEvent(QMouseEvent* event) {
+    if (event->button() == Qt::LeftButton && displayStyle_ == 1 && collapsed_
+        && thumbRect_.contains(event->pos())) {
+        toggleCollapsed();
+        event->accept();
+        return;
+    }
     if (event->button() == Qt::LeftButton && nameRect_.contains(event->pos())) {
         hidePopups();
         showTrayCard();
@@ -2728,11 +2871,32 @@ bool MusicWindow::eventFilter(QObject* watched, QEvent* event) {
         }
     }
     if (event->type() == QEvent::KeyPress) {
-        if (QApplication::activeModalWidget() != nullptr) {
+        if (QApplication::activeModalWidget() != nullptr
+            || QApplication::activePopupWidget() != nullptr) {
             return QWidget::eventFilter(watched, event);
         }
         auto* focus = QApplication::focusWidget();
-        if (qobject_cast<QLineEdit*>(focus) != nullptr || qobject_cast<QComboBox*>(focus) != nullptr) {
+        auto* eventWidget = qobject_cast<QWidget*>(watched);
+        // Never steal Space from an editable field, a reader/editor window, or
+        // any surface in another top-level window. Check both the focused
+        // widget and the actual event receiver, so a directly delivered key
+        // event can never be swallowed either.
+        for (QWidget* start : {focus, eventWidget}) {
+            for (QWidget* widget = start; widget != nullptr; widget = widget->parentWidget()) {
+                if (qobject_cast<QLineEdit*>(widget) != nullptr
+                    || qobject_cast<QTextEdit*>(widget) != nullptr
+                    || qobject_cast<QPlainTextEdit*>(widget) != nullptr
+                    || qobject_cast<QComboBox*>(widget) != nullptr
+                    || qobject_cast<QAbstractSpinBox*>(widget) != nullptr
+                    || widget->inherits("videovault::app::PdfWindow")
+                    || widget->inherits("videovault::app::PlayerWindow")
+                    || widget->inherits("videovault::app::RecordWindow")
+                    || widget->inherits("videovault::app::SettingsDialog")) {
+                    return QWidget::eventFilter(watched, event);
+                }
+            }
+        }
+        if (focus != nullptr && focus->window() != window()) {
             return QWidget::eventFilter(watched, event);
         }
         auto* key = static_cast<QKeyEvent*>(event);

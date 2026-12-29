@@ -1,4 +1,5 @@
 #pragma once
+#include <QByteArray>
 #include <QNetworkProxy>
 #include <QString>
 #include <QVector>
@@ -23,4 +24,8 @@ void applyProxySettings(const ProxySettings&);
 void initializeProxySettings();
 bool proxyEnabled();
 void configureNetworkProxy(QNetworkAccessManager*);
+// Network-directory credential store: sealed by the same OS facilities as the
+// proxy store but under a separate service/label. Never plaintext preferences.
+QByteArray sealNetworkCredentialStore(const QByteArray& plain, bool* ok);
+QByteArray unsealNetworkCredentialStore(const QByteArray& sealed, bool* ok);
 }

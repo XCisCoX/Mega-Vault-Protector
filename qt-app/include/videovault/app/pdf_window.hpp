@@ -75,6 +75,7 @@ private:
     void setFitMode(PdfFit mode);
     void setControlsEnabled(bool enabled);
     void goToPage(int index);
+    [[nodiscard]] int currentPageIndex() const;
     void restyle();
     [[nodiscard]] std::pair<int, double> scrollAnchor() const;
     void restoreScrollAnchor(int page, double fraction);

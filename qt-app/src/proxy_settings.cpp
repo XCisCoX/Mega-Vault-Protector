@@ -27,6 +27,46 @@ qulonglong revision = 1;
 QString storeId() {
     return QString::fromLatin1(QCryptographicHash::hash(QSettings().fileName().toUtf8(), QCryptographicHash::Sha256).toHex());
 }
+QByteArray protectNetwork(const QByteArray& input, bool reading, bool* ok) {
+    *ok = false;
+#ifdef Q_OS_WIN
+    DATA_BLOB in{DWORD(input.size()), reinterpret_cast<BYTE*>(const_cast<char*>(input.constData()))}, out{};
+    const bool success = reading
+        ? CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)
+        : CryptProtectData(&in, L"MegaVault network credentials", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out);
+    if (!success) return {};
+    QByteArray result(reinterpret_cast<const char*>(out.pbData), int(out.cbData));
+    SecureZeroMemory(out.pbData, out.cbData); LocalFree(out.pbData);
+    *ok = true; return result;
+#elif defined(Q_OS_MACOS)
+    const QByteArray service("MegaVaultProtect.Network"), account = storeId().toUtf8();
+    void* bytes = nullptr; UInt32 length = 0; SecKeychainItemRef item = nullptr;
+    const auto found = SecKeychainFindGenericPassword(nullptr, service.size(), service.constData(), account.size(), account.constData(), &length, &bytes, &item);
+    QByteArray result;
+    if (reading && found == errSecSuccess) { result = QByteArray(static_cast<char*>(bytes), int(length)); *ok = true; }
+    if (bytes) SecKeychainItemFreeContent(nullptr, bytes);
+    if (!reading) {
+        const auto status = found == errSecSuccess
+            ? SecKeychainItemModifyAttributesAndData(item, nullptr, input.size(), input.constData())
+            : SecKeychainAddGenericPassword(nullptr, service.size(), service.constData(), account.size(), account.constData(), input.size(), input.constData(), nullptr);
+        *ok = status == errSecSuccess;
+    }
+    if (item) CFRelease(item);
+    return reading ? result : QByteArray("keychain");
+#else
+    QProcess process;
+    QStringList args = reading ? QStringList{"lookup"} : QStringList{"store", "--label=MegaVault network credentials"};
+    args << "application" << "MegaVaultProtect.Network" << "profile" << storeId();
+    process.start("secret-tool", args);
+    if (!process.waitForStarted(3000)) return {};
+    if (!reading) process.write(input.toBase64() + '\n');
+    process.closeWriteChannel();
+    if (!process.waitForFinished(10000)) { process.kill(); process.waitForFinished(); return {}; }
+    if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) return {};
+    *ok = true;
+    return reading ? QByteArray::fromBase64(process.readAllStandardOutput().trimmed()) : QByteArray("secret-service");
+#endif
+}
 QByteArray protect(const QByteArray& input, bool reading, bool* ok) {
     *ok = false;
 #ifdef Q_OS_WIN
@@ -140,5 +180,11 @@ void configureNetworkProxy(QNetworkAccessManager* manager) {
     if (manager->property("mvpProxyRevision").toULongLong() == revision) return;
     manager->clearAccessCache(); manager->setProxy(current);
     manager->setProperty("mvpProxyRevision", QVariant::fromValue(revision));
+}
+QByteArray sealNetworkCredentialStore(const QByteArray& plain, bool* ok) {
+    return protectNetwork(plain, false, ok);
+}
+QByteArray unsealNetworkCredentialStore(const QByteArray& sealed, bool* ok) {
+    return protectNetwork(sealed, true, ok);
 }
 }

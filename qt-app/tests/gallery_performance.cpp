@@ -167,11 +167,13 @@ struct GalleryPerformanceTestAccess {
         auto* group = window.findChild<QWidget*>(QStringLiteral("vaultShortcuts"));
         if (!require(group && window.folderPane_->isAncestorOf(group), "missing sidebar shortcuts")) return 86;
         const auto buttons = group->findChildren<QAbstractButton*>();
-        auto* sync = group->findChild<QToolButton*>(QStringLiteral("syncSection"));
+        auto* networkPanel = window.findChild<QWidget*>(QStringLiteral("networkPanel"));
+        auto* addNetwork = window.findChild<QToolButton*>(QStringLiteral("addNetworkLocation"));
         if (!require(buttons.contains(window.shareButton_) && buttons.contains(window.settingsButton_)
                 && buttons.contains(window.updateButton_) && buttons.contains(window.pluginMusicButton_)
-                && buttons.contains(window.extensionToolsButton_) && sync
-                && !sync->icon().isNull() && !window.shareButton_->icon().isNull(),
+                && buttons.contains(window.extensionToolsButton_)
+                && networkPanel && window.folderPane_->isAncestorOf(networkPanel) && addNetwork
+                && !window.shareButton_->icon().isNull(),
                 "a sidebar destination or icon was lost")) return 81;
         int music = 0;
         bool hasLock = false;
@@ -180,6 +182,8 @@ struct GalleryPerformanceTestAccess {
             music += button->text() == QStringLiteral("Music");
         }
         if (!require(hasLock && music == 1, "lock missing or duplicate Music entry")) return 82;
+        if (!require(window.findChild<QToolButton*>(QStringLiteral("syncSection")) == nullptr,
+                "the retired Sync entry is still in the library")) return 88;
         if (!require(!window.libraryBottom_->findChild<QPushButton*>(QStringLiteral("libraryLayout"))
                 && !window.libraryBottom_->isAncestorOf(window.settingsButton_),
                 "navigation controls returned to the status bar")) return 87;
@@ -1532,7 +1536,7 @@ struct GalleryPerformanceTestAccess {
             auto* toolEnable=window.settingsPage_->findChild<QCheckBox*>("pluginEnable_org.megavault.text-tools");
             if(!toolEnable)return 47;toolEnable->setChecked(true);
             window.settingsPage_->reject();QApplication::processEvents();
-            auto* tools=window.findChild<QPushButton*>("toolsSection");
+            auto* tools=window.findChild<QToolButton*>("toolsSection");
             // Music is the local library and stays reachable; Tools appears only
             // while its own extension is enabled.
             if(!tools||!tools->isVisible()||!music->isVisible()){std::fprintf(stderr,"FAIL: independent Tools navigation absent\n");return 48;}

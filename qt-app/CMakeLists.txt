@@ -67,6 +67,7 @@ set(MVP_APP_SOURCES
     src/record_document.cpp
     src/record_window.cpp
     src/secure_input.cpp
+    src/network_directories.cpp
     src/settings_dialog.cpp
     src/tag_filter_button.cpp
     src/theme.cpp
@@ -92,6 +93,7 @@ set(MVP_APP_SOURCES
     include/videovault/app/in_window_sheet.hpp
     include/videovault/app/record_document.hpp
     include/videovault/app/record_window.hpp
+    include/videovault/app/network_directories.hpp
     include/videovault/app/settings_dialog.hpp
     include/videovault/app/tag_filter_button.hpp
     include/videovault/app/icons.hpp
@@ -223,7 +225,7 @@ if(UNIX AND NOT ANDROID)
     target_link_libraries(VideoVaultApp PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 endif()
 if(WIN32)
-    target_link_libraries(VideoVaultApp PRIVATE crypt32 secur32 windowsapp winhttp)
+    target_link_libraries(VideoVaultApp PRIVATE crypt32 secur32 windowsapp winhttp mpr)
     set(_mvp_cppwinrt "")
     if(CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION)
         set(_mvp_cppwinrt "C:/Program Files (x86)/Windows Kits/10/Include/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/cppwinrt")
@@ -439,7 +441,7 @@ if(MVP_BUILD_TESTS)
     get_target_property(_shot_includes VideoVaultApp INCLUDE_DIRECTORIES)
     target_link_libraries(MvpScreenshotHarness PRIVATE ${_shot_links})
     if(WIN32 OR MINGW)
-        target_link_libraries(MvpScreenshotHarness PRIVATE crypt32 secur32 winhttp dwmapi)
+        target_link_libraries(MvpScreenshotHarness PRIVATE crypt32 secur32 winhttp dwmapi mpr)
     endif()
     target_include_directories(MvpScreenshotHarness PRIVATE ${_shot_includes})
     target_compile_features(MvpScreenshotHarness PRIVATE cxx_std_20)
@@ -454,7 +456,7 @@ if(MVP_BUILD_TESTS)
     get_target_property(_gallery_includes VideoVaultApp INCLUDE_DIRECTORIES)
     target_link_libraries(VideoVaultGalleryPerformanceTests PRIVATE ${_gallery_links})
     if(WIN32 OR MINGW)
-        target_link_libraries(VideoVaultGalleryPerformanceTests PRIVATE crypt32 secur32 winhttp dwmapi)
+        target_link_libraries(VideoVaultGalleryPerformanceTests PRIVATE crypt32 secur32 winhttp dwmapi mpr)
     endif()
     target_include_directories(VideoVaultGalleryPerformanceTests PRIVATE ${_gallery_includes})
     target_compile_features(VideoVaultGalleryPerformanceTests PRIVATE cxx_std_20)
@@ -466,7 +468,7 @@ if(MVP_BUILD_TESTS)
     target_compile_features(VideoVaultVideoNavigationTests PRIVATE cxx_std_20)
     set_target_properties(VideoVaultVideoNavigationTests PROPERTIES AUTOMOC ON AUTORCC ON FOLDER "Tests")
     if(WIN32 OR MINGW)
-        target_link_libraries(VideoVaultVideoNavigationTests PRIVATE crypt32 secur32 winhttp dwmapi)
+        target_link_libraries(VideoVaultVideoNavigationTests PRIVATE crypt32 secur32 winhttp dwmapi mpr)
     endif()
     add_test(NAME video_window_navigation COMMAND VideoVaultVideoNavigationTests)
     set_tests_properties(video_window_navigation PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)

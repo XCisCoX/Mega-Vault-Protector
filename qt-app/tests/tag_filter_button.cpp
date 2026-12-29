@@ -65,6 +65,30 @@ int main(int argc, char** argv) {
         require(list->count() == 3, "all rows available");
         if (!qEnvironmentVariableIsEmpty("TAG_FILTER_SCREENSHOT"))
             require(popup->grab().save(qEnvironmentVariable("TAG_FILTER_SCREENSHOT") + QStringLiteral("-all.png")), "save unfiltered render");
+        auto* addEdit = popup->findChild<QLineEdit*>(QStringLiteral("tagAddEdit"));
+        auto* addButton = popup->findChild<QPushButton*>(QStringLiteral("addTagFromFilter"));
+        require(addEdit && addButton && !addButton->isEnabled(), "blank tag cannot be submitted");
+        QStringList requests;
+        QObject::connect(control, &TagFilterButton::addTagRequested, [&](const QString& name) {
+            requests.append(name);
+            control->setTags({{QStringLiteral("Work"), 4}, {QStringLiteral("Travel"), 8},
+                              {QStringLiteral("Family"), 1}, {name, 0}});
+        });
+        search->setText(QStringLiteral("nothing matches"));
+        addEdit->setText(QStringLiteral("  "));
+        require(!addButton->isEnabled(), "whitespace cannot be submitted");
+        addEdit->setText(QStringLiteral("  Design  "));
+        require(addButton->isEnabled(), "tag can be submitted");
+        addButton->click();
+        require(requests == QStringList{QStringLiteral("Design")} && addEdit->text().isEmpty()
+            && !addButton->isEnabled(), "one trimmed tag request per click");
+        require(popup->isVisible() && search->text().isEmpty() && list->isVisible()
+            && list->count() == 4 && !list->item(3)->isHidden(), "new tag visible despite stale filter");
+        addEdit->setText(QStringLiteral("Studio"));
+        QKeyEvent submit(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+        QApplication::sendEvent(addEdit, &submit);
+        require(requests.size() == 2 && requests.last() == QStringLiteral("Studio"), "Enter adds a tag");
+        std::cout << "PASS: Add tag button, Enter and stale filter recovery\n";
         const QPoint center = list->visualItemRect(list->item(0)).center();
         QMouseEvent press(QEvent::MouseButtonPress, center, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
         QMouseEvent release(QEvent::MouseButtonRelease, center, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);

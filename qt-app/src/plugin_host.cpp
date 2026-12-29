@@ -262,6 +262,18 @@ core::TrackProvenance trackProvenance(const PluginManifest& m, const QString& id
     p.codec = "flac";
     return p;
 }
+// Qt 5 can compress nested height-for-width layouts in a resizable scroll
+// area. Reserve the wrapped card's height so the last controls stay separate.
+class ExtensionCard final : public QFrame {
+public:
+    using QFrame::QFrame;
+protected:
+    void resizeEvent(QResizeEvent* event) override {
+        QFrame::resizeEvent(event);
+        if (layout()) setMinimumHeight(layout()->totalHeightForWidth(width()));
+    }
+};
+
 class Switch final : public QCheckBox {
   public:
     explicit Switch(QWidget *p) : QCheckBox(p) {
@@ -571,7 +583,7 @@ QWidget *PluginHost::manager(const std::shared_ptr<core::Vault> &vault, QWidget 
         for (const auto &m : manifests_) {
             // One card per extension. Without a boundary the descriptions,
             // permissions and switches of two extensions read as a single form.
-            auto *panel = new QFrame(list);
+            auto *panel = new ExtensionCard(list);
             panel->setObjectName("pluginCard");
             panel->setAttribute(Qt::WA_StyledBackground, true);
             panel->setStyleSheet(QStringLiteral(
@@ -618,6 +630,7 @@ QWidget *PluginHost::manager(const std::shared_ptr<core::Vault> &vault, QWidget 
             auto *options = new QWidget(panel);
             auto *opts = new QVBoxLayout(options);
             opts->setContentsMargins(0, 4, 0, 4);
+            opts->setSpacing(8);
             for(const auto& setting:m.settings) {
                 auto* row=new QHBoxLayout;auto* label=new QLabel(setting.title,options);label->setTextFormat(Qt::PlainText);label->setWordWrap(true);row->addWidget(label,1);auto* toggle=new Switch(options);toggle->setAccessibleName(setting.title);toggle->setObjectName("pluginPreference_"+m.id+"_"+setting.id);const auto key=settingKey(m.id)+"preferences/"+setting.id;toggle->setChecked(QSettings().value(key,setting.defaultValue).toBool());row->addWidget(toggle);opts->addLayout(row);connect(toggle,&QCheckBox::toggled,this,[this,key,id=m.id](bool checked){QSettings().setValue(key,checked);emit changed(id);});
             }
@@ -638,6 +651,8 @@ QWidget *PluginHost::manager(const std::shared_ptr<core::Vault> &vault, QWidget 
             connect(autosave, &QCheckBox::toggled, this,
                     [key](bool b) { QSettings().setValue(key + "autoSave", b); });
             auto *folder = new QComboBox(options);
+            folder->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+            folder->setMinimumContentsLength(12);
             folder->setAccessibleName("Encrypted vault destination folder");
             folder->setObjectName("pluginFolder_" + m.id);
             folder->addItem("Library root", qlonglong(0));

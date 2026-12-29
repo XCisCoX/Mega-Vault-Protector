@@ -9,6 +9,11 @@
 #include <QWidget>
 #include <QSettings>
 #include <QStyle>
+#include <QStyleFactory>
+#include <QStyleOption>
+#include <QProxyStyle>
+#include <QPainter>
+#include <QPainterPath>
 #include <QTimer>
 #include <utility>
 #include <vector>
@@ -19,6 +24,46 @@ constexpr auto themeKey = "appearance/theme";
 constexpr auto accentKey = "appearance/accent";
 constexpr auto defaultAccent = accents[1];
 Accent currentAccent = defaultAccent;
+
+// Qt's native branch indicators are dark bitmaps: on the dark theme the
+// folder tree's expand/collapse chevrons rendered black on black. Draw them
+// from the live palette instead so both themes stay legible.
+class ThemedStyle final : public QProxyStyle {
+public:
+    explicit ThemedStyle(QStyle* base) : QProxyStyle(base) {}
+
+    void drawPrimitive(PrimitiveElement element, const QStyleOption* option,
+                       QPainter* painter, const QWidget* widget) const override {
+        if (element == PE_IndicatorBranch && option != nullptr
+            && option->state.testFlag(State_Children) && painter != nullptr) {
+            painter->save();
+            painter->setRenderHint(QPainter::Antialiasing, true);
+            const bool enabled = option->state.testFlag(State_Enabled);
+            QColor ink = option->palette.color(enabled ? QPalette::Active : QPalette::Disabled,
+                QPalette::WindowText);
+            if (!enabled) {
+                ink.setAlpha(110);
+            }
+            painter->setPen(QPen(ink, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            painter->setBrush(Qt::NoBrush);
+            const QPointF c = QRectF(option->rect).center();
+            QPainterPath path;
+            if (option->state.testFlag(State_Open)) {
+                path.moveTo(c.x() - 4.0, c.y() - 2.0);
+                path.lineTo(c.x(), c.y() + 2.0);
+                path.lineTo(c.x() + 4.0, c.y() - 2.0);
+            } else {
+                path.moveTo(c.x() - 2.0, c.y() - 4.0);
+                path.lineTo(c.x() + 2.0, c.y());
+                path.lineTo(c.x() - 2.0, c.y() + 4.0);
+            }
+            painter->drawPath(path);
+            painter->restore();
+            return;
+        }
+        QProxyStyle::drawPrimitive(element, option, painter, widget);
+    }
+};
 
 Accent savedAccent() {
     const auto name = QSettings().value(QString::fromLatin1(accentKey)).toString();
@@ -180,6 +225,18 @@ void setAccent(const Accent& accent) {
 }
 void initializeTheme(QApplication& application) {
     currentAccent = savedAccent();
+    if (application.style() == nullptr
+        || application.style()->objectName() != QStringLiteral("mvpThemedStyle")) {
+        const QString baseName = application.style() != nullptr
+            ? application.style()->objectName() : QString();
+        QStyle* base = QStyleFactory::create(baseName);
+        if (base == nullptr) {
+            base = QStyleFactory::create(QStringLiteral("Fusion"));
+        }
+        auto* themed = new ThemedStyle(base);
+        themed->setObjectName(QStringLiteral("mvpThemedStyle"));
+        application.setStyle(themed);
+    }
     if (!manager) manager = new ThemeManager(application);
     manager->apply(savedThemeMode());
 }

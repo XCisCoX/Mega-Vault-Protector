@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""Mega Vault Protect network-directory WebDAV server.
+
+Read-only WebDAV subset (OPTIONS, HEAD, GET, PROPFIND) over TLS. Standard
+library only (Python 3.12+), intended to run as a standalone executable/systemd
+service on an Ubuntu server. Clients can also connect to any standard WebDAV
+server (Nextcloud, nginx, Apache); this executable is for self-hosting a folder.
+
+Usage:
+  python3 -m network_server hash-password alice
+  python3 -m network_server serve --root /srv/share --users-file users.txt \
+      --cert /etc/mvp-net/cert.pem --key /etc/mvp-net/key.pem
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import getpass
+import hashlib
+import hmac
+import mimetypes
+import os
+import secrets
+import ssl
+import sys
+import time
+from email.utils import formatdate
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import quote, unquote, urlsplit
+from xml.sax.saxutils import escape
+
+PROTOCOL_NAME = "mvp-network-v1"
+SCRYPT_N = 2**14
+SCRYPT_R = 8
+SCRYPT_P = 1
+SCRYPT_MAXMEM = 64 * 1024 * 1024
+CHUNK = 256 * 1024
+
+ALLOWED_METHODS = "OPTIONS, GET, HEAD, PROPFIND"
+
+
+def hash_password(password: str, salt: bytes | None = None) -> str:
+    salt = salt if salt is not None else secrets.token_bytes(16)
+    digest = hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=salt,
+        n=SCRYPT_N,
+        r=SCRYPT_R,
+        p=SCRYPT_P,
+        maxmem=SCRYPT_MAXMEM,
+        dklen=32,
+    )
+    return "scrypt${}${}${}${}${}".format(
+        SCRYPT_N,
+        SCRYPT_R,
+        SCRYPT_P,
+        base64.b64encode(salt).decode("ascii"),
+        base64.b64encode(digest).decode("ascii"),
+    )
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        scheme, n, r, p, salt_b64, digest_b64 = stored.split("$", 5)
+        if scheme != "scrypt":
+            return False
+        salt = base64.b64decode(salt_b64)
+        expected = base64.b64decode(digest_b64)
+        actual = hashlib.scrypt(
+            password.encode("utf-8"),
+            salt=salt,
+            n=int(n),
+            r=int(r),
+            p=int(p),
+            maxmem=SCRYPT_MAXMEM,
+            dklen=len(expected),
+        )
+        return hmac.compare_digest(actual, expected)
+    except (ValueError, TypeError):
+        return False
+
+
+def load_users(path: str | None) -> dict[str, str]:
+    users: dict[str, str] = {}
+    if not path:
+        return users
+    with open(path, "r", encoding="utf-8") as handle:
+        for line_number, raw in enumerate(handle, 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if ":" not in line:
+                raise SystemExit(f"{path}:{line_number}: expected user:hash")
+            user, stored = line.split(":", 1)
+            user = user.strip()
+            if not user or not stored.startswith("scrypt$"):
+                raise SystemExit(f"{path}:{line_number}: invalid user entry")
+            users[user] = stored.strip()
+    return users
+
+
+def add_plain_users(users: dict[str, str], specs: list[str]) -> None:
+    for spec in specs:
+        if ":" not in spec:
+            raise SystemExit("--user expects USER:PASSWORD")
+        user, password = spec.split(":", 1)
+        if not user:
+            raise SystemExit("--user expects a non-empty user name")
+        users[user] = hash_password(password)
+
+
+def is_loopback(bind: str) -> bool:
+    return bind in {"127.0.0.1", "::1", "localhost"}
+
+
+def safe_resolve(root: Path, url_path: str) -> tuple[Path, str] | None:
+    """Map a URL path to a path inside root. Returns (path, canonical_url_path)."""
+    decoded = unquote(urlsplit(url_path).path)
+    if "\x00" in decoded:
+        return None
+    parts = [part for part in decoded.split("/") if part not in ("", ".")]
+    if any(part == ".." for part in parts):
+        return None
+    candidate = root
+    for part in parts:
+        candidate = candidate / part
+    try:
+        resolved = candidate.resolve(strict=False)
+    except OSError:
+        return None
+    try:
+        resolved.relative_to(root)
+    except ValueError:
+        return None
+    canonical_parts = [quote(part, safe="") for part in parts]
+    canonical = "/" + "/".join(canonical_parts)
+    if decoded.endswith("/") and not canonical.endswith("/"):
+        canonical += "/"
+    return resolved, canonical
+
+
+class WebDavHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "mvp-network-server"
+    sys_version = ""
+
+    def log_message(self, fmt: str, *args) -> None:
+        sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+
+    # -- helpers ---------------------------------------------------------
+    @property
+    def config(self):
+        return self.server.config  # type: ignore[attr-defined]
+
+    def send_plain(self, status: int, message: str, extra_headers: dict[str, str] | None = None) -> None:
+        body = (message + "\n").encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for key, value in extra_headers.items():
+                self.send_header(key, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def authorized(self) -> bool:
+        if self.config["anonymous"]:
+            return True
+        header = self.headers.get("Authorization", "")
+        if not header.startswith("Basic "):
+            self.send_plain(
+                HTTPStatus.UNAUTHORIZED,
+                "Authentication required.",
+                {"WWW-Authenticate": 'Basic realm="Mega Vault Network"'},
+            )
+            return False
+        try:
+            decoded = base64.b64decode(header[6:].strip(), validate=True).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            self.send_plain(HTTPStatus.UNAUTHORIZED, "Authentication required.",
+                            {"WWW-Authenticate": 'Basic realm="Mega Vault Network"'})
+            return False
+        if ":" not in decoded:
+            self.send_plain(HTTPStatus.UNAUTHORIZED, "Authentication required.",
+                            {"WWW-Authenticate": 'Basic realm="Mega Vault Network"'})
+            return False
+        user, password = decoded.split(":", 1)
+        stored = self.config["users"].get(user)
+        # Always run one scrypt verification to avoid a user-enumeration timing gap.
+        reference = stored if stored is not None else self.config["dummy_hash"]
+        matched = verify_password(password, reference)
+        if stored is None or not matched:
+            self.send_plain(HTTPStatus.UNAUTHORIZED, "The user name or password is wrong.",
+                            {"WWW-Authenticate": 'Basic realm="Mega Vault Network"'})
+            return False
+        return True
+
+    def target(self) -> tuple[Path, str] | None:
+        result = safe_resolve(self.config["root"], self.path)
+        if result is None:
+            self.send_plain(HTTPStatus.FORBIDDEN, "Forbidden path.")
+            return None
+        return result
+
+    def prop_entry(self, path: Path, href: str, display_name: str) -> str:
+        is_dir = path.is_dir()
+        try:
+            stat = path.stat()
+            modified = formatdate(stat.st_mtime, usegmt=True)
+            length = stat.st_size
+        except OSError:
+            modified = formatdate(time.time(), usegmt=True)
+            length = 0
+        resource_type = "<D:collection/>" if is_dir else ""
+        props = [
+            f"<D:displayname>{escape(display_name)}</D:displayname>",
+            f"<D:resourcetype>{resource_type}</D:resourcetype>",
+            f"<D:getlastmodified>{escape(modified)}</D:getlastmodified>",
+        ]
+        if not is_dir:
+            props.append(f"<D:getcontentlength>{length}</D:getcontentlength>")
+            content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+            props.append(f"<D:getcontenttype>{escape(content_type)}</D:getcontenttype>")
+        return (
+            "<D:response>"
+            f"<D:href>{escape(href)}</D:href>"
+            "<D:propstat><D:prop>" + "".join(props) + "</D:prop>"
+            "<D:status>HTTP/1.1 200 OK</D:status></D:propstat>"
+            "</D:response>"
+        )
+
+    # -- methods ---------------------------------------------------------
+    def do_OPTIONS(self) -> None:
+        self.send_response(HTTPStatus.OK)
+        self.send_header("DAV", "1")
+        self.send_header("Allow", ALLOWED_METHODS)
+        self.send_header("MS-Author-Via", "DAV")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_PROPFIND(self) -> None:
+        if not self.authorized():
+            return
+        target = self.target()
+        if target is None:
+            return
+        path, href = target
+        if not path.exists():
+            self.send_plain(HTTPStatus.NOT_FOUND, "That folder can't be found on the server.")
+            return
+        depth = (self.headers.get("Depth") or "1").strip().lower()
+        if depth not in {"0", "1"}:
+            self.send_plain(HTTPStatus.FORBIDDEN, "Only Depth: 0 and Depth: 1 are supported.")
+            return
+        # Consume any request body (clients normally send a propfind body).
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            length = 0
+        if length > 0:
+            remaining = min(length, 1024 * 1024)
+            while remaining > 0:
+                chunk = self.rfile.read(min(64 * 1024, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+
+        entries: list[str] = []
+        display = path.name if path != self.config["root"] else self.config["root"].name or "root"
+        dir_href = href if path.is_dir() else href
+        if path.is_dir() and not dir_href.endswith("/"):
+            dir_href += "/"
+        entries.append(self.prop_entry(path, dir_href, display))
+        if path.is_dir() and depth == "1":
+            try:
+                children = sorted(
+                    path.iterdir(),
+                    key=lambda child: (not child.is_dir(), child.name.casefold()),
+                )
+            except OSError:
+                self.send_plain(HTTPStatus.INTERNAL_SERVER_ERROR, "Could not read that folder.")
+                return
+            for child in children:
+                if child.is_symlink():
+                    try:
+                        child.resolve(strict=True).relative_to(self.config["root"])
+                    except (OSError, ValueError):
+                        continue
+                child_href = dir_href + quote(child.name, safe="")
+                if child.is_dir():
+                    child_href += "/"
+                entries.append(self.prop_entry(child, child_href, child.name))
+        body = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<D:multistatus xmlns:D="DAV:">' + "".join(entries) + "</D:multistatus>"
+        ).encode("utf-8")
+        self.send_response(HTTPStatus.MULTI_STATUS)
+        self.send_header("Content-Type", "application/xml; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("DAV", "1")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def serve_file(self, head_only: bool) -> None:
+        if not self.authorized():
+            return
+        target = self.target()
+        if target is None:
+            return
+        path, _ = target
+        if not path.exists():
+            self.send_plain(HTTPStatus.NOT_FOUND, "That file can't be found on the server.")
+            return
+        if path.is_dir():
+            self.send_plain(HTTPStatus.METHOD_NOT_ALLOWED, "This is a folder; use PROPFIND.",
+                            {"Allow": ALLOWED_METHODS})
+            return
+        try:
+            stat = path.stat()
+            handle = path.open("rb")
+        except OSError:
+            self.send_plain(HTTPStatus.FORBIDDEN, "That file cannot be read.")
+            return
+        with handle:
+            content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(stat.st_size))
+            self.send_header("Last-Modified", formatdate(stat.st_mtime, usegmt=True))
+            self.send_header("Accept-Ranges", "none")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if head_only:
+                return
+            try:
+                while True:
+                    chunk = handle.read(CHUNK)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+
+    def do_GET(self) -> None:
+        self.serve_file(False)
+
+    def do_HEAD(self) -> None:
+        self.serve_file(True)
+
+    def not_allowed(self) -> None:
+        if not self.authorized():
+            return
+        self.send_plain(HTTPStatus.METHOD_NOT_ALLOWED,
+                        "This server is read-only. Supported: " + ALLOWED_METHODS,
+                        {"Allow": ALLOWED_METHODS})
+
+    def do_PUT(self) -> None:
+        self.not_allowed()
+
+    def do_DELETE(self) -> None:
+        self.not_allowed()
+
+    def do_MKCOL(self) -> None:
+        self.not_allowed()
+
+    def do_MOVE(self) -> None:
+        self.not_allowed()
+
+    def do_COPY(self) -> None:
+        self.not_allowed()
+
+    def do_POST(self) -> None:
+        self.not_allowed()
+
+    def do_LOCK(self) -> None:
+        self.not_allowed()
+
+    def do_UNLOCK(self) -> None:
+        self.not_allowed()
+
+
+class NetworkDavServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def serve(args: argparse.Namespace) -> int:
+    root = Path(args.root).expanduser().resolve()
+    if not root.is_dir():
+        raise SystemExit(f"Root folder does not exist: {root}")
+    users = load_users(args.users_file)
+    add_plain_users(users, args.user)
+    if not users and not args.anonymous:
+        raise SystemExit("No users configured. Add --users-file or --user, or pass --anonymous.")
+    if not args.cert and not args.plain:
+        raise SystemExit("TLS certificate required: pass --cert and --key (or --plain on loopback only).")
+    if args.plain and not is_loopback(args.bind) and not args.allow_insecure:
+        raise SystemExit("Refusing plaintext HTTP on a non-loopback address; use --cert/--key or --allow-insecure.")
+    if bool(args.cert) != bool(args.key):
+        raise SystemExit("Pass both --cert and --key.")
+    dummy_hash = hash_password(secrets.token_urlsafe(16))
+    handler = WebDavHandler
+    server = NetworkDavServer((args.bind, args.port), handler)
+    server.config = {  # type: ignore[attr-defined]
+        "root": root,
+        "users": users,
+        "anonymous": args.anonymous,
+        "dummy_hash": dummy_hash,
+    }
+    scheme = "http"
+    if args.cert and args.key:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(certfile=args.cert, keyfile=args.key)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        scheme = "https"
+    host_for_url = "127.0.0.1" if args.bind in {"0.0.0.0", "::"} else args.bind
+    print(f"{PROTOCOL_NAME} read-only WebDAV server", flush=True)
+    print(f"Root: {root}", flush=True)
+    print(f"Listening: {scheme}://{host_for_url}:{args.port}/", flush=True)
+    print(f"Users: {', '.join(sorted(users)) if users else '(anonymous)'}", flush=True)
+    if args.plain:
+        print("WARNING: plaintext HTTP is enabled; passwords and files are not encrypted.", file=sys.stderr, flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopping.", flush=True)
+    finally:
+        server.server_close()
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="network_server", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    hash_parser = sub.add_parser("hash-password", help="Print a users-file line for a password")
+    hash_parser.add_argument("user")
+
+    serve_parser = sub.add_parser("serve", help="Run the read-only WebDAV server")
+    serve_parser.add_argument("--root", required=True, help="Folder to expose read-only")
+    serve_parser.add_argument("--bind", default="0.0.0.0", help="Bind address (default 0.0.0.0)")
+    serve_parser.add_argument("--port", type=int, default=8443, help="Port (default 8443)")
+    serve_parser.add_argument("--users-file", help="Lines of user:scrypt$... produced by hash-password")
+    serve_parser.add_argument("--user", action="append", default=[], help="USER:PASSWORD (dev/simple setups)")
+    serve_parser.add_argument("--anonymous", action="store_true", help="Allow unauthenticated reads (not recommended)")
+    serve_parser.add_argument("--cert", help="TLS certificate PEM")
+    serve_parser.add_argument("--key", help="TLS private key PEM")
+    serve_parser.add_argument("--plain", action="store_true", help="Disable TLS (loopback only)")
+    serve_parser.add_argument("--allow-insecure", action="store_true",
+                              help="Explicitly allow plaintext HTTP on a non-loopback address")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command == "hash-password":
+        password = getpass.getpass("Password: ")
+        if not password:
+            raise SystemExit("Password cannot be empty.")
+        confirm = getpass.getpass("Confirm password: ")
+        if password != confirm:
+            raise SystemExit("Passwords do not match.")
+        print(f"{args.user}:{hash_password(password)}")
+        return 0
+    if args.command == "serve":
+        return serve(args)
+    parser.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

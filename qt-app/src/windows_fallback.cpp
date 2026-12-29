@@ -162,6 +162,8 @@ void MusicWindow::playQueue(
 
 void MusicWindow::pauseForVideo() {}
 
+void MusicWindow::reloadDisplaySettings() {}
+
 void MusicWindow::showWhileMinimized() {
     show();
     raise();
@@ -222,6 +224,8 @@ void MusicWindow::onTrackEnded() {}
 void MusicWindow::ensureOutput() {}
 void MusicWindow::applySeekClear() {}
 void MusicWindow::layoutControls() {}
+void MusicWindow::loadDisplaySettings() {}
+void MusicWindow::toggleCollapsed() {}
 void MusicWindow::applyName() {}
 void MusicWindow::syncTransport() {}
 void MusicWindow::setSpeedMilli(int) {}

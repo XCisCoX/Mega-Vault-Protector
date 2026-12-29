@@ -20,6 +20,7 @@
 #include "videovault/app/record_document.hpp"
 #include "videovault/app/record_window.hpp"
 #include "videovault/app/music_library.hpp"
+#include "videovault/app/network_directories.hpp"
 #include "videovault/app/settings_dialog.hpp"
 #include "videovault/app/plugin_host.hpp"
 #include "videovault/app/plugin_tools.hpp"
@@ -44,6 +45,8 @@
 #include <QBuffer>
 #include <QApplication>
 #include <QMouseEvent>
+#include <QDrag>
+#include <QWheelEvent>
 #include "linux_window.hpp"
 #include <QImage>
 #include <QGuiApplication>
@@ -871,10 +874,18 @@ void layoutInstagramGrid(QListWidget* list) {
     const int gutter = list->verticalScrollBarPolicy() == Qt::ScrollBarAsNeeded
         ? list->verticalScrollBar()->sizeHint().width() : 0;
     const int width = std::max(1, list->maximumViewportSize().width() - gutter);
-    const bool explorer = list->property("explorerLayout").toBool();
-    const int columns = explorer ? std::max(2, (width + 80) / 180) : std::max(5, width / 124);
-    // Qt reserves an extra edge pixel when wrapping icon cells at exact multiples.
-    const int cell = std::max(72, (width - 1) / columns);
+    const int tileTarget = QSettings().value(QStringLiteral("gallery/tileSize"), 0).toInt();
+    int cell = 0;
+    if (tileTarget > 0) {
+        const int target = std::clamp(tileTarget, 96, 360);
+        const int columns = std::max(2, (width + target / 2) / target);
+        cell = std::max(56, (width - 1) / columns);
+    } else {
+        const bool explorer = list->property("explorerLayout").toBool();
+        const int columns = explorer ? std::max(2, (width + 80) / 180) : std::max(5, width / 124);
+        // Qt reserves an extra edge pixel when wrapping icon cells at exact multiples.
+        cell = std::max(72, (width - 1) / columns);
+    }
     if (list->gridSize() == QSize(cell, cell)) {
         return;
     }
@@ -1223,6 +1234,8 @@ public:
     // Called as a drag starts from this view, so the gallery can record the
     // rows being dragged before any drop target is known.
     std::function<void()> onDragStart;
+    // Ctrl + wheel over the picture grid steps the tile size preference.
+    std::function<void(int)> onTileZoom;
 
     void setChromeInset(const int top, const int bottom) {
         if (chromeTop_ == top && chromeBottom_ == bottom) {
@@ -1245,6 +1258,15 @@ protected:
         QListWidget::resizeEvent(event);
         layoutInstagramGrid(this);
     }
+    void wheelEvent(QWheelEvent* event) override {
+        if (viewMode() == QListView::IconMode && event->modifiers().testFlag(Qt::ControlModifier)
+            && onTileZoom && event->angleDelta().y() != 0) {
+            onTileZoom(event->angleDelta().y() > 0 ? 1 : -1);
+            event->accept();
+            return;
+        }
+        QListWidget::wheelEvent(event);
+    }
 
 private:
     int chromeTop_{-1};
@@ -1265,6 +1287,29 @@ protected:
             onDragStart();
         }
         QTreeWidget::startDrag(actions);
+    }
+};
+
+// Sidebar folder drags carry just the vault folder id, so the tab strip can
+// open that folder in a new tab without a model pointer.
+constexpr char kFolderDragMime[] = "application/x-mvpvault-folder-id";
+
+class FolderTreeWidget final : public QTreeWidget {
+public:
+    using QTreeWidget::QTreeWidget;
+
+protected:
+    void startDrag(Qt::DropActions) override {
+        auto* item = currentItem();
+        if (item == nullptr) {
+            return;
+        }
+        auto* mime = new QMimeData();
+        mime->setData(QString::fromLatin1(kFolderDragMime),
+            QByteArray::number(item->data(0, Qt::UserRole).toLongLong()));
+        QDrag drag(this);
+        drag.setMimeData(mime);
+        drag.exec(Qt::CopyAction);
     }
 };
 
@@ -1829,7 +1874,7 @@ public:
             " font: 600 13px \"Segoe UI\"; padding: 4px 2px; }"));
         title_ = new QLabel(this);
         title_->setStyleSheet(QStringLiteral(
-            "color: white; background: transparent; font: 600 15px \"Segoe UI\";"));
+            "color: palette(window-text); background: transparent; font: 600 15px \"Segoe UI\";"));
         bar->addWidget(back_);
         bar->addSpacing(8);
         bar->addWidget(title_, 1);
@@ -1854,7 +1899,7 @@ public:
         column->addWidget(editor_, 1);
         editor_->setAccessibleName(tr("Document text"));
         mode_ = new QLabel(this);
-        mode_->setStyleSheet(QStringLiteral("background:transparent; color:#aeaeb2; font:12px 'Segoe UI';"));
+        mode_->setStyleSheet(QStringLiteral("background:transparent; color:palette(text); font:12px 'Segoe UI';"));
         bar->insertWidget(3, mode_);
         find_ = new QLineEdit(this);
         find_->setPlaceholderText(tr("Find in document"));
@@ -2149,6 +2194,46 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
 #endif
     if (handleExplorerDrag(watched, event)) {
         return true;
+    }
+    if (event->type() == QEvent::MouseButtonRelease && explorer_ != nullptr
+        && vault_ && vault_->is_unlocked() && !pluginFolder_) {
+        auto* mouse = static_cast<QMouseEvent*>(event);
+        if (mouse->button() == Qt::MiddleButton) {
+            std::int64_t folderId = -1;
+            const QPoint global = mouse->globalPos();
+            if (detailsTree_ != nullptr
+                && (watched == detailsTree_ || watched == detailsTree_->viewport())) {
+                auto* item = detailsTree_->itemAt(
+                    detailsTree_->viewport()->mapFromGlobal(global));
+                if (item != nullptr) {
+                    const int kind = item->data(0, Qt::UserRole + 12).toInt();
+                    const auto role = item->data(0, Qt::UserRole).toLongLong();
+                    if (kind == 1) folderId = -role;
+                    else if (kind == 2) folderId = role;
+                }
+            } else if (iconList_ != nullptr
+                && (watched == iconList_ || watched == iconList_->viewport())) {
+                auto* item = iconList_->itemAt(
+                    iconList_->viewport()->mapFromGlobal(global));
+                if (item != nullptr) {
+                    const int kind = item->data(Qt::UserRole + 12).toInt();
+                    const auto role = item->data(Qt::UserRole).toLongLong();
+                    if (kind == 1) folderId = -role;
+                    else if (kind == 2) folderId = role;
+                }
+            } else if (folderTree_ != nullptr
+                && (watched == folderTree_ || watched == folderTree_->viewport())) {
+                auto* item = folderTree_->itemAt(
+                    folderTree_->viewport()->mapFromGlobal(global));
+                if (item != nullptr) {
+                    folderId = item->data(0, Qt::UserRole).toLongLong();
+                }
+            }
+            if (folderId >= 0) {
+                explorer_->openInNewTab(folderId);
+                return true;
+            }
+        }
     }
     if (galleryStack_ != nullptr && watched == galleryStack_->parentWidget()
         && event->type() == QEvent::Resize) {
@@ -2539,7 +2624,7 @@ void MainWindow::addCaptionButtons(QWidget* host, QHBoxLayout* row) {
 
 void MainWindow::updateCaption() {
     if (!captionBar_) return;
-    const bool explorerPage = explorerCaption_ && unlockedPage_
+    const bool explorerPage = !networkMode_ && explorerCaption_ && unlockedPage_
         && pages_->currentWidget() == unlockedPage_ && contentStack_->currentWidget() == pages_
         && !explorerCaption_->isHidden();
     captionBar_->setVisible(!isFullScreen() && !explorerPage);
@@ -2863,10 +2948,26 @@ QWidget* MainWindow::buildUnlockedPage() {
                 "QPushButton[sharing=\"true\"] { background: rgba(38, 114, 200, 90); }"));
         return button;
     };
+    const auto makeIconToolButton = [](QWidget* parent, const QString& icon,
+                                       const QString& tip) {
+        auto* button = new QToolButton(parent);
+        icons::apply(button, icon, icons::Tone::Normal);
+        button->setIconSize(QSize(22, 22));
+        button->setFixedSize(36, 36);
+        button->setCursor(Qt::PointingHandCursor);
+        button->setFocusPolicy(Qt::NoFocus);
+        button->setToolTip(tip);
+        button->setAccessibleName(tip);
+        button->setStyleSheet(QStringLiteral(
+            "QToolButton { background: transparent; border: none; border-radius: 18px; padding: 0; min-height: 36px; max-height: 36px; }"
+            "QToolButton:hover { background: rgba(255, 255, 255, 28); }"
+            "QToolButton:disabled { background: transparent; }"));
+        return button;
+    };
     // Offered only once GitHub has a newer release, the way the phone puts a
     // download icon in its library header.
-    updateButton_ = makeIconButton(toolbar, QStringLiteral("arke/update"),
-        QStringLiteral("Check for a newer version"), false);
+    updateButton_ = makeIconToolButton(toolbar, QStringLiteral("arke/update"),
+        QStringLiteral("Check for a newer version"));
     updateButton_->hide();
     importButton_ = makeIconButton(toolbar, QStringLiteral("arke/plus"),
         QStringLiteral("Add files to this vault"), false);
@@ -2910,23 +3011,19 @@ QWidget* MainWindow::buildUnlockedPage() {
     titleRow->addWidget(libraryTitle);
     titleRow->addStretch(1);
     titleRow->addWidget(importButton_);
-    auto* syncButton = new QToolButton(toolbar);
-    syncButton->setObjectName(QStringLiteral("syncSection"));
-    syncButton->setText(QStringLiteral("Sync"));
-    syncButton->setToolTip(QStringLiteral("Sync this vault with your account"));
-    connect(syncButton, &QToolButton::clicked, this, &MainWindow::openSync);
     pluginMusicButton_ = new QToolButton(toolbar);
     pluginMusicButton_->setText(QStringLiteral("Music"));
     pluginMusicButton_->setObjectName(QStringLiteral("musicSection"));
     pluginMusicButton_->setToolTip(QStringLiteral("Your music library"));
     connect(pluginMusicButton_, &QToolButton::clicked, this, &MainWindow::openMusicLibrary);
-    extensionToolsButton_ = makeIconButton(toolbar, QStringLiteral("arke/bolt"), QStringLiteral("Tools"), false);
+    extensionToolsButton_ = makeIconToolButton(toolbar, QStringLiteral("arke/bolt"),
+        QStringLiteral("Tools"));
     extensionToolsButton_->setObjectName(QStringLiteral("toolsSection"));
     bool toolsEnabled = false;
     for (const auto& manifest : pluginHost_->manifests())
         toolsEnabled |= manifest.protocol == "megavault-actions-v1" && pluginHost_->enabled(manifest.id);
     extensionToolsButton_->setVisible(toolsEnabled);
-    connect(extensionToolsButton_, &QPushButton::clicked, this, [this] { openExtensionTools(); });
+    connect(extensionToolsButton_, &QToolButton::clicked, this, [this] { openExtensionTools(); });
     toolbarLayout->addLayout(titleRow);
 
     searchEdit_->setPlaceholderText(QStringLiteral("Search names or tags"));
@@ -2974,11 +3071,28 @@ QWidget* MainWindow::buildUnlockedPage() {
     sortButton_->setStyleSheet(QStringLiteral(
         "QPushButton { min-height: 32px; padding: 0 12px; border-radius: 16px;"
         " background: transparent; border: none; color: #2672c8; }"));
+    tileSizeCombo_ = new QComboBox(toolbar);
+    tileSizeCombo_->setObjectName(QStringLiteral("tileSize"));
+    tileSizeCombo_->setAccessibleName(QStringLiteral("Tile size"));
+    tileSizeCombo_->setToolTip(QStringLiteral("Tile size in Icon view (Ctrl + wheel over tiles)"));
+    tileSizeCombo_->setFixedHeight(32);
+    tileSizeCombo_->setMinimumWidth(84);
+    tileSizeCombo_->setMaximumWidth(108);
+    tileSizeCombo_->addItem(QStringLiteral("Default"), 0);
+    tileSizeCombo_->addItem(QStringLiteral("Small"), 112);
+    tileSizeCombo_->addItem(QStringLiteral("Medium"), 156);
+    tileSizeCombo_->addItem(QStringLiteral("Large"), 220);
+    tileSizeCombo_->addItem(QStringLiteral("Extra large"), 300);
+    const int savedTile = QSettings().value(QStringLiteral("gallery/tileSize"), 0).toInt();
+    const int tileIndex = tileSizeCombo_->findData(savedTile);
+    tileSizeCombo_->setCurrentIndex(tileIndex < 0 ? 0 : tileIndex);
+    tileSizeCombo_->hide();
     auto* filterRow = new QHBoxLayout();
     filterRow->setSpacing(8);
     filterRow->addWidget(searchEdit_, 1);
     filterRow->addWidget(sortButton_);
     filterRow->addWidget(modeHost);
+    filterRow->addWidget(tileSizeCombo_);
     filterRow->addWidget(tagFilterButton_);
     toolbarLayout->addLayout(filterRow);
 
@@ -3021,13 +3135,28 @@ QWidget* MainWindow::buildUnlockedPage() {
     detailsTree_->setSortingEnabled(false);
     detailsTree_->header()->setSectionsClickable(true);
     detailsTree_->header()->setSortIndicatorShown(true);
+    detailsTree_->header()->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(detailsTree_->header(), &QHeaderView::sectionClicked, this, [this](const int section) {
         if (section >= 0 && section <= 6) {
             applyGallerySort(section);
         }
     });
+    connect(detailsTree_->header(), &QWidget::customContextMenuRequested, this,
+        [this](const QPoint& position) {
+            showGalleryColumnsMenu(detailsTree_->header()->mapToGlobal(position));
+        });
     iconList_ = new IconGrid(page);
     static_cast<IconGrid*>(iconList_)->onDragStart = [this] { captureDragPayload(false); };
+    static_cast<IconGrid*>(iconList_)->onTileZoom = [this](int step) {
+        if (tileSizeCombo_ == nullptr) {
+            return;
+        }
+        const int index = std::clamp(tileSizeCombo_->currentIndex() + step, 0,
+            tileSizeCombo_->count() - 1);
+        if (index != tileSizeCombo_->currentIndex()) {
+            tileSizeCombo_->setCurrentIndex(index);
+        }
+    };
     iconList_->setObjectName(QStringLiteral("gallery"));
     iconList_->setItemDelegate(new InstagramDelegate(iconList_));
     // The provider folder's Download buttons are widgets over rows: keep them on
@@ -3058,6 +3187,61 @@ QWidget* MainWindow::buildUnlockedPage() {
     galleryStack_ = new QStackedWidget(page);
     galleryStack_->addWidget(detailsTree_);
     galleryStack_->addWidget(iconList_);
+    networkBrowser_ = new NetworkBrowser(page);
+    networkBrowser_->hide();
+    connect(networkBrowser_, &NetworkBrowser::togglePaneRequested, this, [this] {
+        setFolderPaneCollapsed(!folderPaneCollapsed_);
+    });
+    connect(networkBrowser_, &NetworkBrowser::backRequested, this, [this] { leaveNetworkMode(); });
+    connect(networkBrowser_, &NetworkBrowser::importRequested, this, [this](const QString& localPath) {
+        if (batchBusy_) {
+            showNotice(QStringLiteral("Wait for the current import to finish first."));
+            return;
+        }
+        std::vector<std::filesystem::path> sources;
+        sources.push_back(pathFromText(localPath));
+        beginImportMany(std::move(sources), currentFolderId_);
+    });
+    connect(networkBrowser_, &NetworkBrowser::connected, this, [this] {
+        if (activeNetworkId_.isEmpty() || networkRememberSaved_) return;
+        for (const auto& location : loadNetworkLocations()) {
+            if (location.id != activeNetworkId_) continue;
+            if (location.remember) {
+                QString error;
+                if (!rememberNetworkCredential(location, activeNetworkPassword_, &error)
+                    && !error.isEmpty()) {
+                    showNotice(error);
+                }
+            }
+            networkRememberSaved_ = true;
+            break;
+        }
+    });
+    connect(networkBrowser_, &NetworkBrowser::signInRequested, this, [this] {
+        if (activeNetworkId_.isEmpty()) return;
+        NetworkLocation location;
+        bool found = false;
+        for (const auto& entry : loadNetworkLocations()) {
+            if (entry.id == activeNetworkId_) {
+                location = entry;
+                found = true;
+                break;
+            }
+        }
+        if (!found) return;
+        QString password;
+        if (!promptNetworkSignIn(location, &password)) return;
+        activeNetworkPassword_ = password;
+        networkRememberSaved_ = false;
+        if (location.protocol == QStringLiteral("smb")) {
+            QString error;
+            if (!connectSmb(location, password, &error)) {
+                showNotice(error);
+                return;
+            }
+        }
+        networkBrowser_->setLocation(location, password);
+    });
     // The footer follows the selection: four selected files report their own
     // combined size instead of the whole folder's.
     connect(iconList_, &QListWidget::itemSelectionChanged, this, [this] {
@@ -3093,6 +3277,10 @@ QWidget* MainWindow::buildUnlockedPage() {
     auto* paneLayout = new QVBoxLayout(folderPane_);
     paneLayout->setContentsMargins(6, 6, 6, 6);
     paneLayout->setSpacing(4);
+    networkPanel_ = new NetworkPanel(folderPane_);
+    paneLayout->insertWidget(0, networkPanel_);
+    connect(networkPanel_, &NetworkPanel::locationChosen, this,
+        [this](const NetworkLocation& location) { openNetworkLocation(location); });
     auto* paneHeader = new QHBoxLayout();
     paneHeader->setContentsMargins(6, 0, 0, 0);
     paneHeader->setSpacing(2);
@@ -3109,8 +3297,10 @@ QWidget* MainWindow::buildUnlockedPage() {
     folderPaneToggle_->setCursor(Qt::PointingHandCursor);
     paneHeader->addWidget(folderPaneLabel_, 1);
     paneHeader->addWidget(folderPaneToggle_, 0, Qt::AlignRight);
-    folderTree_ = new QTreeWidget(folderPane_);
+    folderTree_ = new FolderTreeWidget(folderPane_);
     folderTree_->setObjectName(QStringLiteral("folderTree"));
+    folderTree_->setDragEnabled(true);
+    folderTree_->setDragDropMode(QAbstractItemView::DragDrop);
     folderTree_->setHeaderHidden(true);
     folderTree_->setRootIsDecorated(true);
     folderTree_->setIndentation(14);
@@ -3218,7 +3408,7 @@ QWidget* MainWindow::buildUnlockedPage() {
     statusLayout->addWidget(galleryStatus_);
 
     connect(lockButton, &QPushButton::clicked, this, [this] { lockVault(); });
-    connect(updateButton_, &QPushButton::clicked, this, [this] { beginUpdateInstall(); });
+    connect(updateButton_, &QToolButton::clicked, this, [this] { beginUpdateInstall(); });
     connect(importButton_, &QPushButton::clicked, this, [this] {
         CommandPopup menu(this);
         icons::apply(menu.addCommand(QStringLiteral("Import files…"), 1), QStringLiteral("arke/open"));
@@ -3298,6 +3488,19 @@ QWidget* MainWindow::buildUnlockedPage() {
             // Coalesce rapid checkmark changes just like gallery text search.
             searchTimer_->start();
         });
+    connect(tagFilterButton_, &TagFilterButton::addTagRequested,
+        this, [this](const QString& name) {
+            if (!vault_ || !vault_->is_unlocked()) {
+                return;
+            }
+            const auto created = vault_->create_tag(name.toStdString());
+            if (!created) {
+                showStatus(QString::fromUtf8(
+                    core::user_message(created.error().code).data()), true);
+                return;
+            }
+            refreshTagFilter();
+        });
     connect(searchEdit_, &QLineEdit::textChanged, this, [this](const QString& text) {
         searchText_ = text.trimmed();
         searchTimer_->start();
@@ -3359,8 +3562,23 @@ QWidget* MainWindow::buildUnlockedPage() {
     if (sortKey_ < 0 || sortKey_ > 6) {
         sortKey_ = 0;
     }
+    hiddenGalleryColumns_ = settings.value(QStringLiteral("gallery/hiddenColumns"), 0).toInt() & 0x7e;
+    applyGalleryColumnPreferences();
+    connect(tileSizeCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
+        if (tileSizeCombo_ == nullptr) {
+            return;
+        }
+        QSettings().setValue(QStringLiteral("gallery/tileSize"), tileSizeCombo_->currentData().toInt());
+        if (iconList_ == nullptr || iconList_->viewMode() != QListView::IconMode) {
+            return;
+        }
+        layoutInstagramGrid(iconList_);
+        iconList_->doItemsLayout();
+        iconList_->viewport()->update();
+        decorateVisible();
+    });
     galleryPreview_ = new GalleryPreview(detailsTree_, iconList_, galleryStack_, page);
-    explorer_ = new LibraryExplorer(*this, page, galleryPreview_, QIcon(folderPixmap()), libraryTitle, modeHost, appMark, syncButton, lockButton);
+    explorer_ = new LibraryExplorer(*this, page, galleryPreview_, QIcon(folderPixmap()), libraryTitle, modeHost, appMark, lockButton);
     rebuildBreadcrumb();
     updateSortButton();
     const int saved_view = settings.value(QStringLiteral("gallery/viewMode"), explorer_->isEnabled() ? 0 : 1).toInt();
@@ -3398,6 +3616,22 @@ void MainWindow::layoutLibraryChrome() {
     const bool sidebar = explorer_ && explorer_->isEnabled();
     const int paneWidth = paneVisible ? (sidebar ? (folderPaneCollapsed_ ? 48 : 224)
                                                   : (folderPaneCollapsed_ ? 34 : 208)) : 0;
+    if (networkPanel_ != nullptr) {
+        networkPanel_->setVisible(paneVisible && !folderPaneCollapsed_
+            && vault_ && vault_->is_unlocked());
+    }
+    if (networkMode_ && networkBrowser_ != nullptr) {
+        const int paneInset = sidebar ? 0 : (folderPaneCollapsed_ ? 4 : 8);
+        if (paneVisible) {
+            folderPane_->setGeometry(paneInset, 0, std::max(0, paneWidth - paneInset), page->height());
+        }
+        networkBrowser_->setGeometry(paneWidth, 0,
+            std::max(0, page->width() - paneWidth), page->height());
+        networkBrowser_->show();
+        networkBrowser_->raise();
+        if (sidebar && paneVisible) folderPane_->raise();
+        return;
+    }
     const int rightWidth = explorer_ ? explorer_->arrange(paneWidth, topHeight, bottomHeight) : 0;
     const int galleryWidth = std::max(0, page->width() - paneWidth - rightWidth);
     if (paneVisible) {
@@ -3440,6 +3674,9 @@ void MainWindow::layoutLibraryChrome() {
 }
 
 void MainWindow::setViewMode(const int index) {
+    if (tileSizeCombo_ != nullptr) {
+        tileSizeCombo_->setVisible(index == 1);
+    }
     switch (index) {
     case 0: // Details
         galleryStack_->setCurrentWidget(detailsTree_);
@@ -3487,6 +3724,58 @@ void MainWindow::setViewMode(const int index) {
     }
     QSettings settings;
     settings.setValue(QStringLiteral("gallery/viewMode"), index);
+}
+
+void MainWindow::applyGalleryColumnPreferences() {
+    if (detailsTree_ == nullptr) {
+        return;
+    }
+    detailsTree_->showColumn(0);
+    for (int column = 1; column <= 6; ++column) {
+        detailsTree_->setColumnHidden(column, (hiddenGalleryColumns_ & (1 << column)) != 0);
+    }
+}
+
+void MainWindow::showGalleryColumnsMenu(const QPoint& global_position) {
+    if (detailsTree_ == nullptr) {
+        return;
+    }
+    static const QStringList labels{
+        QStringLiteral("Name"), QStringLiteral("Size"), QStringLiteral("Duration"),
+        QStringLiteral("Resolution"), QStringLiteral("Codec"), QStringLiteral("Tags"),
+        QStringLiteral("Imported")};
+    QMenu menu(this);
+    menu.setObjectName(QStringLiteral("columnsMenu"));
+    for (int column = 0; column < labels.size(); ++column) {
+        QAction* action = menu.addAction(labels.at(column));
+        action->setCheckable(true);
+        action->setData(column);
+        action->setEnabled(column != 0);
+        action->setChecked(column == 0
+            || (hiddenGalleryColumns_ & (1 << column)) == 0);
+    }
+    menu.addSeparator();
+    QAction* showAll = menu.addAction(QStringLiteral("Show all columns"));
+    QAction* chosen = menu.exec(global_position);
+    if (chosen == nullptr) {
+        return;
+    }
+    if (chosen == showAll) {
+        hiddenGalleryColumns_ = 0;
+    } else {
+        const int column = chosen->data().toInt();
+        if (column >= 1 && column <= 6) {
+            hiddenGalleryColumns_ ^= (1 << column);
+        }
+    }
+    hiddenGalleryColumns_ &= 0x7e;
+    QSettings().setValue(QStringLiteral("gallery/hiddenColumns"), hiddenGalleryColumns_);
+    applyGalleryColumnPreferences();
+    if (explorer_ != nullptr && explorer_->isEnabled()) {
+        explorer_->refreshColumns();
+    } else {
+        layoutLibraryChrome();
+    }
 }
 
 void MainWindow::updateSortButton() {
@@ -4140,6 +4429,14 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
         }
         return;
     }
+    const bool detailsView = galleryStack_ != nullptr
+        && galleryStack_->currentWidget() == detailsTree_;
+    const auto addColumnsCommand = [&] {
+        if (detailsView) {
+            menu.divider();
+            menu.row(QStringLiteral("Edit columns…"), 20, QStringLiteral("arke/view-columns"));
+        }
+    };
     if (!on_item || kind == 2) {
         menu.row(QStringLiteral("New folder"), 1, QStringLiteral("arke/folder-plus"));
         menu.row(QStringLiteral("New note"), 2, QStringLiteral("square-pen"));
@@ -4150,6 +4447,7 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
         if (!cutItems_.empty()) {
             menu.row(QStringLiteral("Paste"), 6, QStringLiteral("arke/copy"), QStringLiteral("Ctrl+V"));
         }
+        addColumnsCommand();
         switch (menu.execAt(global_position)) {
         case 1:
             beginNewFolder();
@@ -4169,6 +4467,9 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
         case 6:
             pasteCutSelection();
             break;
+        case 20:
+            showGalleryColumnsMenu(global_position);
+            break;
         default:
             break;
         }
@@ -4187,6 +4488,7 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
         menu.row(QStringLiteral("Move to…"), 3, QStringLiteral("arke/folder"));
         menu.divider();
         menu.row(QStringLiteral("Export as package…"), 5, QStringLiteral("arke/external"));
+        addColumnsCommand();
         switch (menu.execAt(global_position)) {
         case 1:
             openFolder(folder_id);
@@ -4213,6 +4515,9 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
             break;
         case 5:
             beginExportPackage(folder_id);
+            break;
+        case 20:
+            showGalleryColumnsMenu(global_position);
             break;
         default:
             break;
@@ -4245,6 +4550,7 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
                        : QStringLiteral("Restore to folder…"), 5, QStringLiteral("arke/undo"));
     menu.divider();
     menu.row(QStringLiteral("Export as package…"), 7, QStringLiteral("arke/external"));
+    addColumnsCommand();
     switch (menu.execAt(global_position)) {
     case 1:
         beginPlayback(video_id);
@@ -4277,6 +4583,9 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
         break;
     case 6:
         beginRemoveSelected();
+        break;
+    case 20:
+        showGalleryColumnsMenu(global_position);
         break;
     default:
         break;
@@ -5482,6 +5791,11 @@ void MainWindow::openSettings() {
                 explorer_->applyColors();
             }
             update();
+        });
+        connect(page, &SettingsDialog::musicPlayerChanged, this, [this] {
+            if (musicWindow_ != nullptr) {
+                musicWindow_->reloadDisplaySettings();
+            }
         });
         connect(page, &SettingsDialog::updateCheckRequested, this, [this] { beginUpdateCheck(true); });
         // A template is a record document, so the record editor is the editor for it.
@@ -6757,7 +7071,11 @@ bool MainWindow::handleExplorerDrag(QObject* watched, QEvent* event) {
     const bool on_crumb = crumb != nullptr && crumb->property("mvpDropFolder").isValid();
     const bool on_tree = folderTree_ != nullptr
         && (watched == folderTree_ || watched == folderTree_->viewport());
-    if (!on_details && !on_icons && !on_crumb && !on_tree) {
+    QTabBar* explorerTabs = explorer_ != nullptr ? explorer_->tabBar() : nullptr;
+    const bool on_tabs = explorerTabs != nullptr
+        && (watched == explorerTabs || watched == explorerTabs->parentWidget()
+            || watched == explorerCaption_);
+    if (!on_details && !on_icons && !on_crumb && !on_tree && !on_tabs) {
         return false;
     }
     if (event->type() == QEvent::DragLeave) {
@@ -6775,8 +7093,50 @@ bool MainWindow::handleExplorerDrag(QObject* watched, QEvent* event) {
     auto* drop = static_cast<QDropEvent*>(event);
     const bool internal = drop->source() == detailsTree_ || drop->source() == iconList_;
     const bool external = drop->mimeData()->hasUrls();
-    if (!internal && !external) {
+    const QByteArray folderMime = drop->mimeData()->data(QString::fromLatin1(kFolderDragMime));
+    const bool folderDrag = !folderMime.isEmpty();
+    if (!internal && !external && !folderDrag) {
         return false;
+    }
+    if (on_tabs) {
+        // Dropping a folder row on the tab strip opens it in a fresh tab, like
+        // a browser. Nothing moves, so the drop action is Copy.
+        std::int64_t folderId = -1;
+        if (internal && explorer_ != nullptr) {
+            const auto rows = dragPayloadValid_ ? dragPayload_ : selectedRows();
+            for (const auto& row : rows) {
+                if (row.first == 1 && row.second < 0) {
+                    folderId = -row.second;
+                    break;
+                }
+                if (row.first == 2 && row.second > 0) {
+                    folderId = row.second;
+                    break;
+                }
+            }
+        } else if (folderDrag) {
+            bool ok = false;
+            const auto parsed = folderMime.toLongLong(&ok);
+            if (ok) {
+                folderId = parsed;
+            }
+        }
+        if (folderId < 0 || explorer_ == nullptr) {
+            drop->ignore();
+            return true;
+        }
+        if (event->type() == QEvent::Drop) {
+            clearDragPayload();
+            explorer_->openInNewTab(folderId);
+        }
+        drop->setDropAction(Qt::CopyAction);
+        drop->accept();
+        return true;
+    }
+    if (folderDrag) {
+        // Sidebar folder drags only target the tab strip.
+        drop->ignore();
+        return true;
     }
 
     const auto rejectPhoneDrop = [this, event, drop] {
@@ -6928,9 +7288,90 @@ void MainWindow::dropEvent(QDropEvent* event) {
 
 void MainWindow::openFolder(const std::int64_t folder_id) {
     if (pluginFolder_) return;
+    if (networkMode_) leaveNetworkMode();
     if (explorer_) explorer_->visit(std::max<std::int64_t>(0, folder_id));
     currentFolderId_ = folder_id < 0 ? 0 : folder_id;
     refreshGallery();
+}
+
+bool MainWindow::promptNetworkSignIn(NetworkLocation& location, QString* password) {
+    QString seeded;
+    lookupNetworkPassword(location, &seeded);
+    NetworkLocationDialog dialog(NetworkLocationDialog::Mode::SignIn, location, seeded, this);
+    if (dialog.exec() != QDialog::Accepted) return false;
+    location = dialog.location();
+    *password = dialog.password();
+    setNetworkSessionPassword(location.id, *password);
+    auto saved = loadNetworkLocations();
+    bool changed = false;
+    for (auto& entry : saved) {
+        if (entry.id != location.id) continue;
+        entry.username = location.username;
+        entry.remember = location.remember;
+        entry.allowSelfSigned = location.allowSelfSigned;
+        changed = true;
+        break;
+    }
+    if (changed) saveNetworkLocations(saved);
+    if (networkPanel_ != nullptr) networkPanel_->reload();
+    return true;
+}
+
+void MainWindow::openNetworkLocation(const NetworkLocation& chosen) {
+    if (!vault_ || !vault_->is_unlocked()) return;
+    if (pluginFolder_) leavePluginFolder();
+    NetworkLocation location = chosen;
+    QString password;
+    QString error;
+    if (!lookupNetworkPassword(location, &password, &error)) {
+        if (!promptNetworkSignIn(location, &password)) return;
+    }
+    if (location.protocol == QStringLiteral("smb")) {
+        QString connectError;
+        if (!connectSmb(location, password, &connectError)) {
+            showNotice(connectError);
+            if (!promptNetworkSignIn(location, &password)) return;
+            if (!connectSmb(location, password, &connectError)) {
+                showNotice(connectError);
+                return;
+            }
+        }
+    }
+    activeNetworkId_ = location.id;
+    activeNetworkPassword_ = password;
+    networkRememberSaved_ = false;
+    networkMode_ = true;
+    if (explorer_) explorer_->setRemoteMode(networkMode_);
+    updateCaption();
+    if (libraryTop_ != nullptr) libraryTop_->hide();
+    if (libraryBottom_ != nullptr) libraryBottom_->hide();
+    if (galleryStack_ != nullptr) galleryStack_->hide();
+    if (networkBrowser_ != nullptr) {
+        networkBrowser_->show();
+        networkBrowser_->raise();
+    }
+    layoutLibraryChrome();
+    if (networkBrowser_ != nullptr) {
+        networkBrowser_->setLocation(location, password);
+    }
+}
+
+void MainWindow::leaveNetworkMode() {
+    if (!networkMode_) return;
+    networkMode_ = false;
+    if (auto* locations = networkPanel_->findChild<QListWidget*>(QStringLiteral("networkList")))
+        locations->clearSelection();
+    if (explorer_) explorer_->setRemoteMode(networkMode_);
+    updateCaption();
+    if (networkBrowser_ != nullptr) {
+        networkBrowser_->clear();
+        networkBrowser_->hide();
+    }
+    if (libraryTop_ != nullptr) libraryTop_->show();
+    if (libraryBottom_ != nullptr) libraryBottom_->show();
+    if (galleryStack_ != nullptr) galleryStack_->show();
+    layoutLibraryChrome();
+    restoreGalleryFocus();
 }
 
 namespace {
@@ -8947,8 +9388,6 @@ void MainWindow::beginPdf(
             QTimer::singleShot(0, this, [this] { restoreGalleryFocus(); });
         });
         connect(window, &PdfWindow::closeRequested, this, [this] { closePdf(); });
-        connect(window, &PdfWindow::previousRequested, this, [this] { stepPlayback(-1); });
-        connect(window, &PdfWindow::nextRequested, this, [this] { stepPlayback(1); });
         connect(window, &PdfWindow::detachRequested, this, [this] { popPdf(); });
         connect(window, &PdfWindow::dockRequested, this, [this] { embedPdf(); });
         pdfWindow_ = window;
@@ -9308,6 +9747,8 @@ void MainWindow::showUnlocked() {
     unlockedLocation_->setText(
         QStringLiteral("Vault: %1").arg(leaf.isEmpty() ? rootText : leaf));
     unlockedLocation_->setToolTip(rootText);
+    if (networkMode_) leaveNetworkMode();
+    if (networkPanel_ != nullptr) networkPanel_->reload();
     fadeStack(pages_, unlockedPage_);
     resetAutoLock();
     tagFilterNames_.clear();
@@ -10247,6 +10688,11 @@ void MainWindow::lockVault() {
         delete page;
     }
     closeSync(); // A hidden-but-shared vault must not keep desktop sync running.
+    leaveNetworkMode();
+    clearNetworkSessionPasswords();
+    activeNetworkId_.clear();
+    activeNetworkPassword_.clear();
+    networkRememberSaved_ = false;
     if (pluginMusic_) { pluginMusic_->setVault({}); contentStack_->setCurrentWidget(pages_); }
     if (soundCloud_) { soundCloud_->setVault({}); contentStack_->setCurrentWidget(pages_); }
     if (musicLibrary_) {

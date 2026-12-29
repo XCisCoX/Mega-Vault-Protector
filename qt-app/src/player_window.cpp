@@ -365,13 +365,19 @@ class PlayerCaptionButton final : public QAbstractButton {
 public:
     explicit PlayerCaptionButton(const PlayerCaptionGlyph glyph, QWidget* parent = nullptr)
         : QAbstractButton(parent), glyph_(glyph) {
-        setFixedSize(44, 32);
+        setFixedSize(34, 40);
+        setGlyph(glyph);
         setFocusPolicy(Qt::NoFocus);
         setCursor(Qt::ArrowCursor);
     }
 
     void setGlyph(const PlayerCaptionGlyph glyph) {
         glyph_ = glyph;
+        const QString label = glyph == PlayerCaptionGlyph::Close ? tr("Close")
+            : glyph == PlayerCaptionGlyph::Minimize ? tr("Minimize")
+            : glyph == PlayerCaptionGlyph::Maximize ? tr("Maximize") : tr("Restore");
+        setAccessibleName(label);
+        setToolTip(label);
         update();
     }
 
@@ -381,30 +387,21 @@ protected:
 
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
         const bool close = glyph_ == PlayerCaptionGlyph::Close;
         if (underMouse()) {
-            painter.fillRect(rect(), close ? QColor(232, 17, 35) : QColor(255, 255, 255, 24));
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(close ? QColor(212, 46, 56) : QColor(138, 139, 148, isDown() ? 70 : 42));
+            painter.drawRoundedRect(rect().adjusted(1, 5, -1, -5), 6, 6);
         }
-        painter.setPen(QPen(Qt::white, 1.0));
-        painter.setBrush(Qt::NoBrush);
-        const QPointF center(width() / 2.0, height() / 2.0);
-        switch (glyph_) {
-        case PlayerCaptionGlyph::Minimize:
-            painter.drawLine(QPointF(center.x() - 5, center.y()), QPointF(center.x() + 5, center.y()));
-            break;
-        case PlayerCaptionGlyph::Maximize:
-            painter.drawRoundedRect(QRectF(center.x() - 5, center.y() - 5, 10, 10), 1.5, 1.5);
-            break;
-        case PlayerCaptionGlyph::Restore:
-            painter.drawRoundedRect(QRectF(center.x() - 5, center.y() - 2, 8, 8), 1.2, 1.2);
-            painter.drawLine(QPointF(center.x() - 2, center.y() - 4), QPointF(center.x() + 5, center.y() - 4));
-            painter.drawLine(QPointF(center.x() + 5, center.y() - 4), QPointF(center.x() + 5, center.y() + 3));
-            break;
-        case PlayerCaptionGlyph::Close:
-            painter.drawLine(QPointF(center.x() - 5, center.y() - 5), QPointF(center.x() + 5, center.y() + 5));
-            painter.drawLine(QPointF(center.x() + 5, center.y() - 5), QPointF(center.x() - 5, center.y() + 5));
-            break;
-        }
+        QColor ink = palette().color(QPalette::WindowText);
+        ink.setAlpha(underMouse() ? 255 : 195);
+        const auto name = glyph_ == PlayerCaptionGlyph::Minimize ? QStringLiteral("arke/win-min")
+            : glyph_ == PlayerCaptionGlyph::Maximize ? QStringLiteral("arke/win-max")
+            : glyph_ == PlayerCaptionGlyph::Restore ? QStringLiteral("arke/win-restore")
+            : QStringLiteral("arke/win-close");
+        icons::lucideSolid(name, close && underMouse() ? QColor(Qt::white) : ink)
+            .paint(&painter, QRect((width() - 16) / 2, (height() - 16) / 2, 16, 16));
     }
 
 private:
@@ -517,24 +514,30 @@ PlayerWindow::PlayerWindow(
     layout->setSpacing(0);
 
     windowCaption_ = new QWidget(this);
-    windowCaption_->setFixedHeight(32);
+    windowCaption_->setFixedHeight(40);
     windowCaption_->setObjectName(QStringLiteral("playerCaption"));
     windowCaption_->setAttribute(Qt::WA_StyledBackground, true);
     windowCaption_->setStyleSheet(QStringLiteral(
-        "QWidget#playerCaption { background: #000000; border: none; }"));
+        "QWidget#playerCaption { background: palette(button); border: none;"
+        " border-bottom: 1px solid rgba(135, 135, 145, 35); }"));
     auto* captionLayout = new QHBoxLayout(windowCaption_);
     captionLayout->setContentsMargins(14, 0, 0, 0);
     captionLayout->setSpacing(0);
     captionTitle_ = new QLabel(title, windowCaption_);
     captionTitle_->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    captionTitle_->setTextFormat(Qt::PlainText);
+    captionTitle_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     QFont captionFont(QStringLiteral("Segoe UI"));
     captionFont.setPointSize(9);
     captionTitle_->setFont(captionFont);
-    captionTitle_->setStyleSheet(QStringLiteral("color: rgba(255, 255, 255, 210); background: transparent;"));
+    captionTitle_->setStyleSheet(QStringLiteral("color: palette(text); background: transparent;"));
     captionLayout->addWidget(captionTitle_, 1);
     auto* minimize = new PlayerCaptionButton(PlayerCaptionGlyph::Minimize, windowCaption_);
     windowMax_ = new PlayerCaptionButton(PlayerCaptionGlyph::Maximize, windowCaption_);
     auto* closeCaption = new PlayerCaptionButton(PlayerCaptionGlyph::Close, windowCaption_);
+    minimize->setObjectName(QStringLiteral("playerCaptionMinimize"));
+    windowMax_->setObjectName(QStringLiteral("playerCaptionMaximize"));
+    closeCaption->setObjectName(QStringLiteral("playerCaptionClose"));
     captionLayout->addWidget(minimize);
     captionLayout->addWidget(windowMax_);
     captionLayout->addWidget(closeCaption);
@@ -1233,13 +1236,15 @@ void PlayerWindow::updatePopIcon() {
     if (popButton_ == nullptr) {
         return;
     }
-    popButton_->setIcon(telegram::icon(detached_
-        ? QStringLiteral("player_pip_enlarge") : QStringLiteral("player_pip"), Qt::white));
+    // A single PiP glyph means "toggle the floating viewer" in both directions;
+    // the old expand-arrows duplicate of fullscreen read as the same button.
+    popButton_->setIcon(telegram::icon(QStringLiteral("player_pip"), Qt::white));
     if (fullscreenButton_) {
         fullscreenButton_->setIcon(telegram::icon(fullscreen_ ? QStringLiteral("player_minimize")
             : QStringLiteral("player_fullscreen"), Qt::white));
     }
     popButton_->setToolTip(detached_ ? QStringLiteral("Play in the main window") : QStringLiteral("Pop out"));
+    popButton_->setAccessibleName(popButton_->toolTip());
 }
 
 void PlayerWindow::refreshTransportIcons() {
@@ -1294,15 +1299,11 @@ void PlayerWindow::presentViewer(QWidget* owner) {
         | Qt::WindowMaximizeButtonHint | Qt::WindowCloseButtonHint);
     setWindowModality(Qt::NonModal);
     setMinimumSize(480, 360);
-    // Window controls overlay the picture; no title-bar row takes space from it.
-    layout()->removeWidget(windowCaption_);
-    windowCaption_->setParent(surface_);
-    windowCaption_->layout()->setContentsMargins(0, 0, 0, 0);
-    captionTitle_->hide();
+    // The detached viewer gets a real title bar above the picture: the title
+    // and the window controls never overlap the video's top edge.
+    captionTitle_->show();
     if (auto* back = topOverlay_->findChild<QPushButton*>(QStringLiteral("playerBackToLibrary"))) back->hide();
-    windowCaption_->setFixedSize(132, 32);
-    windowCaption_->setStyleSheet(QStringLiteral(
-        "QWidget#playerCaption { background: transparent; border: none; }"));
+    windowCaption_->show();
     QScreen* target = owner ? QGuiApplication::screenAt(owner->mapToGlobal(owner->rect().center())) : nullptr;
     if (!target) target = QGuiApplication::primaryScreen();
     if (target) {
@@ -1364,6 +1365,9 @@ void PlayerWindow::prepareDock() {
         windowCaption_->hide();
     }
     updatePopIcon();
+    // Top overlay was hidden while the detached viewer used its title bar;
+    // bring the embedded chrome back immediately on redock.
+    showChrome();
 }
 
 void PlayerWindow::detach() {
@@ -1382,6 +1386,9 @@ void PlayerWindow::detach() {
         | Qt::WindowMaximizeButtonHint | Qt::WindowCloseButtonHint);
     if (windowCaption_ != nullptr) {
         windowCaption_->show();
+    }
+    if (captionTitle_ != nullptr) {
+        captionTitle_->show();
     }
     updatePopIcon();
     resize(960, 640);
@@ -2340,14 +2347,15 @@ void PlayerWindow::showChrome() {
         previousButton_->setVisible(previousButton_->isEnabled());
         nextButton_->setVisible(nextButton_->isEnabled());
     }
-    // Fullscreen is just the picture, and a photo has no title bar at all
-    // (Telegram puts the name at the bottom-left instead).
-    if (fullscreen_ || imageMode_) {
+    // Fullscreen is just the picture, a photo has no title bar at all
+    // (Telegram puts the name at the bottom-left instead), and the detached
+    // viewer carries its title in the dedicated caption row instead.
+    if (fullscreen_ || imageMode_ || viewerOverlay_) {
         topOverlay_->hide();
     } else {
         topOverlay_->show();
     }
-    if (viewerOverlay_ && !fullscreen_) {
+    if ((detached_ || viewerOverlay_) && !fullscreen_) {
         windowCaption_->show();
         windowCaption_->raise();
     }
@@ -2363,7 +2371,8 @@ void PlayerWindow::hideChrome() {
         return;
     }
     chromeVisible_ = false;
-    if (viewerOverlay_) windowCaption_->hide();
+    // The detached caption is a real title bar, not chrome: it stays visible
+    // when the playback overlays fade away.
     if (imageMode_) {
         topOverlay_->hide();
         controlsOverlay_->hide();
@@ -2389,13 +2398,8 @@ void PlayerWindow::layoutChrome() {
     }
     const int w = surface_->width();
     const int h = surface_->height();
-    const bool overlayCaption = detached_ && windowCaption_->parentWidget() == surface_;
-    topOverlay_->setGeometry(0, 0, overlayCaption ? std::max(0, w - 132) : w, 56);
-    if (overlayCaption) {
-        windowCaption_->move(w - 132, 0);
-        windowCaption_->raise();
-    }
-    const int titleRoom = topOverlay_->width() - (viewerOverlay_ ? 24 : 68);
+    topOverlay_->setGeometry(0, 0, w, 56);
+    const int titleRoom = std::max(0, topOverlay_->width() - (viewerOverlay_ ? 24 : 68));
     titleLabel_->setText(titleLabel_->fontMetrics().elidedText(title_, Qt::ElideMiddle,
         std::max(0, titleRoom)));
     if (!imageMode_) {
@@ -2898,7 +2902,11 @@ void PlayerWindow::presentClip(
         layoutChrome();
     }
     if (captionTitle_ != nullptr) {
-        captionTitle_->setText(title_);
+        const QString shown = (count > 0 && index > 0)
+            ? QStringLiteral("%1   ·   %2 / %3").arg(title_).arg(index).arg(count)
+            : title_;
+        captionTitle_->setText(shown);
+        captionTitle_->setToolTip(title_);
     }
     if (indexLabel_ != nullptr) {
         if (count > 0 && index > 0) {

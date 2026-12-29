@@ -28,6 +28,7 @@ public:
 
 signals:
     void selectionChanged(const QStringList& tags);
+    void addTagRequested(const QString& name);
 
 protected:
     void paintEvent(QPaintEvent* event) override;
@@ -50,6 +51,8 @@ private:
     QListWidget* list_ = nullptr;
     QLabel* empty_ = nullptr;
     QPushButton* clear_ = nullptr;
+    QLineEdit* addEdit_ = nullptr;
+    QPushButton* addButton_ = nullptr;
 };
 
 } // namespace videovault::app

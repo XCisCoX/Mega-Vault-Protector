@@ -1,0 +1,29 @@
+[Unit]
+Description=Mega Vault Protect network-directory WebDAV server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/opt/mvp-network
+ExecStart=/usr/bin/python3 -m network_server serve \
+  --root /srv/share \
+  --users-file /etc/mvp-network/users.txt \
+  --bind 0.0.0.0 \
+  --port 8443 \
+  --cert /etc/mvp-network/cert.pem \
+  --key /etc/mvp-network/key.pem
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/srv/share
+Environment=PYTHONUNBUFFERED=1
+# Add `--plain` (and remove --cert/--key) only if a local reverse proxy terminates TLS.
+
+[Install]
+WantedBy=multi-user.target

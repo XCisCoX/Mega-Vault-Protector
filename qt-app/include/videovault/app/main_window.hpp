@@ -91,8 +91,11 @@ class BatchWorker;
 class FrostedBar;
 class GalleryPreview;
 class LibraryExplorer;
+class NetworkBrowser;
+class NetworkPanel;
 class PeerBrowser;
 class ShareServer;
+struct NetworkLocation;
 struct PeerCopyPlan;
 
 class MainWindow final : public QMainWindow {
@@ -253,9 +256,12 @@ private:
     PluginTrackDownloader* pluginDownloads_{nullptr};
     QToolButton* pluginMusicButton_{nullptr};
     ExtensionToolsPage* extensionTools_{nullptr};
-    QPushButton* extensionToolsButton_{nullptr};
+    QToolButton* extensionToolsButton_{nullptr};
     void openSync();
     void closeSync();
+    void openNetworkLocation(const NetworkLocation& location);
+    bool promptNetworkSignIn(NetworkLocation& location, QString* password);
+    void leaveNetworkMode();
 
     // The running build against the newest GitHub release, the same check the
     // phone runs when its library opens. The whole flow is off the UI thread.
@@ -299,6 +305,8 @@ private:
     void showGallerySortIndicator();
     void updateSortButton();
     void layoutLibraryChrome();
+    void applyGalleryColumnPreferences();
+    void showGalleryColumnsMenu(const QPoint& global_position);
     void refreshTagFilter();
     void beginEditTags(const std::vector<std::int64_t>& video_ids);
     void finishEditTags();
@@ -399,7 +407,7 @@ private:
     // Update offer: the release GitHub reported, shown as an icon in the library
     // bar only once a newer version exists. updatePayload_ holds the unpacked
     // folder while the user decides whether to restart into it.
-    QPushButton* updateButton_{nullptr};
+    QToolButton* updateButton_{nullptr};
     QTimer* updateCheckTimer_{nullptr};
     bool updateChecking_{false};
     bool updateInstalling_{false};
@@ -411,6 +419,7 @@ private:
     QString updatePayload_;
     QComboBox* viewModeCombo_{nullptr};
     QButtonGroup* viewModeGroup_{nullptr};
+    QComboBox* tileSizeCombo_{nullptr};
     QPushButton* sortButton_{nullptr};
     int sortKey_{0};
     bool sortAscending_{true};
@@ -426,6 +435,12 @@ private:
     // layoutLibraryChrome. expandedFolders_ survives every refresh so a rebuilt
     // tree opens the same way.
     QWidget* folderPane_{nullptr};
+    NetworkPanel* networkPanel_{nullptr};
+    NetworkBrowser* networkBrowser_{nullptr};
+    bool networkMode_{false};
+    QString activeNetworkId_;
+    QString activeNetworkPassword_;
+    bool networkRememberSaved_{false};
     QLabel* folderPaneLabel_{nullptr};
     QPushButton* folderPaneToggle_{nullptr};
     QTreeWidget* folderTree_{nullptr};
@@ -434,6 +449,9 @@ private:
     // Captured when a gallery drag starts, consumed by the next drop.
     std::vector<GalleryRow> dragPayload_;
     bool dragPayloadValid_{false};
+    // Bit mask of detail-view columns the user chose to hide (bits 1..6;
+    // Name stays visible so a row is always identifiable).
+    int hiddenGalleryColumns_{0};
     // Pending Ctrl+X rows. Kept here, never on the OS clipboard.
     std::vector<GalleryRow> cutItems_;
     // Folder the cut rows were listed from, so pasting them back there is a no-op.

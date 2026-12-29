@@ -88,6 +88,8 @@ public:
     // The now-playing card is a top-level window, so minimizing the library
     // does not hide it or stop the audio device.
     void showWhileMinimized();
+    // Re-read the player style/transparency preferences after Settings changes.
+    void reloadDisplaySettings();
 
 protected:
     void closeEvent(QCloseEvent* event) override;
@@ -114,6 +116,8 @@ private:
     void ensureOutput();
     void applySeekClear();
     void layoutControls();
+    void loadDisplaySettings();
+    void toggleCollapsed();
     void applyName();
     void syncTransport();
     void setSpeedMilli(int milli);
@@ -219,6 +223,7 @@ private:
     GlyphButton* repeatButton_{nullptr};
     GlyphButton* speedButton_{nullptr};
     GlyphButton* closeButton_{nullptr};
+    GlyphButton* collapseButton_{nullptr};
     QLabel* nameLabel_{nullptr};
     QLabel* timeLabel_{nullptr};
     ProgressLine* progress_{nullptr};
@@ -241,6 +246,10 @@ private:
     QString albumText_;
     QString errorText_;
     QRect nameRect_;
+    QRect thumbRect_;
+    int displayStyle_{0};
+    int transparency_{0};
+    bool collapsed_{false};
     QImage cover_;
     std::int64_t coverId_{0};
     std::unordered_map<std::int64_t, QImage> art_;

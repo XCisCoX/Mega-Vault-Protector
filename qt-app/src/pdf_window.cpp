@@ -436,6 +436,7 @@ struct PdfWindow::Impl {
     double zoom{1.0};
     int generation{0};
     bool rendering{false};
+    bool controlsEnabled{false};
     qreal devicePixelRatio{1.0};
     bool dragging{false};
     QPoint dragOrigin;
@@ -667,8 +668,12 @@ PdfWindow::PdfWindow(QWidget* parent)
             emit detachRequested();
         }
     });
-    connect(impl_->previous, &QPushButton::clicked, this, &PdfWindow::previousRequested);
-    connect(impl_->next, &QPushButton::clicked, this, &PdfWindow::nextRequested);
+    connect(impl_->previous, &QPushButton::clicked, this, [this] {
+        goToPage(currentPageIndex() - 1);
+    });
+    connect(impl_->next, &QPushButton::clicked, this, [this] {
+        goToPage(currentPageIndex() + 1);
+    });
     connect(zoomOut, &QPushButton::clicked, this, [this] { zoomBy(0.8); });
     connect(zoomIn, &QPushButton::clicked, this, [this] { zoomBy(1.25); });
     connect(fit, &QPushButton::clicked, this, [this] { setFitMode(PdfFit::Width); });
@@ -793,18 +798,26 @@ void PdfWindow::openDocument(
             }
         }
 #else
-        result.error = QStringLiteral("Open this PDF on Windows to read it.");
+        result.error = QStringLiteral("PDF preview is unavailable in this build.\nUse a version with Windows PDF support to read this document.");
 #endif
         return result;
     }));
 }
 
 void PdfWindow::setControlsEnabled(const bool enabled) {
-    for (auto* button : {impl_->previous, impl_->next, impl_->zoomOut, impl_->zoomIn,
+    impl_->controlsEnabled = enabled;
+    impl_->footer->setVisible(enabled);
+    for (auto* button : {impl_->zoomOut, impl_->zoomIn,
              impl_->fitWidth, impl_->fitPage, impl_->rotate}) {
         if (button != nullptr) {
             button->setEnabled(enabled);
         }
+    }
+    if (impl_->previous != nullptr) {
+        impl_->previous->setEnabled(false);
+    }
+    if (impl_->next != nullptr) {
+        impl_->next->setEnabled(false);
     }
     // The page group only means something with a document: hide it rather than
     // leave an empty field and a stray zoom label on an idle reader.
@@ -820,8 +833,10 @@ void PdfWindow::setControlsEnabled(const bool enabled) {
 }
 
 void PdfWindow::setNeighbors(const bool previous, const bool next) {
-    impl_->previous->setEnabled(previous);
-    impl_->next->setEnabled(next);
+    // The footer arrows turn pages inside this document, so they are gated by
+    // the current page instead of by neighbouring library items.
+    Q_UNUSED(previous)
+    Q_UNUSED(next)
 }
 
 void PdfWindow::applyLoad() {
@@ -909,7 +924,7 @@ void PdfWindow::askPassword(const bool rejected) {
         }
 #else
         Q_UNUSED(password)
-        result.error = QStringLiteral("Open this PDF on Windows to read it.");
+        result.error = QStringLiteral("PDF preview is unavailable in this build.\nUse a version with Windows PDF support to read this document.");
 #endif
         return result;
     }));
@@ -975,7 +990,7 @@ int PdfWindow::pageWidth() const {
             aspect = 1.0 / aspect;
         }
         // The tallest width that still leaves the whole page on screen.
-        const int usableH = std::max(120, viewportH - 40 - 2 * kPageMargin);
+        const int usableH = std::max(120, viewportH - 48 - 2 * kPageMargin);
         return std::clamp(std::min(usableW, static_cast<int>(usableH * aspect)), 120, 2400);
     }
     return std::clamp(static_cast<int>(static_cast<double>(usableW) * impl_->zoom), 120, 2400);
@@ -1033,6 +1048,7 @@ void PdfWindow::setZoom(const double zoom) {
     }
     for (auto* page : impl_->pages) {
         page->renderedWidth = 0;
+        page->failed = false;
     }
     relayout();
     restoreScrollAnchor(anchor.first, anchor.second);
@@ -1051,6 +1067,7 @@ void PdfWindow::setFitMode(const PdfFit mode) {
     }
     for (auto* page : impl_->pages) {
         page->renderedWidth = 0;
+        page->failed = false;
     }
     relayout();
     restoreScrollAnchor(anchor.first, anchor.second);
@@ -1073,7 +1090,30 @@ void PdfWindow::updatePageLabel() {
     if (impl_->pages.empty()) {
         impl_->pageLabel->clear();
         impl_->pageTotal->clear();
+        impl_->previous->setEnabled(false);
+        impl_->next->setEnabled(false);
         return;
+    }
+    const int current = std::max(0, currentPageIndex());
+    impl_->pageLabel->setText(QStringLiteral("%1 page%2")
+        .arg(impl_->pages.size())
+        .arg(impl_->pages.size() == 1U ? QString() : QStringLiteral("s")));
+    impl_->pageTotal->setText(QStringLiteral("/ %1").arg(impl_->pages.size()));
+    const int pageCount = static_cast<int>(impl_->pages.size());
+    impl_->previous->setEnabled(impl_->controlsEnabled && current > 0);
+    impl_->next->setEnabled(impl_->controlsEnabled && current + 1 < pageCount);
+    // The field is the first focusable widget in the footer, so it can hold focus
+    // the moment the reader opens; only a user edit may suppress the sync.
+    if (!impl_->pageField->hasFocus() || !impl_->pageField->isModified()) {
+        const QSignalBlocker block(impl_->pageField);
+        impl_->pageField->setText(QString::number(current + 1));
+        impl_->pageField->setModified(false);
+    }
+}
+
+int PdfWindow::currentPageIndex() const {
+    if (impl_ == nullptr || impl_->pages.empty()) {
+        return -1;
     }
     const int mark = impl_->scroll->verticalScrollBar()->value()
         + impl_->scroll->viewport()->height() / 3;
@@ -1083,17 +1123,7 @@ void PdfWindow::updatePageLabel() {
             current = i;
         }
     }
-    impl_->pageLabel->setText(QStringLiteral("%1 page%2")
-        .arg(impl_->pages.size())
-        .arg(impl_->pages.size() == 1U ? QString() : QStringLiteral("s")));
-    impl_->pageTotal->setText(QStringLiteral("/ %1").arg(impl_->pages.size()));
-    // The field is the first focusable widget in the footer, so it can hold focus
-    // the moment the reader opens; only a user edit may suppress the sync.
-    if (!impl_->pageField->hasFocus() || !impl_->pageField->isModified()) {
-        const QSignalBlocker block(impl_->pageField);
-        impl_->pageField->setText(QString::number(current + 1));
-        impl_->pageField->setModified(false);
-    }
+    return current;
 }
 
 // One place that paints every surface from the palette. Called once when the
@@ -1211,6 +1241,9 @@ void PdfWindow::pump() {
             break;
         }
         if (page->image.isNull() || std::abs(page->renderedWidth - width) > 24) {
+            if (page->failed && std::abs(page->renderedWidth - width) <= 24) {
+                continue;
+            }
             next = i;
             break;
         }
@@ -1219,10 +1252,11 @@ void PdfWindow::pump() {
         return;
     }
     impl_->rendering = true;
+    impl_->pages[static_cast<std::size_t>(next)]->failed = false;
     const int generation = impl_->generation;
     const auto state = impl_->doc;
     const qreal ratio = std::max<qreal>(1.0, impl_->devicePixelRatio);
-    const int pixels = std::clamp(static_cast<int>(width * ratio), width, 2048);
+    const int pixels = std::max(width, std::min(static_cast<int>(width * ratio), 2048));
     impl_->renderWatcher->setFuture(QtConcurrent::run([state, next, width, pixels, generation] {
         RenderResult result;
         result.generation = generation;
@@ -1243,12 +1277,20 @@ void PdfWindow::applyRender() {
     const auto result = impl_->renderWatcher->result();
     if (result.generation == impl_->generation
         && result.index >= 0
-        && result.index < static_cast<int>(impl_->pages.size())
-        && !result.image.isNull()) {
+        && result.index < static_cast<int>(impl_->pages.size())) {
         auto* page = impl_->pages[static_cast<std::size_t>(result.index)];
-        page->image = result.image;
-        page->renderedWidth = result.width;
-        page->update();
+        if (!result.image.isNull()) {
+            page->image = result.image;
+            page->renderedWidth = result.width;
+            page->failed = false;
+            page->update();
+        } else {
+            // Remember the failure at this width so pump() moves on to other
+            // pages instead of retrying this one forever.
+            page->failed = true;
+            page->renderedWidth = result.width;
+            page->update();
+        }
     }
     pump();
 }
@@ -1395,16 +1437,23 @@ bool PdfWindow::nativeEvent(const QByteArray& eventType, void* message, long* re
 }
 
 void PdfWindow::keyPressEvent(QKeyEvent* event) {
-    if (event->key() == Qt::Key_Escape || event->key() == Qt::Key_Space) {
+    if (event->key() == Qt::Key_Escape) {
         emit closeRequested();
         return;
     }
-    if ((event->key() == Qt::Key_Left) && impl_->previous->isEnabled()) {
-        emit previousRequested();
+    if (event->key() == Qt::Key_Space
+        && (event->modifiers() & ~Qt::ShiftModifier) == Qt::NoModifier) {
+        auto* bar = impl_->scroll->verticalScrollBar();
+        const int step = std::max(40, impl_->scroll->viewport()->height() * 9 / 10);
+        bar->setValue(bar->value() + ((event->modifiers() & Qt::ShiftModifier) ? -step : step));
         return;
     }
-    if ((event->key() == Qt::Key_Right) && impl_->next->isEnabled()) {
-        emit nextRequested();
+    if (event->key() == Qt::Key_Left) {
+        goToPage(currentPageIndex() - 1);
+        return;
+    }
+    if (event->key() == Qt::Key_Right) {
+        goToPage(currentPageIndex() + 1);
         return;
     }
     if (event->key() == Qt::Key_Plus || event->key() == Qt::Key_Equal) {

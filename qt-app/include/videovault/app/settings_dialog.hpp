@@ -48,6 +48,7 @@ signals:
     void updateCheckRequested();
     void updatePreferencesChanged();
     void appearanceChanged();
+    void musicPlayerChanged();
     // The vault password changed, so sync state was re-sealed and the open
     // engine holds stale keys: the host must lock sync until the next unlock.
     void passwordChanged();
@@ -84,6 +85,7 @@ private:
 
     // Tags section.
     QListWidget* tagList_{nullptr};
+    QLabel* tagEmpty_{nullptr};
 
     // Record templates section.
     QVBoxLayout* templateRows_{nullptr};

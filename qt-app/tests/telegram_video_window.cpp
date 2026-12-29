@@ -106,17 +106,22 @@ struct PlayerWindowTestAccess {
             "video is an independent media viewer, not a library page");
         check(!window.isMaximized() && window.windowFlags().testFlag(Qt::FramelessWindowHint),
             "pop-out opens at a normal size, not maximized or fullscreen");
-        check(window.surface_->geometry() == window.rect(), "picture fills window without a reserved caption row");
-        check(window.windowCaption_->parentWidget() == window.surface_
-            && window.windowCaption_->geometry().right() == window.surface_->width() - 1,
-            "window controls overlay the top-right picture corner");
+        check(window.windowCaption_->parentWidget() == &window
+            && !window.windowCaption_->isHidden()
+            && window.windowCaption_->width() == window.width(),
+            "detached viewer uses a real title bar above the picture");
+        check(window.surface_->geometry().top() == window.windowCaption_->height()
+            && window.surface_->geometry().bottom() == window.rect().bottom(),
+            "picture starts below the title bar and fills the rest of the window");
+        check(!window.captionTitle_->isHidden() && !window.captionTitle_->text().isEmpty(),
+            "title bar shows the clip name");
         check(window.playheadMs_.load() == 4312, "opening viewer does not restart playback");
 #if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
-        mouse(window.titleLabel_, QEvent::MouseButtonDblClick, QPoint(10, 10), Qt::LeftButton, Qt::LeftButton);
+        mouse(window.captionTitle_, QEvent::MouseButtonDblClick, QPoint(10, 10), Qt::LeftButton, Qt::LeftButton);
         wait(40);
         check(window.isMaximized() && library.windowState() == libraryState,
             "double-clicking the video title maximizes only the viewer");
-        mouse(window.titleLabel_, QEvent::MouseButtonDblClick, QPoint(10, 10), Qt::LeftButton, Qt::LeftButton);
+        mouse(window.captionTitle_, QEvent::MouseButtonDblClick, QPoint(10, 10), Qt::LeftButton, Qt::LeftButton);
         wait(40);
         check(!window.isMaximized() && !window.isFullScreen(), "double-click restores the viewer");
 #endif
@@ -146,9 +151,10 @@ struct PlayerWindowTestAccess {
         check(window.playing_.load() == playingBeforeDrag, "window drag never toggles playback");
         window.presentViewer(&library);
         window.hideChrome();
-        check(window.windowCaption_->isHidden(), "idle chrome hides overlaid window buttons");
+        check(!window.windowCaption_->isHidden(),
+            "the detached title bar stays visible while overlays hide");
         window.showChrome();
-        check(!window.windowCaption_->isHidden(), "pointer reveal restores window buttons");
+        check(!window.windowCaption_->isHidden(), "pointer reveal keeps the title bar visible");
         window.enterImageMode();
         window.layoutChrome();
         check(window.positionSlider_->isHidden() && window.videoMenuButton_->isHidden()
