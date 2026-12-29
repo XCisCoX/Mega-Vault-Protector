@@ -881,7 +881,7 @@ RemoteListing listRemoteDirectory(const NetworkLocation& location, const QString
             listing.error = QStringLiteral("That folder can't be found on the server.");
             return listing;
         }
-        const auto infos = dir.entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot,
+        const auto infos = dir.entryInfoList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot,
             QDir::DirsFirst | QDir::Name | QDir::IgnoreCase);
         for (const auto& info : infos) {
             RemoteEntry entry;
@@ -1304,12 +1304,137 @@ void NetworkBrowser::setLocation(const NetworkLocation& location, const QString&
     }));
 }
 
-QFuture<NetworkImport> NetworkBrowser::prepareImport(QVector<RemoteEntry> selected,
-    std::shared_ptr<std::atomic_bool> canceled) const {
-    // Capture the source before the user navigates away or refreshes the gallery.
-    return QtConcurrent::run([location = location_, password = password_, selected, canceled] {
+namespace {
+bool validTransferName(const QString& name) {
+    return !name.isEmpty() && name != "." && name != ".." && !name.contains('/')
+        && !name.contains('\\') && !name.contains(':') && !name.contains(QChar::Null)
+        && !name.endsWith('.') && !name.endsWith(' ');
+}
+
+RemoteTransfer createRemote(const NetworkLocation& location, const QString& password,
+                            const QString& path, const QString& source) {
+    const bool directory = source.isEmpty();
+    if (location.protocol == "smb") {
+        const auto target = QDir(QDir::fromNativeSeparators(location.address)).filePath(path);
+        if (directory ? QDir().mkdir(target) : QFile::copy(source, target)) return {true};
+        return {false, false, QObject::tr("Cannot create %1. Check permissions and existing names.").arg(path)};
+    }
+    QFile file(source);
+    if (!directory && !file.open(QIODevice::ReadOnly)) return {false, false, file.errorString()};
+    const auto url = webDavUrl(location.address, path, directory);
+    const auto auth = basicAuthHeader(location.username, password);
+    const QByteArray verb = directory ? "MKCOL" : "PUT";
+    const qint64 length = directory ? 0 : file.size();
+#ifdef Q_OS_WIN
+    WinHttpHandle session, connection, request;
+    QString error;
+    if (!winHttpOpenRequest(url, QString::fromLatin1(verb), location.username, password,
+            location.allowSelfSigned, &session, &connection, &request, &error))
+        return {false, false, error};
+    DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    if (!WinHttpSetOption(request.value, WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects)))
+        return {false, false, winHttpErrorText(GetLastError())};
+    QByteArray headers = "If-None-Match: *\r\nContent-Length: " + QByteArray::number(length) + "\r\n";
+    if (!auth.isEmpty()) headers += "Authorization: " + auth + "\r\n";
+    const auto wide = QString::fromLatin1(headers).toStdWString();
+    const DWORD total = length >= MAXDWORD ? WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH : static_cast<DWORD>(length);
+    if (!WinHttpSendRequest(request.value, wide.c_str(), -1L, nullptr, 0, total, 0))
+        return {false, false, winHttpErrorText(GetLastError())};
+    qint64 remaining = length;
+    while (remaining > 0) {
+        const auto chunk = file.read(qMin<qint64>(remaining, 256 * 1024));
+        if (chunk.isEmpty()) return {false, false, QObject::tr("Could not read the entire file.")};
+        DWORD written = 0;
+        if (!WinHttpWriteData(request.value, chunk.constData(), chunk.size(), &written) || written != chunk.size())
+            return {false, false, winHttpErrorText(GetLastError())};
+        remaining -= written;
+    }
+    DWORD status = 0, size = sizeof(status);
+    if (!WinHttpReceiveResponse(request.value, nullptr)
+        || !WinHttpQueryHeaders(request.value, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX))
+        return {false, false, winHttpErrorText(GetLastError())};
+#else
+    QNetworkAccessManager manager;
+    configureNetworkProxy(&manager);
+    QNetworkRequest request(url);
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+    request.setHeader(QNetworkRequest::ContentLengthHeader, length);
+    request.setRawHeader("If-None-Match", "*");
+    if (!auth.isEmpty()) request.setRawHeader("Authorization", auth);
+    auto* reply = manager.sendCustomRequest(request, verb, directory ? nullptr : &file);
+    if (location.allowSelfSigned) reply->ignoreSslErrors();
+    QEventLoop loop;
+    QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+    loop.exec();
+    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    if (!status) return {false, false, reply->errorString()};
+#endif
+    if (status == 200 || status == 201 || status == 204) return {true};
+    if (status == 412) return {false, false, QObject::tr("Already exists: %1").arg(path)};
+    if (status == 403 || status == 405)
+        return {false, false, QObject::tr("Cannot create %1. Check write access or an existing folder. For Mega Vault Server enable --writable.").arg(path)};
+    return {false, status == 401, QObject::tr("Could not upload %1 (HTTP %2).").arg(path).arg(status)};
+}
+} // namespace
+
+QFuture<NetworkImport> NetworkBrowser::upload(QString parent, QStringList paths, QString newFolder,
+        std::shared_ptr<std::atomic_bool> canceled) const {
+    return QtConcurrent::run([location = location_, password = password_, parent, paths, newFolder, canceled] {
         NetworkImport result;
-        result.staging = std::make_shared<QTemporaryDir>(QDir::temp().filePath("vault-import-XXXXXX"));
+        for (const auto& part : parent.split('/', Qt::SkipEmptyParts)) {
+            if (!validTransferName(part)) {
+                result.error = tr("Invalid destination.");
+                return result;
+            }
+        }
+        auto send = [&](auto&& recurse, const QString& base, const QString& name,
+                        const QString& local, int depth) -> bool {
+            if (canceled->load()) return false;
+            const QFileInfo info(local);
+            const bool folder = local.isEmpty() || info.isDir();
+            if (depth > 100 || !validTransferName(name) || (!local.isEmpty() &&
+                    (info.isSymLink() || !info.isReadable() || (!folder && !info.isFile())))) {
+                result.error = tr("Cannot upload %1. Check its name, permissions and links.").arg(name);
+                return false;
+            }
+            const auto target = base.isEmpty() ? name : base + "/" + name;
+            if (folder && !local.isEmpty() && location.protocol == "smb") {
+                const auto remote = QDir(QDir::fromNativeSeparators(location.address)).filePath(target);
+                if (QDir::cleanPath(remote).startsWith(QDir::cleanPath(info.absoluteFilePath()) + "/",
+                        Qt::CaseInsensitive)) {
+                    result.error = tr("Cannot copy a folder into itself.");
+                    return false;
+                }
+            }
+            const auto transfer = createRemote(location, password, target, folder ? QString() : local);
+            if (!transfer.ok) {
+                result.error = transfer.error;
+                result.authRequired = transfer.authRequired;
+                return false;
+            }
+            if (folder && !local.isEmpty()) {
+                const auto children = QDir(local).entryInfoList(QDir::AllEntries | QDir::Hidden
+                    | QDir::System | QDir::NoDotAndDotDot);
+                for (const auto& child : children)
+                    if (!recurse(recurse, target, child.fileName(), child.absoluteFilePath(), depth + 1)) return false;
+            }
+            return true;
+        };
+        if (!newFolder.isEmpty()) send(send, parent, newFolder, {}, 0);
+        for (const auto& path : paths)
+            if (!send(send, parent, QFileInfo(path).fileName(), path, 0)) break;
+        return result;
+    });
+}
+
+QFuture<NetworkImport> NetworkBrowser::prepareImport(QVector<RemoteEntry> selected,
+    std::shared_ptr<std::atomic_bool> canceled, QString downloadFolder) const {
+    // Capture the source before the user navigates away or refreshes the gallery.
+    return QtConcurrent::run([location = location_, password = password_, selected, canceled, downloadFolder] {
+        NetworkImport result;
+        const auto base = downloadFolder.isEmpty() ? QDir::temp() : QDir(downloadFolder);
+        result.staging = std::make_shared<QTemporaryDir>(base.filePath(".vault-transfer-XXXXXX"));
         if (!result.staging->isValid()) {
             result.error = tr("Could not create a temporary download folder.");
             return result;
@@ -1317,20 +1442,25 @@ QFuture<NetworkImport> NetworkBrowser::prepareImport(QVector<RemoteEntry> select
         auto copy = [&](auto&& recurse, const QVector<RemoteEntry>& entries, const QString& parent,
                         const QString& remoteParent, int depth) -> bool {
             if (depth > 100) {
-                result.error = tr("This folder is nested too deeply to import.");
+                result.error = tr("This folder is nested too deeply to download.");
                 return false;
             }
             for (const auto& entry : entries) {
                 if (canceled->load()) return false;
+                if (location.protocol == "smb" && entry.directory) {
+                    const auto remote = QDir(QDir::fromNativeSeparators(location.address)).filePath(entry.path);
+                    if (result.staging->path().startsWith(QDir::cleanPath(remote) + "/", Qt::CaseInsensitive)) {
+                        result.error = tr("Cannot download a folder into itself.");
+                        return false;
+                    }
+                }
                 const auto& name = entry.name;
                 // Keep server-supplied names inside the new, private staging directory.
-                if (name.isEmpty() || name == "." || name == ".." || name.contains('/')
-                    || name.contains('\\') || name.contains(':') || name.contains(QChar::Null)
-                    || name.endsWith('.') || name.endsWith(' ') || entry.path.isEmpty()
+                if (!validTransferName(name) || entry.path.isEmpty()
                     || entry.path.contains('\\') || entry.path.contains(':')
                     || entry.path.split('/').contains("..") || entry.path.split('/').contains(".")
                     || (depth && entry.path.section('/', 0, -2) != remoteParent)) {
-                    result.error = tr("Cannot import this name: %1").arg(name);
+                    result.error = tr("Cannot download this name: %1").arg(name);
                     return false;
                 }
                 const auto destination = QDir(parent).filePath(name);
@@ -1362,7 +1492,26 @@ QFuture<NetworkImport> NetworkBrowser::prepareImport(QVector<RemoteEntry> select
             }
             return true;
         };
-        if (!copy(copy, selected, result.staging->path(), {}, 0)) result.sources.clear();
+        if (!downloadFolder.isEmpty()) {
+            for (const auto& entry : selected) {
+                if (validTransferName(entry.name) && QFileInfo::exists(base.filePath(entry.name))) {
+                    result.error = tr("Already exists: %1").arg(entry.name);
+                    return result;
+                }
+            }
+        }
+        if (!copy(copy, selected, result.staging->path(), {}, 0)) {
+            result.sources.clear();
+        } else if (!downloadFolder.isEmpty()) {
+            for (const auto& source : result.sources) {
+                if (canceled->load()) break;
+                const auto target = base.filePath(QFileInfo(source).fileName());
+                if (QFileInfo::exists(target) || !QDir().rename(source, target)) {
+                    result.error = tr("Cannot save %1. Check for an existing item or missing permissions.").arg(target);
+                    break;
+                }
+            }
+        }
         return result;
     });
 }

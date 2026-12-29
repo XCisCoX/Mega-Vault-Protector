@@ -121,7 +121,7 @@ private:
     QLabel* empty_{nullptr};
 };
 
-// Read-only remote directory view: browse, open via cache, save as, or import
+// Remote directory view: browse, upload, download, open via cache, or import
 // into the current library. The main window owns both gallery views.
 class NetworkBrowser final : public QObject {
     Q_OBJECT
@@ -130,6 +130,8 @@ public:
     void setLocation(const NetworkLocation& location, const QString& password, const QString& path = {});
     void clear();
     QFuture<NetworkImport> prepareImport(QVector<RemoteEntry> selected,
+        std::shared_ptr<std::atomic_bool> canceled, QString downloadFolder = {}) const;
+    QFuture<NetworkImport> upload(QString parent, QStringList paths, QString newFolder,
         std::shared_ptr<std::atomic_bool> canceled) const;
     enum class TransferKind { Open, Save };
     void startTransfer(TransferKind kind, const RemoteEntry& entry);

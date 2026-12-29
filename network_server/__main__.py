@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Mega Vault Protect network-directory WebDAV server.
 
-Read-only WebDAV subset (OPTIONS, HEAD, GET, PROPFIND) over TLS. Standard
+WebDAV with optional authenticated uploads over TLS. Standard
 library only (Python 3.12+), intended to run as a standalone executable/systemd
 service on an Ubuntu server. Clients can also connect to any standard WebDAV
 server (Nextcloud, nginx, Apache); this executable is for self-hosting a folder.
@@ -24,6 +24,7 @@ import secrets
 import ssl
 import sys
 import time
+import tempfile
 from email.utils import formatdate
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -118,6 +119,8 @@ def is_loopback(bind: str) -> bool:
 def safe_resolve(root: Path, url_path: str) -> tuple[Path, str] | None:
     """Map a URL path to a path inside root. Returns (path, canonical_url_path)."""
     decoded = unquote(urlsplit(url_path).path)
+    if "\\" in decoded or any(part.casefold().startswith(".mvp-part-") for part in decoded.split("/")):
+        return None
     if "\x00" in decoded:
         return None
     parts = [part for part in decoded.split("/") if part not in ("", ".")]
@@ -235,10 +238,13 @@ class WebDavHandler(BaseHTTPRequestHandler):
         )
 
     # -- methods ---------------------------------------------------------
+    def allowed_methods(self) -> str:
+        return ALLOWED_METHODS + (", PUT, MKCOL" if self.config.get("writable") else "")
+
     def do_OPTIONS(self) -> None:
         self.send_response(HTTPStatus.OK)
         self.send_header("DAV", "1")
-        self.send_header("Allow", ALLOWED_METHODS)
+        self.send_header("Allow", self.allowed_methods())
         self.send_header("MS-Author-Via", "DAV")
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -286,6 +292,8 @@ class WebDavHandler(BaseHTTPRequestHandler):
                 self.send_plain(HTTPStatus.INTERNAL_SERVER_ERROR, "Could not read that folder.")
                 return
             for child in children:
+                if child.name.casefold().startswith(".mvp-part-"):
+                    continue
                 if child.is_symlink():
                     try:
                         child.resolve(strict=True).relative_to(self.config["root"])
@@ -321,7 +329,7 @@ class WebDavHandler(BaseHTTPRequestHandler):
             return
         if path.is_dir():
             self.send_plain(HTTPStatus.METHOD_NOT_ALLOWED, "This is a folder; use PROPFIND.",
-                            {"Allow": ALLOWED_METHODS})
+                            {"Allow": self.allowed_methods()})
             return
         try:
             stat = path.stat()
@@ -360,17 +368,86 @@ class WebDavHandler(BaseHTTPRequestHandler):
         if not self.authorized():
             return
         self.send_plain(HTTPStatus.METHOD_NOT_ALLOWED,
-                        "This server is read-only. Supported: " + ALLOWED_METHODS,
-                        {"Allow": ALLOWED_METHODS})
+                        "Supported methods: " + self.allowed_methods(),
+                        {"Allow": self.allowed_methods()})
+
+    def create_resource(self, directory: bool) -> None:
+        # Early rejections may leave a body unread. Never reuse that connection.
+        self.close_connection = True
+        if not self.config.get("writable") or self.config["anonymous"]:
+            self.not_allowed()
+            return
+        if not self.authorized():
+            return
+        target = self.target()
+        if target is None:
+            return
+        path, _ = target
+        raw = unquote(urlsplit(self.path).path, errors="replace")
+        if (path == self.config["root"] or "\\" in raw or ":" in raw
+                or "\ufffd" in raw or any(ord(c) < 32 for c in raw)
+                or (not directory and raw.endswith("/"))):
+            self.send_plain(403, "Invalid destination.")
+            return
+        lengths = self.headers.get_all("Content-Length", [])
+        if not lengths and directory:
+            lengths = ["0"]
+        if ("Transfer-Encoding" in self.headers or len(lengths) != 1
+                or not lengths[0].isascii() or not lengths[0].isdigit() or len(lengths[0]) > 19):
+            self.send_plain(411, "A single Content-Length is required.")
+            return
+        remaining = int(lengths[0])
+        if directory and remaining:
+            self.send_plain(415, "MKCOL must have an empty body.")
+            return
+        if path.exists():
+            self.send_plain(412, "Destination already exists.")
+            return
+        try:
+            if directory:
+                path.mkdir()
+            else:
+                # A hard link publishes only a complete file and never replaces
+                # a competing upload. Stage on the destination filesystem.
+                with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".mvp-part-",
+                                                 delete=False) as tmp:
+                    staged = Path(tmp.name)
+                    try:
+                        self.connection.settimeout(60)
+                        while remaining:
+                            block = self.rfile.read(min(CHUNK, remaining))
+                            if not block:
+                                self.send_plain(400, "Incomplete upload.")
+                                return
+                            tmp.write(block)
+                            remaining -= len(block)
+                        tmp.close()
+                        os.link(staged, path)
+                    finally:
+                        tmp.close()
+                        staged.unlink(missing_ok=True)
+        except FileExistsError:
+            self.send_plain(412, "Destination already exists.")
+            return
+        except (FileNotFoundError, NotADirectoryError):
+            self.send_plain(409, "Parent folder does not exist.")
+            return
+        except PermissionError:
+            self.send_plain(403, "Write access denied.")
+            return
+        except OSError:
+            self.send_plain(507, "Could not store the upload.")
+            return
+        self.send_plain(201, "Created.", {"Connection": "close"})
 
     def do_PUT(self) -> None:
-        self.not_allowed()
+        self.create_resource(False)
 
     def do_DELETE(self) -> None:
         self.not_allowed()
 
     def do_MKCOL(self) -> None:
-        self.not_allowed()
+        self.create_resource(True)
 
     def do_MOVE(self) -> None:
         self.not_allowed()
@@ -397,6 +474,8 @@ def serve(args: argparse.Namespace) -> int:
     root = Path(args.root).expanduser().resolve()
     if not root.is_dir():
         raise SystemExit(f"Root folder does not exist: {root}")
+    if args.writable and args.anonymous:
+        raise SystemExit("--writable requires authentication. Remove --anonymous.")
     users = load_users(args.users_file)
     add_plain_users(users, args.user)
     if not users and not args.anonymous:
@@ -414,6 +493,7 @@ def serve(args: argparse.Namespace) -> int:
         "root": root,
         "users": users,
         "anonymous": args.anonymous,
+        "writable": args.writable,
         "dummy_hash": dummy_hash,
     }
     scheme = "http"
@@ -424,7 +504,7 @@ def serve(args: argparse.Namespace) -> int:
         server.socket = context.wrap_socket(server.socket, server_side=True)
         scheme = "https"
     host_for_url = "127.0.0.1" if args.bind in {"0.0.0.0", "::"} else args.bind
-    print(f"{PROTOCOL_NAME} read-only WebDAV server", flush=True)
+    print(f"{PROTOCOL_NAME} WebDAV server (uploads {'enabled' if args.writable else 'disabled'})", flush=True)
     print(f"Root: {root}", flush=True)
     print(f"Listening: {scheme}://{host_for_url}:{args.port}/", flush=True)
     print(f"Users: {', '.join(sorted(users)) if users else '(anonymous)'}", flush=True)
@@ -446,8 +526,9 @@ def build_parser() -> argparse.ArgumentParser:
     hash_parser = sub.add_parser("hash-password", help="Print a users-file line for a password")
     hash_parser.add_argument("user")
 
-    serve_parser = sub.add_parser("serve", help="Run the read-only WebDAV server")
-    serve_parser.add_argument("--root", required=True, help="Folder to expose read-only")
+    serve_parser = sub.add_parser("serve", help="Run the WebDAV server")
+    serve_parser.add_argument("--root", required=True, help="Folder to expose")
+    serve_parser.add_argument("--writable", action="store_true", help="Allow authenticated users to create files and folders")
     serve_parser.add_argument("--bind", default="0.0.0.0", help="Bind address (default 0.0.0.0)")
     serve_parser.add_argument("--port", type=int, default=8443, help="Port (default 8443)")
     serve_parser.add_argument("--users-file", help="Lines of user:scrypt$... produced by hash-password")

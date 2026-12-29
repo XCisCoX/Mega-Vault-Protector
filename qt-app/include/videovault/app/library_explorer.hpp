@@ -383,7 +383,7 @@ class LibraryExplorer final : public QObject {
         place(w.pluginMusicButton_, "Music", "music", w.pluginMusicButton_->toolTip());
         connect(addFiles, &QToolButton::clicked, this, [this, addFiles] {
             if (w.networkMode_) {
-                w.beginNetworkImport();
+                w.networkMenu(addFiles);
                 return;
             }
             if (!w.importButton_->isEnabled()) return;
@@ -741,10 +741,9 @@ class LibraryExplorer final : public QObject {
 public:
     void goBack() { step(true); }
     void setRemoteMode(bool remote) {
-        if (newDirectory) newDirectory->setEnabled(!remote);
         for (auto* action : localActions) action->setEnabled(!remote);
         if (auto* add = w.folderPane_->findChild<QToolButton*>(QStringLiteral("libraryImport"))) {
-            add->setToolTip(remote ? tr("Import selected files or folders into your vault")
+            add->setToolTip(remote ? tr("Upload, download or import")
                                    : tr("Import files, a folder, or a package"));
         }
         w.tagFilterButton_->setEnabled(!remote);
@@ -792,7 +791,10 @@ public:
         connect(forward, &QPushButton::clicked, this, [this] { step(false); });
         connect(refresh, &QPushButton::clicked, &w, &MainWindow::refreshGallery);
         connect(up, &QPushButton::clicked, &w, &MainWindow::goUpFolder);
-        connect(newFolder, &QPushButton::clicked, &w, &MainWindow::beginNewFolder);
+        connect(newFolder, &QPushButton::clicked, this, [this] {
+            if (w.networkMode_) w.networkTransfer(8);
+            else w.beginNewFolder();
+        });
         connect(split, &QPushButton::clicked, this, [this](bool on) {
             splitOpen = on;
             if (on) {

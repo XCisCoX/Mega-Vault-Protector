@@ -8,7 +8,7 @@ The resulting file is a runnable Python 3.12 program (shebang + zipapp):
     ./mvp-network-server serve --root /srv/share --users-file users.txt \
         --cert cert.pem --key key.pem --bind 0.0.0.0 --port 8443
 
-It is read-only WebDAV over TLS and uses only the Python standard library.
+It provides WebDAV over TLS with optional --writable uploads and uses only the Python standard library.
 """
 import argparse
 from pathlib import Path

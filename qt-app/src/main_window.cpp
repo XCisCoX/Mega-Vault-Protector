@@ -3437,7 +3437,7 @@ QWidget* MainWindow::buildUnlockedPage() {
     connect(updateButton_, &QToolButton::clicked, this, [this] { beginUpdateInstall(); });
     connect(importButton_, &QPushButton::clicked, this, [this] {
         if (networkMode_) {
-            beginNetworkImport();
+            networkMenu(importButton_);
             return;
         }
         CommandPopup menu(this);
@@ -4448,7 +4448,11 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
             menu.row(on_item ? tr("Import to vault…") : tr("Import folder contents…"),
                 2, QStringLiteral("folder-plus"));
         }
-        if (file) menu.row(tr("Save as…"), 3, QStringLiteral("download"));
+        if (folder || file) menu.row(tr("Download to…"), 5, QStringLiteral("download"));
+        if (file) menu.row(tr("Save as…"), 3, QStringLiteral("arke/open"));
+        menu.row(tr("Upload files…"), 6, QStringLiteral("arke/arrow-up"));
+        menu.row(tr("Upload folder…"), 7, QStringLiteral("arke/folder"));
+        menu.row(tr("New folder…"), 8, QStringLiteral("arke/folder-plus"));
         if (!on_item) menu.row(tr("Refresh"), 4, QStringLiteral("refresh-cw"), QStringLiteral("F5"));
         const int choice = menu.execAt(global_position);
         if (generation != galleryGeneration_ || !networkMode_) return;
@@ -4462,6 +4466,7 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
             }
         }
         if (choice == 4) refreshGallery();
+        if (choice >= 5) networkTransfer(choice);
         return;
     }
     if (on_item && kind == kKindNetwork) {
@@ -4846,13 +4851,7 @@ void MainWindow::finishOperation() {
     showUnlocked();
 }
 
-void MainWindow::beginNetworkImport() {
-    if (!networkMode_ || !vault_ || !vault_->is_unlocked()) return;
-    if (batchBusy_ || networkBrowser_->loading()) {
-        showStatus(tr("Wait for the current operation to finish first."), true);
-        return;
-    }
-
+QVector<RemoteEntry> MainWindow::networkSelection(bool* allVisible) const {
     QSet<QString> paths;
     auto* view = qobject_cast<QAbstractItemView*>(galleryStack_->currentWidget());
     for (const auto& index : view->selectionModel()->selectedIndexes()) {
@@ -4865,6 +4864,100 @@ void MainWindow::beginNetworkImport() {
             selected.append(entry);
         }
     }
+    if (allVisible) *allVisible = paths.isEmpty();
+    return selected;
+}
+
+void MainWindow::networkMenu(QWidget* anchor) {
+    CommandPopup menu(this);
+    icons::apply(menu.addCommand(tr("Upload files…"), 6), QStringLiteral("arke/arrow-up"));
+    icons::apply(menu.addCommand(tr("Upload folder…"), 7), QStringLiteral("arke/folder"));
+    icons::apply(menu.addCommand(tr("New folder…"), 8), QStringLiteral("arke/folder-plus"));
+    bool all = false;
+    if (!networkSelection(&all).isEmpty()) {
+        icons::apply(menu.addCommand(all ? tr("Download visible items to…") : tr("Download selection to…"), 5),
+            QStringLiteral("download"));
+        icons::apply(menu.addCommand(all ? tr("Import visible items to vault…") : tr("Import selection to vault…"), 2),
+            QStringLiteral("arke/folder-plus"));
+    }
+    const auto generation = galleryGeneration_;
+    placePopup(&menu, anchor->mapToGlobal(QPoint(0, anchor->height())));
+    const auto command = menu.exec();
+    if (!networkMode_ || generation != galleryGeneration_) return;
+    if (command == 2) beginNetworkImport();
+    else if (command >= 5) networkTransfer(command);
+}
+
+void MainWindow::networkTransfer(int command, QStringList sources) {
+    if (!networkMode_ || !vault_ || !vault_->is_unlocked()) return;
+    if (batchBusy_ || networkBrowser_->loading() || !networkBrowser_->error().isEmpty()) {
+        showStatus(tr("Wait for the connected folder to be ready."), true);
+        return;
+    }
+    const auto generation = galleryGeneration_;
+    QString destination, folder;
+    QVector<RemoteEntry> selected;
+    switch (command) {
+    case 5:
+        selected = networkSelection();
+        if (selected.isEmpty()) return;
+        destination = QFileDialog::getExistingDirectory(this, tr("Download to"));
+        if (destination.isEmpty()) return;
+        break;
+    case 6:
+        if (sources.isEmpty()) sources = QFileDialog::getOpenFileNames(this, tr("Upload files"));
+        if (sources.isEmpty()) return;
+        break;
+    case 7: {
+        const auto path = QFileDialog::getExistingDirectory(this, tr("Upload folder"));
+        if (path.isEmpty()) return;
+        sources.append(path);
+        break;
+    }
+    case 8:
+        folder = QInputDialog::getText(this, tr("New folder"), tr("Folder name")).trimmed();
+        if (folder.isEmpty()) return;
+        break;
+    default: return;
+    }
+    if (!networkMode_ || generation != galleryGeneration_ || batchBusy_ || !vault_ || !vault_->is_unlocked()) return;
+    batchBusy_ = true;
+    batchLabel_ = command == 5 ? tr("Downloading") : command == 8 ? tr("Creating folder") : tr("Uploading");
+    progressBar_->setRange(0, 0);
+    progressBar_->show();
+    importButton_->setEnabled(false);
+    settingsButton_->setEnabled(false);
+    showStatus(batchLabel_ + QStringLiteral("…"), false);
+    networkImportStop_ = std::make_shared<std::atomic_bool>(false);
+    auto* watcher = new QFutureWatcher<NetworkImport>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, command,
+            stop = networkImportStop_, source = activeNetworkId_] {
+        const auto result = watcher->result();
+        watcher->deleteLater();
+        networkImportStop_.reset();
+        const bool ok = !stop->load() && result.error.isEmpty();
+        const auto message = command == 5 ? tr("Download complete.") :
+            command == 8 ? tr("Folder created.") : tr("Upload complete.");
+        finishBatch(ok, ok ? message : stop->load() ? tr("Transfer canceled.") : result.error, 0);
+        if (!ok && networkMode_ && source == activeNetworkId_) {
+            if (result.authRequired) emit networkBrowser_->signInRequested();
+            else if (command != 5) refreshGallery();
+        }
+    });
+    watcher->setFuture(command == 5
+        ? networkBrowser_->prepareImport(selected, networkImportStop_, destination)
+        : networkBrowser_->upload(activeNetworkPath_, sources, folder, networkImportStop_));
+}
+
+void MainWindow::beginNetworkImport() {
+    if (!networkMode_ || !vault_ || !vault_->is_unlocked()) return;
+    if (batchBusy_ || networkBrowser_->loading()) {
+        showStatus(tr("Wait for the current operation to finish first."), true);
+        return;
+    }
+
+    bool allVisible = false;
+    auto selected = networkSelection(&allVisible);
     if (selected.isEmpty()) {
         showStatus(tr("There are no items here to import."), true);
         return;
@@ -4879,7 +4972,7 @@ void MainWindow::beginNetworkImport() {
     }
     folders_ = std::move(listed.value());
     auto destination = currentFolderId_;
-    const auto title = paths.isEmpty() ? tr("Import all %1 visible items").arg(selected.size()) :
+    const auto title = allVisible ? tr("Import all %1 visible items").arg(selected.size()) :
         selected.size() == 1 ? (selected.first().directory ? tr("Import folder to vault") : tr("Import file to vault")) :
                                tr("Import %1 selected items").arg(selected.size());
     if (!chooseFolder(title, {}, &destination, tr("Import"))) return;
@@ -7259,7 +7352,13 @@ bool MainWindow::handleExplorerDrag(QObject* watched, QEvent* event) {
     }
     auto* drop = static_cast<QDropEvent*>(event);
     if (networkMode_) {
-        drop->ignore();
+        if (on_icons || on_details) {
+            if (event->type() == QEvent::Drop) dropEvent(drop);
+            else if (drop->mimeData()->hasUrls() && !batchBusy_) {
+                drop->setDropAction(Qt::CopyAction);
+                drop->accept();
+            } else drop->ignore();
+        } else drop->ignore();
         return true;
     }
     const bool internal = drop->source() == detailsTree_ || drop->source() == iconList_;
@@ -7429,7 +7528,11 @@ bool MainWindow::handleExplorerDrag(QObject* watched, QEvent* event) {
 }
 
 void MainWindow::dragEnterEvent(QDragEnterEvent* event) {
-    if (networkMode_) { event->ignore(); return; }
+    if (networkMode_ && !batchBusy_ && event->mimeData()->hasUrls()) {
+        event->setDropAction(Qt::CopyAction);
+        event->accept();
+        return;
+    }
     if (vault_ && vault_->is_unlocked() && event->mimeData()->hasUrls()) {
         const auto urls = event->mimeData()->urls();
         for (const auto& url : urls) {
@@ -7443,7 +7546,16 @@ void MainWindow::dragEnterEvent(QDragEnterEvent* event) {
 }
 
 void MainWindow::dropEvent(QDropEvent* event) {
-    if (networkMode_) { event->ignore(); return; }
+    if (networkMode_) {
+        QStringList paths;
+        for (const auto& url : event->mimeData()->urls())
+            if (url.isLocalFile()) paths.append(url.toLocalFile());
+        if (paths.isEmpty() || batchBusy_) { event->ignore(); return; }
+        event->setDropAction(Qt::CopyAction);
+        event->accept();
+        networkTransfer(6, paths);
+        return;
+    }
     std::vector<std::filesystem::path> sources;
     const auto urls = event->mimeData()->urls();
     for (const auto& url : urls) {
@@ -7598,7 +7710,7 @@ void MainWindow::renderNetworkGallery() {
     if (count) sortGalleryItems();
     emptyState_->setVisible(!count);
     if (!count) {
-        QString message = searchText_.isEmpty() ? tr("This folder is empty") : tr("No matches");
+        QString message = searchText_.isEmpty() ? tr("Drop files or folders here to upload, or use +") : tr("No matches");
         if (!error.isEmpty()) message = error;
         if (galleryListing_) message = tr("Loading…");
         emptyState_->setText(message);

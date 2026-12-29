@@ -135,6 +135,9 @@ private:
     void beginImportFolder();
     void beginImportMany(std::vector<std::filesystem::path> sources, std::int64_t folder_id);
     void beginNetworkImport();
+    void networkMenu(QWidget* anchor);
+    void networkTransfer(int command, QStringList sources = {});
+    QVector<RemoteEntry> networkSelection(bool* allVisible = nullptr) const;
     void beginImportTree(std::vector<std::filesystem::path> sources, std::int64_t folder_id,
         std::shared_ptr<QTemporaryDir> staging = {});
     void flushExternalImports();

@@ -1,6 +1,6 @@
 # Mega Vault network-directory server
 
-Standalone, read-only WebDAV-over-HTTPS server for running on your Ubuntu
+Standalone WebDAV-over-HTTPS server for running on your Ubuntu
 server. Python 3.12 **standard library only** — no pip packages, no venv.
 Separate from `sync_server/` (which is the protocol-4 encrypted sync relay).
 
@@ -10,13 +10,23 @@ for "Network" locations in the left pane.
 
 ## What it supports
 
-- `OPTIONS`, `HEAD`, `GET`, `PROPFIND` (Depth 0/1) — read-only WebDAV
+- `OPTIONS`, `HEAD`, `GET`, `PROPFIND` (Depth 0/1)
 - Basic authentication with scrypt password hashes (`hash-password`)
 - TLS required; plaintext is refused on non-loopback addresses
 - Path traversal / symlink escape protection inside the configured root
 - Directory listing, file metadata and streaming downloads
 
-`PUT`, `DELETE`, `MKCOL`, `MOVE`, `COPY` return `405` (read-only by design).
+### Enable uploads
+
+The default is read-only. Add `--writable` to the server's `serve` command
+to let every authenticated account create files (PUT) and folders (MKCOL).
+With systemd, update the installed service's ExecStart command, then run
+`sudo systemctl daemon-reload` and `sudo systemctl restart mvp-network-server`.
+Use a dedicated share with write permissions and hard link support.
+Anonymous uploads, overwrites, deletes and moves are disabled. Files are stored
+as ordinary files on the server. Use TLS and keep sensitive files in an encrypted
+vault when server-side access is a concern. Interrupted batches can leave
+completed files and folders in place.
 
 ## Quick start on Ubuntu
 
@@ -81,16 +91,11 @@ at `http://127.0.0.1:8443` using `--plain` — loopback plaintext is allowed.)
 
 In the desktop app:
 
-1. Left pane → **Network** → **+**
-2. Choose **WebDAV (HTTPS)**
-3. Server: `https://YOUR_SERVER:8443` (optional folder path)
-4. User name/password from the hash-password step
-5. For a self-signed certificate, tick **Allow self-signed certificate for this server**
-6. Choose **Remember my credentials (kept by the OS credential store)** or leave it
-   for session-only credentials.
-
-The client browses directories, opens files via cache, saves them locally, or
-imports them into the open vault folder. It never uploads or modifies remote files.
+1. In Library, add a network location with its HTTPS address, username and password.
+2. Open the location and browse to the destination. Drag files or folders from
+   Explorer, or use **+** to upload files, upload a folder or create a folder.
+3. Select files or folders and right-click **Download to…** to save them on
+   your PC. **Import to vault…** copies them into the unlocked local vault.
 
 > Plain `http://` is accepted by the desktop client only for loopback and by the
 > server only on loopback unless `--allow-insecure` is explicitly passed.
