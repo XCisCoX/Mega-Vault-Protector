@@ -1457,7 +1457,7 @@ public:
         const qint64 offset = position_ - blockStart_;
         if (blockStart_ < 0 || offset < 0 || offset >= block_.size()) {
             qint64 want = kBlock;
-            if (size_ >= 0) want = std::min(want, size_ - position_);
+            if (size_ >= 0) want = std::min<qint64>(want, static_cast<qint64>(size_ - position_));
             if (want <= 0) return 0;
             const RangeRead response = readRemoteRange(location_, password_, entry_.path,
                 position_, want, 0, version_);
@@ -1500,7 +1500,7 @@ public:
         if ((offset > 0 && base > std::numeric_limits<std::int64_t>::max() - offset)
             || (offset < 0 && offset < -base)) return -1;
         position_ = std::max<std::int64_t>(0, base + offset);
-        if (size_ >= 0) position_ = std::min(position_, size_);
+        if (size_ >= 0) position_ = std::min<std::int64_t>(position_, size_);
         return position_;
     }
 
