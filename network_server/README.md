@@ -1,5 +1,14 @@
 # Mega Vault network-directory server
 
+Extract the entire Server ZIP. From the extracted directory run
+`python3 -m network_server serve --help` to check the installation.
+For a new encrypted vault follow **Quick start on Ubuntu**, then open
+`https://YOUR_SERVER:8443/.mvp-private/manage` as the administrator.
+
+For upgrades, back up the complete share including hidden files. Replace
+the application package, keep your users file, TLS keys and service options,
+then restart the service. Keep application files outside the data directory.
+
 Standalone WebDAV-over-HTTPS server for running on your Ubuntu
 server. Python 3.12 **standard library only** — no pip packages, no venv.
 Separate from `sync_server/` (which is the protocol-4 encrypted sync relay).
@@ -158,6 +167,7 @@ sudo chmod 600 /etc/mvp-network/key.pem /etc/mvp-network/users.txt
 sudo python3 -m network_server serve \
   --root /srv/share \
   --users-file /etc/mvp-network/users.txt \
+  --admin-user alice --writable \
   --bind 0.0.0.0 --port 8443 \
   --cert /etc/mvp-network/cert.pem --key /etc/mvp-network/key.pem
 ```
@@ -176,7 +186,10 @@ Then run `mvp-network-server serve --root /srv/share ...` (same arguments).
 
 ### systemd
 
-A ready unit is in `network_server/deployment/mvp-network-server.service`:
+The sample unit in `network_server/deployment/mvp-network-server.service`
+defaults to a read-only share. For managed vaults add `--admin-user alice --writable`
+to its `ExecStart` command before installing it. Replace `alice` with your
+administrator account.
 
 ```bash
 sudo cp network_server/deployment/mvp-network-server.service /etc/systemd/system/

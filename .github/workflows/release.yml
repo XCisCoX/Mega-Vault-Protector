@@ -1,7 +1,7 @@
 name: Release
 
-# Publishes one GitHub Release with three downloads: Windows x64, Linux x64,
-# and Android arm64. The version is chosen here. Actions -> Release ->
+# Publishes Windows, Linux, Android and Server downloads.
+# The version is chosen here. Actions -> Release ->
 # Run workflow takes the next unused tag after the highest vX.Y.Z
 # (v2.1.0 becomes v2.1.1). A pushed v* tag builds that exact tag instead.
 on:
@@ -348,6 +348,21 @@ jobs:
           path: ${{ runner.temp }}/artifacts
           merge-multiple: true
 
+      - name: Package and smoke-test the vault server
+        shell: bash
+        run: |
+          set -euo pipefail
+          zip="$RUNNER_TEMP/artifacts/MegaVaultProtect-Server.zip"
+          # Include only the tracked runtime, service, license and instructions.
+          git archive --format=zip --add-file=network_server/README.md -o "$zip" HEAD LICENSE \
+            network_server/{__init__.py,__main__.py,management.py,dashboard.py,README.md,deployment/mvp-network-server.service}
+          dir="$(mktemp -d)"
+          unzip -q "$zip" -d "$dir"
+          cd "$dir"
+          test -s README.md
+          python3 -m network_server serve --help
+          python3 -c 'from network_server import dashboard, management'
+
       - name: Check release files
         shell: bash
         run: |
@@ -355,6 +370,7 @@ jobs:
           dir="${{ runner.temp }}/artifacts"
           ls -la "$dir"
           test -f "$dir/MegaVaultProtect-windows-x64.zip"
+          test -s "$dir/MegaVaultProtect-Server.zip"
           test -f "$dir/MegaVaultProtect-linux-x64.tar.gz"
           test -f "$dir/app-release.apk"
           mv "$dir/app-release.apk" "$dir/MegaVaultProtect-android-arm64.apk"
@@ -377,15 +393,16 @@ jobs:
             --to "${{ needs.version.outputs.tag }}" \
             --out "$RUNNER_TEMP/notes.md"
           {
-            echo "Windows, Linux, and Android downloads for this version."
+            echo "Windows, Linux, Android, and self-hosted vault server downloads."
             echo
             cat "$RUNNER_TEMP/notes.md"
             echo
             echo "- **Windows x64:** unzip and run \`MegaVaultProtect.exe\`."
+            echo "- **Server:** extract \`MegaVaultProtect-Server.zip\` and follow the included \`README.md\` for HTTPS, administrator access and encrypted vault setup."
             echo "- **Linux x64:** extract and run \`./MegaVaultProtect.sh\`. Built on Ubuntu 22.04; needs glibc 2.35 or newer. Libraries are in the archive."
             echo "- **Android (arm64):** install \`MegaVaultProtect-android-arm64.apk\` on an arm64 phone running Android 8 or newer. Allow installs from your browser or file manager. It is signed with the project release key, so a newer build installs straight over the copy you already have — including from the update icon inside the app."
             echo
-            echo "The vault stays on your machine. Playback does not decrypt videos onto disk."
+            echo "Managed cloud vaults encrypt files and their names on the desktop before upload."
           } > "$RUNNER_TEMP/body.md"
 
       - name: Create GitHub Release
@@ -399,3 +416,4 @@ jobs:
             ${{ runner.temp }}/artifacts/MegaVaultProtect-windows-x64.zip
             ${{ runner.temp }}/artifacts/MegaVaultProtect-linux-x64.tar.gz
             ${{ runner.temp }}/artifacts/MegaVaultProtect-android-arm64.apk
+            ${{ runner.temp }}/artifacts/MegaVaultProtect-Server.zip
