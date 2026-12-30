@@ -151,7 +151,21 @@ struct FileIdentity {
     int route{0};
 };
 
+struct CloudPreview {
+    std::shared_ptr<CloudDocument> document;
+    FileIdentity identity;
+    core::MediaInfo media;
+    QImage thumbnail;
+    QString error;
+};
+
 struct MainWindow::GalleryCache {
+    std::shared_ptr<CloudDocument> textDocument;
+    std::shared_ptr<CloudDocument> previewDocument;
+    std::shared_ptr<std::atomic_bool> previewStop;
+    QString pendingPreview;
+    bool openAfterPreview{false};
+    int selectionRevision{0};
     // This clipboard is scoped to one unlock session. No file data or passwords.
     QVector<qint64> copiedLocal;
     QVector<RemoteEntry> copiedRemote;
@@ -3669,6 +3683,9 @@ QWidget* MainWindow::buildUnlockedPage() {
         decorateVisible();
     });
     galleryPreview_ = new GalleryPreview(detailsTree_, iconList_, galleryStack_, page);
+    galleryPreview_->onShown = [this] { scheduleCloudPreview(); };
+    connect(detailsTree_, &QTreeWidget::itemSelectionChanged, this, &MainWindow::scheduleCloudPreview);
+    connect(iconList_, &QListWidget::itemSelectionChanged, this, &MainWindow::scheduleCloudPreview);
     explorer_ = new LibraryExplorer(*this, page, galleryPreview_, QIcon(folderPixmap()), libraryTitle, modeHost, appMark, lockButton);
     rebuildBreadcrumb();
     updateSortButton();
@@ -4499,7 +4516,16 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
             menu.quick(tr("Delete"), 11, QStringLiteral("arke/trash"), tr("Del"), true);
         if (networkBrowser_->canManage())
             menu.row(tr("Server settings and Trash…"), 12, QStringLiteral("arke/settings"));
-        if (folder || file) menu.row(tr("Open"), 1, QStringLiteral("arke/open"), tr("Enter"));
+        if (file) {
+            menu.row(tr("Preview"), 13, QStringLiteral("arke/preview"));
+            menu.row(tr("Open in Mega Vault"), 14, QStringLiteral("arke/open"));
+            menu.row(tr("Open with system app"), 15, QStringLiteral("arke/external"));
+        }
+        if (!on_item) {
+            menu.row(tr("New note"), 16, QStringLiteral("arke/rename"));
+            menu.row(tr("New record"), 17, QStringLiteral("arke/copy"));
+        }
+        if (folder) menu.row(tr("Open"), 1, QStringLiteral("arke/open"), tr("Enter"));
         if (!networkBrowser_->entries().isEmpty()) {
             menu.row(on_item ? tr("Import to vault…") : tr("Import folder contents…"),
                 2, QStringLiteral("folder-plus"));
@@ -4512,6 +4538,20 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
         if (!on_item) menu.row(tr("Refresh"), 4, QStringLiteral("refresh-cw"), QStringLiteral("F5"));
         const int choice = menu.execAt(global_position);
         if (generation != galleryGeneration_ || !networkMode_) return;
+        if (choice >= 13 && choice <= 15) {
+            for (const auto& entry : networkBrowser_->entries()) {
+                if (entry.path != remotePath) continue;
+                if (choice == 15) networkBrowser_->startTransfer(NetworkBrowser::TransferKind::Open, entry);
+                else {
+                    if (choice == 13 && explorer_ && !galleryPreview_->isVisible()) explorer_->showPreview();
+                    prepareCloudFile(entry, choice == 14);
+                }
+                break;
+            }
+            return;
+        }
+        if (choice == 16) { beginNewNote(); return; }
+        if (choice == 17) { beginNewRecord(); return; }
         if (choice == 1) activateRemoteEntry(remotePath, folder);
         if (choice == 2) beginNetworkImport();
         if (choice == 3) {
@@ -4941,6 +4981,8 @@ QVector<RemoteEntry> MainWindow::networkSelection(bool* allVisible) const {
 
 void MainWindow::networkMenu(QWidget* anchor) {
     CommandPopup menu(this);
+    icons::apply(menu.addCommand(tr("New note"), 16), QStringLiteral("arke/rename"));
+    icons::apply(menu.addCommand(tr("New record"), 17), QStringLiteral("arke/copy"));
     icons::apply(menu.addCommand(tr("Upload files…"), 6), QStringLiteral("arke/arrow-up"));
     icons::apply(menu.addCommand(tr("Upload folder…"), 7), QStringLiteral("arke/folder"));
     icons::apply(menu.addCommand(tr("New folder…"), 8), QStringLiteral("arke/folder-plus"));
@@ -4957,7 +4999,9 @@ void MainWindow::networkMenu(QWidget* anchor) {
     placePopup(&menu, anchor->mapToGlobal(QPoint(0, anchor->height())));
     const auto command = menu.exec();
     if (!networkMode_ || generation != galleryGeneration_) return;
-    if (command == 2) beginNetworkImport();
+    if (command == 16) beginNewNote();
+    else if (command == 17) beginNewRecord();
+    else if (command == 2) beginNetworkImport();
     else if (command >= 5) networkTransfer(command);
 }
 
@@ -7876,10 +7920,118 @@ void MainWindow::activateRemoteEntry(const QString& path, bool folder) {
     }
     for (const auto& entry : networkBrowser_->entries()) {
         if (entry.path == path) {
-            networkBrowser_->startTransfer(NetworkBrowser::TransferKind::Open, entry);
+            if (QSettings().value("network/internalViewer", true).toBool()) prepareCloudFile(entry, true);
+            else networkBrowser_->startTransfer(NetworkBrowser::TransferKind::Open, entry);
             return;
         }
     }
+}
+
+std::shared_ptr<CloudDocument> MainWindow::cloudDestination(const QString& name) {
+    auto cloud = std::make_shared<CloudDocument>();
+    cloud->location = networkBrowser_->location();
+    cloud->password = activeNetworkPassword_;
+    cloud->entry.name = name;
+    cloud->entry.path = activeNetworkPath_.isEmpty() ? name : activeNetworkPath_ + "/" + name;
+    return cloud;
+}
+
+void MainWindow::scheduleCloudPreview() {
+    const auto revision = ++galleryCache_->selectionRevision;
+    if (!networkMode_ || !galleryPreview_ || !galleryPreview_->isVisible()
+        || !QSettings().value("network/internalViewer", true).toBool()
+        || !QSettings().value("network/automaticPreviews", true).toBool()) return;
+    QTimer::singleShot(350, this, [this, revision] {
+        if (revision != galleryCache_->selectionRevision || !networkMode_ || !galleryPreview_->isVisible()
+            || galleryCache_->openAfterPreview || contentStack_->currentWidget() != pages_) return;
+        bool all = false;
+        const auto entries = networkSelection(&all);
+        if (all || entries.size() != 1 || entries.first().directory || entries.first().size > 32LL*1024*1024) return;
+        prepareCloudFile(entries.first(), false);
+    });
+}
+
+void MainWindow::prepareCloudFile(const RemoteEntry& entry, bool open, QByteArray initial) {
+    if (!networkMode_ || !vault_ || !vault_->is_unlocked() || entry.directory) return;
+    auto& cache = *galleryCache_;
+    if (cache.pendingPreview == entry.path && initial.isNull()) {
+        cache.openAfterPreview |= open;
+        return;
+    }
+    if (cache.previewDocument && cache.previewDocument->entry.path == entry.path && initial.isNull()) {
+        const auto doc = cache.previewDocument;
+        if (open) beginPlayback(doc->id, entry.name, doc);
+        return;
+    }
+    if (cache.previewStop) cache.previewStop->store(true);
+    cache.previewDocument.reset();
+    cache.previewStop = std::make_shared<std::atomic_bool>(false);
+    cache.pendingPreview = entry.path;
+    cache.openAfterPreview = open;
+    auto doc = cloudDestination(entry.name);
+    doc->entry = entry;
+    const auto stop = cache.previewStop;
+    const auto generation = galleryGeneration_;
+    auto* watcher = new QFutureWatcher<CloudPreview>(this);
+    showStatus(!initial.isNull() ? tr("Creating record…") :
+        tr("Preparing %1 · %2").arg(entry.name, QLocale().formattedDataSize(entry.size)), false);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, stop, generation, initial] {
+        const auto result = watcher->result();
+        watcher->deleteLater();
+        if (stop->load() || !networkMode_ || generation != galleryGeneration_ || !vault_ || !vault_->is_unlocked()) return;
+        auto& cache = *galleryCache_;
+        cache.pendingPreview.clear();
+        const bool open = cache.openAfterPreview;
+        cache.openAfterPreview = false;
+        if (!result.error.isEmpty()) { showStatus(result.error, true); return; }
+        showStatus({}, false);
+        const auto doc = result.document;
+        cache.previewDocument = doc;
+        const auto& media = result.media;
+        QPixmap thumbnail = QPixmap::fromImage(result.thumbnail);
+        if (result.identity.route == 4) thumbnail = textDocumentPixmap(result.identity.label, 320);
+        if (result.identity.route == 5) thumbnail = recordBadge(result.identity.label, doc->entry.name, compactSize(doc->entry.size), 320);
+        for (int i = 0; i < iconList_->count(); ++i) {
+            auto* tile = iconList_->item(i);
+            if (tile->data(kRemotePathRole).toString() != doc->entry.path) continue;
+            tile->setData(Qt::UserRole + 26, result.identity.label);
+            tile->setData(Qt::UserRole + 13, QString::fromStdString(media.artist));
+            tile->setData(Qt::UserRole + 14, QString::fromStdString(media.title));
+            tile->setData(Qt::UserRole + 27, QString::fromStdString(media.album));
+            if (!thumbnail.isNull()) {
+                tile->setData(Qt::UserRole + 4, thumbnail);
+                tile->setIcon(QIcon(thumbnail));
+            }
+            break;
+        }
+        for (int i = 0; i < detailsTree_->topLevelItemCount(); ++i) {
+            auto* row = detailsTree_->topLevelItem(i);
+            if (row->data(0, kRemotePathRole).toString() != doc->entry.path) continue;
+            if (!thumbnail.isNull()) row->setIcon(0, QIcon(thumbnail));
+            if (media.duration_ms) row->setText(2, QStringLiteral("%1:%2")
+                .arg(media.duration_ms / 60000).arg(media.duration_ms / 1000 % 60, 2, 10, QLatin1Char('0')));
+            if (media.width && media.height) row->setText(3, tr("%1 × %2").arg(media.width).arg(media.height));
+            row->setText(4, media.codec_name.empty() ? result.identity.label : QString::fromStdString(media.codec_name));
+            break;
+        }
+        if (!initial.isNull()) refreshGallery();
+        if (open) beginPlayback(doc->id, doc->entry.name, doc);
+    });
+    watcher->setFuture(QtConcurrent::run([doc, initial, stop] {
+        CloudPreview result;
+        result.document = doc;
+        result.error = doc->load(*stop, initial.isNull() ? nullptr : &initial);
+        if (!result.error.isEmpty() || stop->load()) return result;
+        result.identity = identityForVideo(doc->vault, doc->id, doc->entry.name);
+        if (result.identity.route == 1 || result.identity.route == 2) {
+            auto info = doc->vault->media_info(doc->id);
+            if (info) result.media = info.value();
+            auto thumb = doc->vault->display_thumbnail(doc->id, 480);
+            if (thumb && !thumb.value().bytes.empty())
+                result.thumbnail.loadFromData(thumb.value().bytes.data(), int(thumb.value().bytes.size()));
+        }
+        return result;
+    }));
 }
 
 void MainWindow::updateShareSpace(const QString& id, qint64 used, qint64 available) {
@@ -8288,17 +8440,21 @@ void MainWindow::beginRenameVideo(const std::int64_t video_id) {
 }
 
 void MainWindow::beginNewRecord() {
-    if (networkMode_) return;
     if (!vault_ || !vault_->is_unlocked()) {
         return;
     }
+    const auto targetVault = vault_;
+    const auto targetShare = activeNetworkId_;
+    const auto targetPath = activeNetworkPath_;
+    const bool remote = networkMode_;
     InWindowSheet prompt(this);
     prompt.setTitle(QStringLiteral("New record"));
     prompt.setMessage(QStringLiteral("A record file holds a list of typed records."));
     QLineEdit* titleEntry = prompt.addTextEntry(QLineEdit::Normal, {}, QStringLiteral("Title"));
     prompt.addButton(QStringLiteral("Cancel"), 0, false);
     prompt.addButton(QStringLiteral("Create"), 1, true, QStringLiteral("plus"));
-    if (prompt.run() != 1) {
+    if (prompt.run() != 1 || vault_ != targetVault || !vault_->is_unlocked()
+        || remote != networkMode_ || targetShare != activeNetworkId_ || targetPath != activeNetworkPath_) {
         return;
     }
     const QString title = titleEntry->text().trimmed();
@@ -8319,6 +8475,16 @@ void MainWindow::beginNewRecord() {
 // Shared by New record and New from template: import the content as an item in the open
 // folder, refresh, then open the editor on it.
 void MainWindow::createRecordItem(const QString& title, const QByteArray& bytes) {
+    if (networkMode_) {
+        if (title.contains('/') || title.contains('\\') || title.contains(':') || title == "." || title == "..") {
+            showStatus(tr("Choose a record name without path separators."), true);
+            return;
+        }
+        auto entry = cloudDestination(title)->entry;
+        entry.size = bytes.size();
+        prepareCloudFile(entry, true, bytes);
+        return;
+    }
     const auto vault = vault_;
     const auto folder_id = currentFolderId_;
     auto* watcher = new QFutureWatcher<std::shared_ptr<core::Result<std::int64_t>>>(this);
@@ -8343,7 +8509,7 @@ void MainWindow::createRecordItem(const QString& title, const QByteArray& bytes)
     }));
 }
 
-void MainWindow::beginRecord(const std::int64_t video_id, const QString& title) {
+void MainWindow::beginRecord(const std::int64_t video_id, const QString& title, std::shared_ptr<CloudDocument> cloud) {
     if (!vault_ || !vault_->is_unlocked() || video_id <= 0) {
         return;
     }
@@ -8372,7 +8538,10 @@ void MainWindow::beginRecord(const std::int64_t video_id, const QString& title) 
         connect(window, &RecordWindow::templateSaved, this, [this](const QString&) { refreshGallery(); });
         recordWindow_ = window;
     }
-    recordWindow_->openRecord(vault_, video_id, title, currentFolderId_);
+    if (cloud) {
+        recordWindow_->setRemoteSave([cloud](const QByteArray& content) { return cloud->save(content); });
+    } else recordWindow_->setRemoteSave({});
+    recordWindow_->openRecord(cloud ? cloud->vault : vault_, video_id, title, cloud ? 0 : currentFolderId_);
     if (contentStack_ != nullptr && contentStack_->indexOf(recordWindow_) < 0) {
         contentStack_->addWidget(recordWindow_);
     }
@@ -9426,6 +9595,10 @@ void MainWindow::decorateVisible() {
 }
 
 void MainWindow::refreshGallery() {
+    if (galleryCache_->previewStop) galleryCache_->previewStop->store(true);
+    galleryCache_->pendingPreview.clear();
+    galleryCache_->openAfterPreview = false;
+    galleryCache_->previewDocument.reset();
     if (pluginFolder_) {
         return;  // the folder owns the view until Back
     }
@@ -9851,7 +10024,9 @@ void MainWindow::restoreGalleryFocus() {
     view->setFocus(Qt::OtherFocusReason);
 }
 
-void MainWindow::beginPlayback(const std::int64_t video_id, const QString& fallbackTitle) {
+void MainWindow::beginPlayback(const std::int64_t video_id, const QString& fallbackTitle,
+                               std::shared_ptr<CloudDocument> cloud) {
+    const auto sourceVault = cloud ? cloud->vault : vault_;
     if (!vault_ || !vault_->is_unlocked() || video_id < 0) {
         return;
     }
@@ -9861,7 +10036,7 @@ void MainWindow::beginPlayback(const std::int64_t video_id, const QString& fallb
     bool hasPrevious = false;
     bool hasNext = false;
     const bool details = galleryStack_ != nullptr && galleryStack_->currentWidget() == detailsTree_;
-    const int items = details
+    const int items = cloud ? 0 : details
         ? (detailsTree_ != nullptr ? detailsTree_->topLevelItemCount() : 0)
         : (iconList_ != nullptr ? iconList_->count() : 0);
     int found = -1;
@@ -9887,24 +10062,24 @@ void MainWindow::beginPlayback(const std::int64_t video_id, const QString& fallb
         title = QStringLiteral("Video");
     }
     FileIdentity identity;
-    if (galleryCache_ != nullptr) {
+    if (!cloud && galleryCache_ != nullptr) {
         const auto known = galleryCache_->kinds.find(video_id);
         if (known != galleryCache_->kinds.end()) {
             identity = known->second;
         }
     }
     if (identity.label.isEmpty()) {
-        identity = identityForVideo(vault_, video_id, title);
-        if (galleryCache_ != nullptr) {
+        identity = identityForVideo(sourceVault, video_id, title);
+        if (!cloud && galleryCache_ != nullptr) {
             galleryCache_->kinds[video_id] = identity;
         }
     }
     if (identity.route == 4) {
-        beginText(video_id, title);
+        beginText(video_id, title, cloud);
         return;
     }
     if (identity.route == 0) {
-        showNotice(QStringLiteral("this format currently not supported"));
+        showNotice(cloud ? tr("No internal viewer for this format. Right-click and choose Open with system app.") : tr("This format is not supported."));
         return;
     }
     if (!closeText()) {
@@ -9922,10 +10097,11 @@ void MainWindow::beginPlayback(const std::int64_t video_id, const QString& fallb
     if (stillImage) {
         closePdf();
         auto applyClip = [&](PlayerWindow* window) {
+            window->setProperty("cloudPlayback", bool(cloud));
             window->presentClip(title, index, count, hasPrevious, hasNext);
         };
         if (playerWindow_ != nullptr) {
-            playerWindow_->playStill(vault_, video_id);
+            playerWindow_->playStill(sourceVault, video_id);
             applyClip(playerWindow_);
             if (playerWindow_->isDetached()) {
                 playerWindow_->raise();
@@ -9935,7 +10111,7 @@ void MainWindow::beginPlayback(const std::int64_t video_id, const QString& fallb
             }
             return;
         }
-        auto* window = new PlayerWindow(vault_, video_id, title, contentStack_, true);
+        auto* window = new PlayerWindow(sourceVault, video_id, title, contentStack_, true);
         window->setAttribute(Qt::WA_DeleteOnClose);
         connect(window, &QDialog::destroyed, this,
             [this, window] {
@@ -9965,16 +10141,16 @@ void MainWindow::beginPlayback(const std::int64_t video_id, const QString& fallb
     if (identity.route == 5) {
         // A record opens in the editor rather than a player, so previous/next
         // neighbours do not apply: records have no playback order.
-        beginRecord(video_id, title);
+        beginRecord(video_id, title, cloud);
         return;
     }
     if (identity.route == 2) {
         closePdf();
-        beginMusic(video_id);
+        beginMusic(video_id, cloud);
         return;
     }
     if (identity.route == 3) {
-        beginPdf(video_id, title, hasPrevious, hasNext);
+        beginPdf(video_id, title, hasPrevious, hasNext, cloud);
         return;
     }
     closePdf();
@@ -9983,16 +10159,17 @@ void MainWindow::beginPlayback(const std::int64_t video_id, const QString& fallb
     }
 
     auto applyClip = [&](PlayerWindow* window) {
-        window->presentClip(title, index, count, hasPrevious, hasNext);
+        window->setProperty("cloudPlayback", bool(cloud));
+            window->presentClip(title, index, count, hasPrevious, hasNext);
     };
     if (playerWindow_ != nullptr) {
-        playerWindow_->playVideo(vault_, video_id);
+        playerWindow_->playVideo(sourceVault, video_id);
         applyClip(playerWindow_);
         if (playerWindow_->isDetached()) playerWindow_->presentViewer(this);
         else embedPlayer();
         return;
     }
-    auto* window = new PlayerWindow(vault_, video_id, title, contentStack_);
+    auto* window = new PlayerWindow(sourceVault, video_id, title, contentStack_);
     window->setAttribute(Qt::WA_DeleteOnClose);
     connect(window, &QDialog::destroyed, this,
         [this, window] {
@@ -10042,7 +10219,7 @@ void MainWindow::beginPdf(
     const std::int64_t video_id,
     const QString& title,
     const bool previous,
-    const bool next) {
+    const bool next, std::shared_ptr<CloudDocument> cloud) {
     if (!vault_ || !vault_->is_unlocked() || video_id <= 0) {
         return;
     }
@@ -10071,7 +10248,8 @@ void MainWindow::beginPdf(
         connect(window, &PdfWindow::dockRequested, this, [this] { embedPdf(); });
         pdfWindow_ = window;
     }
-    pdfWindow_->openDocument(vault_, video_id, title);
+    pdfWindow_->setProperty("cloudPlayback", bool(cloud));
+    pdfWindow_->openDocument(cloud ? cloud->vault : vault_, video_id, title);
     pdfWindow_->setNeighbors(previous, next);
     if (pdfWindow_->isDetached()) {
         pdfWindow_->raise();
@@ -10110,7 +10288,7 @@ MusicWindow* MainWindow::ensureMusicPlayer() {
     return bar;
 }
 
-void MainWindow::beginMusic(const std::int64_t video_id) {
+void MainWindow::beginMusic(const std::int64_t video_id, std::shared_ptr<CloudDocument> cloud) {
     if (!vault_ || !vault_->is_unlocked() || video_id <= 0) {
         return;
     }
@@ -10121,7 +10299,7 @@ void MainWindow::beginMusic(const std::int64_t video_id) {
         dying->close();
     }
     const bool details = galleryStack_ != nullptr && galleryStack_->currentWidget() == detailsTree_;
-    const int items = details
+    const int items = cloud ? 0 : details
         ? (detailsTree_ != nullptr ? detailsTree_->topLevelItemCount() : 0)
         : (iconList_ != nullptr ? iconList_->count() : 0);
     std::vector<MusicTrack> queue;
@@ -10150,11 +10328,11 @@ void MainWindow::beginMusic(const std::int64_t video_id) {
         queue.push_back(MusicTrack{id, name});
     }
     if (queue.empty()) {
-        queue.push_back(MusicTrack{video_id, QStringLiteral("Audio")});
+        queue.push_back(MusicTrack{video_id, cloud ? cloud->entry.name : QStringLiteral("Audio")});
     }
     auto* const window = ensureMusicPlayer();
     const bool arriving = !window->isVisible();
-    window->playQueue(vault_, queue, start);
+    window->playQueue(cloud ? cloud->vault : vault_, queue, start);
     window->show();
     if (arriving) {
         slideInBar(window);
@@ -10162,6 +10340,8 @@ void MainWindow::beginMusic(const std::int64_t video_id) {
 }
 
 void MainWindow::stepPlayback(const int delta) {
+    if ((playerWindow_ && playerWindow_->property("cloudPlayback").toBool())
+        || (pdfWindow_ && pdfWindow_->property("cloudPlayback").toBool())) return;
     const std::int64_t current = playerWindow_ != nullptr
         ? playerWindow_->videoId()
         : (pdfWindow_ != nullptr ? pdfWindow_->documentId() : -1);
@@ -10912,7 +11092,6 @@ void MainWindow::showTemplateChooser(const QVector<QPair<QString, RecordEntry>>&
 }
 
 void MainWindow::beginNewNote() {
-    if (networkMode_) return;
     if (!vault_ || !vault_->is_unlocked() || batchBusy_ || contentStack_ == nullptr) {
         return;
     }
@@ -10921,13 +11100,18 @@ void MainWindow::beginNewNote() {
             return;
         }
     }
+    const auto targetVault = vault_;
+    const auto targetShare = activeNetworkId_;
+    const auto targetPath = activeNetworkPath_;
+    const bool remote = networkMode_;
     InWindowSheet prompt(this);
     prompt.setTitle(QStringLiteral("New note"));
     prompt.setMessage(QStringLiteral("Name"));
     prompt.addTextEntry(QLineEdit::Normal, QStringLiteral("Note.txt"), QStringLiteral("Name"));
     prompt.addButton(QStringLiteral("Cancel"), 0, false, QStringLiteral("x"));
     prompt.addButton(QStringLiteral("Create"), 1, true, QStringLiteral("plus"));
-    if (prompt.run() != 1) {
+    if (prompt.run() != 1 || vault_ != targetVault || !vault_->is_unlocked()
+        || remote != networkMode_ || targetShare != activeNetworkId_ || targetPath != activeNetworkPath_) {
         return;
     }
     const QString entered = prompt.text();
@@ -10946,6 +11130,7 @@ void MainWindow::beginNewNote() {
         connect(page->saveButton(), &QPushButton::clicked, this, [this] { saveOpenText(false); });
         textPage_ = page;
     }
+    galleryCache_->textDocument = networkMode_ ? cloudDestination(name) : nullptr;
     openTextId_ = 0;
     openTextFolderId_ = currentFolderId_;
     openTextTitle_ = name;
@@ -10960,12 +11145,12 @@ void MainWindow::beginNewNote() {
     page->setFocus();
 }
 
-void MainWindow::beginText(const std::int64_t video_id, const QString& title) {
+void MainWindow::beginText(const std::int64_t video_id, const QString& title, std::shared_ptr<CloudDocument> cloud) {
     if (!vault_ || !vault_->is_unlocked() || video_id <= 0 || contentStack_ == nullptr) {
         return;
     }
     auto* page = static_cast<TextPage*>(textPage_);
-    if (page != nullptr && contentStack_->currentWidget() == page && openTextId_ == video_id) {
+    if (page != nullptr && contentStack_->currentWidget() == page && openTextId_ == video_id && galleryCache_->textDocument == cloud) {
         return;
     }
     if (page != nullptr && contentStack_->currentWidget() == page) {
@@ -10986,6 +11171,7 @@ void MainWindow::beginText(const std::int64_t video_id, const QString& title) {
         connect(page->saveButton(), &QPushButton::clicked, this, [this] { saveOpenText(false); });
         textPage_ = page;
     }
+    galleryCache_->textDocument = cloud;
     const auto folderId = currentFolderId_;
     openTextId_ = video_id;
     openTextFolderId_ = folderId;
@@ -10998,7 +11184,7 @@ void MainWindow::beginText(const std::int64_t video_id, const QString& title) {
         contentStack_->addWidget(page);
     }
     fadeStack(contentStack_, page);
-    const auto vault = vault_;
+    const auto vault = cloud ? cloud->vault : vault_;
     const int generation = page->bump();
     auto* watcher = new QFutureWatcher<LoadedText>(page);
     connect(watcher, &QFutureWatcherBase::finished, page, [this, page, watcher, title, generation, video_id, folderId] {
@@ -11095,6 +11281,7 @@ bool MainWindow::closeText(const bool force) {
     if (page != nullptr) {
         page->bump();
     }
+    galleryCache_->textDocument.reset();
     openTextId_ = 0;
     openTextTitle_.clear();
     openTextTruncated_ = false;
@@ -11124,8 +11311,9 @@ void MainWindow::saveOpenText(const bool closeAfter) {
     openTextBusy_ = true;
     page->setBusy(true);
     const auto vault = vault_;
+    const auto cloud = galleryCache_->textDocument;
     auto* watcher = new QFutureWatcher<TextSaveOutcome>(this);
-    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, page, generation, previous, folderId, title] {
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, page, generation, previous, folderId, title, cloud] {
         const TextSaveOutcome outcome = watcher->result();
         watcher->deleteLater();
         const bool current = page->generation() == generation;
@@ -11137,6 +11325,7 @@ void MainWindow::saveOpenText(const bool closeAfter) {
             closeTextAfterSave_ = false;
             lockAfterTextSave_ = false;
             if (current) {
+                if (cloud) showNotice(outcome.error);
                 setError(galleryStatus_, outcome.error.isEmpty()
                     ? QStringLiteral("The note could not be saved.")
                     : outcome.error);
@@ -11156,7 +11345,10 @@ void MainWindow::saveOpenText(const bool closeAfter) {
                 openTextTitle_ = title;
             }
         }
-        if (previous > 0 && outcome.id == previous) {
+        if (cloud) {
+            if (!current) return;
+            refreshGallery();
+        } else if (previous > 0 && outcome.id == previous) {
             // Edited in place: the row is already listed, but the size it shows
             // and the library total are now stale.
             refreshGallery();
@@ -11182,8 +11374,15 @@ void MainWindow::saveOpenText(const bool closeAfter) {
             lockVault();
         }
     });
-    watcher->setFuture(QtConcurrent::run([vault, safeTitle, utf8, previous, folderId] {
+    watcher->setFuture(QtConcurrent::run([vault, safeTitle, utf8, previous, folderId, cloud] {
         TextSaveOutcome outcome;
+        if (cloud) {
+            outcome.error = cloud->save(utf8);
+            outcome.ok = outcome.error.isEmpty();
+            outcome.id = previous;
+            outcome.size = utf8.size();
+            return outcome;
+        }
         try {
             // The content goes to the core in memory. A note is never written to
             // disk in the clear, not even for a moment in the system temp folder.
@@ -11369,6 +11568,9 @@ void MainWindow::lockVault() {
     }
     closeSync(); // A hidden-but-shared vault must not keep desktop sync running.
     if (networkImportStop_) networkImportStop_->store(true);
+    if (galleryCache_->previewStop) galleryCache_->previewStop->store(true);
+    galleryCache_->previewDocument.reset();
+    galleryCache_->textDocument.reset();
     leaveNetworkMode();
     clearNetworkSessionPasswords();
     activeNetworkId_.clear();

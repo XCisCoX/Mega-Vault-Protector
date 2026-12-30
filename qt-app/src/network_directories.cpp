@@ -11,6 +11,9 @@
 #include <QTemporaryFile>
 #include <cstring>
 #include <QAction>
+#include <QBuffer>
+#include <QRandomGenerator>
+#include <QSaveFile>
 #include <QApplication>
 #include <QCryptographicHash>
 #include <QDesktopServices>
@@ -422,7 +425,15 @@ QString winHttpErrorText(const DWORD code) {
     }
 }
 
-DWORD readWinHttpResponse(HINTERNET request, QByteArray* body, QFile* file, const qint64 limit,
+QByteArray responseVersion(HINTERNET request) {
+    wchar_t buffer[512]{};
+    DWORD bytes = sizeof(buffer);
+    if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_ETAG, WINHTTP_HEADER_NAME_BY_INDEX,
+                             buffer, &bytes, WINHTTP_NO_HEADER_INDEX)) return {};
+    return QString::fromWCharArray(buffer, int(bytes / sizeof(wchar_t))).toLatin1().trimmed();
+}
+
+DWORD readWinHttpResponse(HINTERNET request, QByteArray* body, QIODevice* file, const qint64 limit,
                           QString* error) {
     for (;;) {
         DWORD available = 0;
@@ -555,16 +566,17 @@ RemoteListing qtDavList(const NetworkLocation& location, const QString& path, co
 }
 
 RemoteTransfer qtDavDownload(const NetworkLocation& location, const QString& remotePath,
-                             const QString& password, const QString& destination) {
+                             const QString& password, const QString& destination,
+                              QIODevice* sink = nullptr, QByteArray* version = nullptr) {
     RemoteTransfer result;
     const QUrl url = webDavUrl(location.address, remotePath, false);
     if (!url.isValid()) {
         result.error = QStringLiteral("The WebDAV address is not valid.");
         return result;
     }
-    QDir().mkpath(QFileInfo(destination).absolutePath());
+    if (!sink) QDir().mkpath(QFileInfo(destination).absolutePath());
     QFile file(destination);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    if (!sink && !file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         result.error = QStringLiteral("Could not write %1.").arg(destination);
         return result;
     }
@@ -584,7 +596,7 @@ RemoteTransfer qtDavDownload(const NetworkLocation& location, const QString& rem
         });
     QObject::connect(reply, &QNetworkReply::readyRead, &loop, [&] {
         const QByteArray chunk = reply->readAll();
-        if (file.write(chunk) != chunk.size()) {
+        if ((sink ? sink : &file)->write(chunk) != chunk.size()) {
             writeFailed = true;
             reply->abort();
         }
@@ -595,22 +607,23 @@ RemoteTransfer qtDavDownload(const NetworkLocation& location, const QString& rem
     const QString networkError = reply->error() != QNetworkReply::NoError
         ? reply->errorString() : QString();
     const QByteArray tail = reply->readAll();
-    if (!tail.isEmpty() && file.write(tail) != tail.size()) writeFailed = true;
+    if (!tail.isEmpty() && (sink ? sink : &file)->write(tail) != tail.size()) writeFailed = true;
+    if (version) *version = reply->rawHeader("ETag");
     reply->deleteLater();
     file.close();
     if (writeFailed) {
-        QFile::remove(destination);
+        if (!sink) QFile::remove(destination);
         result.error = QStringLiteral("Could not write the downloaded file.");
         return result;
     }
     if (status == 401 || status == 403) {
-        QFile::remove(destination);
+        if (!sink) QFile::remove(destination);
         result.authRequired = true;
         result.error = httpStatusError(status, nullptr);
         return result;
     }
     if (status != 200) {
-        QFile::remove(destination);
+        if (!sink) QFile::remove(destination);
         result.error = status > 0 ? httpStatusError(status, nullptr)
             : (networkError.isEmpty() ? QStringLiteral("The server could not be reached.") : networkError);
         return result;
@@ -677,7 +690,8 @@ RemoteListing winDavList(const NetworkLocation& location, const QString& path, c
 }
 
 RemoteTransfer winDavDownload(const NetworkLocation& location, const QString& remotePath,
-                              const QString& password, const QString& destination) {
+                              const QString& password, const QString& destination,
+                              QIODevice* sink = nullptr, QByteArray* version = nullptr) {
     RemoteTransfer result;
     const QUrl url = webDavUrl(location.address, remotePath, false);
     WinHttpHandle session, connection, request;
@@ -715,16 +729,17 @@ RemoteTransfer winDavDownload(const NetworkLocation& location, const QString& re
         result.error = winHttpStatusText(status, nullptr);
         return result;
     }
-    QDir().mkpath(QFileInfo(destination).absolutePath());
+    if (!sink) QDir().mkpath(QFileInfo(destination).absolutePath());
     QFile file(destination);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    if (!sink && !file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         result.error = QStringLiteral("Could not write %1.").arg(destination);
         return result;
     }
-    DWORD readError = readWinHttpResponse(request.value, nullptr, &file, 0, &error);
+    if (version) *version = responseVersion(request.value);
+    DWORD readError = readWinHttpResponse(request.value, nullptr, sink ? sink : &file, 0, &error);
     file.close();
     if (readError != 0) {
-        QFile::remove(destination);
+        if (!sink) QFile::remove(destination);
         result.error = error.isEmpty() ? QStringLiteral("The download failed.") : error;
         return result;
     }
@@ -1431,7 +1446,7 @@ private:
 
 RemoteTransfer createRemote(const NetworkLocation& location, const QString& password,
                             const QString& path, const QString& source, QIODevice* stream = nullptr,
-                            bool trash = false) {
+                            bool trash = false, const QByteArray& expected = {}, QByteArray* revision = nullptr) {
     if (trash && location.protocol != "webdav") return {false, false, QObject::tr("Trash is unavailable.")};
     const bool directory = source.isEmpty() && !stream && !trash;
     if (location.protocol == "smb") {
@@ -1470,7 +1485,8 @@ RemoteTransfer createRemote(const NetworkLocation& location, const QString& pass
     if (!WinHttpSetOption(request.value, WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects)))
         return {false, false, winHttpErrorText(GetLastError())};
     QByteArray headers = "Content-Length: " + QByteArray::number(length) + "\r\n";
-    if (!trash) headers += "If-None-Match: *\r\n";
+    if (!expected.isEmpty()) headers += "If-Match: " + expected + "\r\n";
+    else if (!trash) headers += "If-None-Match: *\r\n";
     if (!auth.isEmpty()) headers += "Authorization: " + auth + "\r\n";
     const auto wide = QString::fromLatin1(headers).toStdWString();
     const DWORD total = length >= MAXDWORD ? WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH : static_cast<DWORD>(length);
@@ -1496,7 +1512,8 @@ RemoteTransfer createRemote(const NetworkLocation& location, const QString& pass
     QNetworkRequest request(url);
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     request.setHeader(QNetworkRequest::ContentLengthHeader, length);
-    if (!trash) request.setRawHeader("If-None-Match", "*");
+    if (!expected.isEmpty()) request.setRawHeader("If-Match", expected);
+    else if (!trash) request.setRawHeader("If-None-Match", "*");
     if (!auth.isEmpty()) request.setRawHeader("Authorization", auth);
     auto* reply = manager.sendCustomRequest(request, verb, (trash || directory) ? nullptr : &file);
     if (location.allowSelfSigned) reply->ignoreSslErrors();
@@ -1504,8 +1521,14 @@ RemoteTransfer createRemote(const NetworkLocation& location, const QString& pass
     QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
     loop.exec();
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    if (revision) *revision = reply->rawHeader("ETag");
     if (!status) return {false, false, reply->errorString()};
 #endif
+#ifdef Q_OS_WIN
+    if (revision) *revision = responseVersion(request.value);
+#endif
+    if (status == 412 && !expected.isEmpty())
+        return {false, false, QObject::tr("The server file changed. Your edits were not uploaded. Copy them before reopening the file.")};
     if (trash) {
         if (status == 204) return {true};
         return {false, status == 401, QObject::tr("Cannot move %1 to Trash. Check access and wait for uploads to finish (HTTP %2).").arg(path).arg(status)};
@@ -1518,6 +1541,110 @@ RemoteTransfer createRemote(const NetworkLocation& location, const QString& pass
     return {false, status == 401, QObject::tr("Could not upload %1 (HTTP %2).").arg(path).arg(status)};
 }
 } // namespace
+
+namespace {
+class CloudSink final : public QIODevice {
+public:
+    CloudSink(core::StreamImport& stream, const std::atomic_bool& stop) : stream_(stream), stop_(stop) {
+        open(WriteOnly | Unbuffered);
+    }
+    bool isSequential() const override { return true; }
+private:
+    qint64 readData(char*, qint64) override { return -1; }
+    qint64 writeData(const char* data, qint64 length) override {
+        if (stop_.load()) return -1;
+        return stream_.append({reinterpret_cast<const unsigned char*>(data), size_t(length)}) ? length : -1;
+    }
+    core::StreamImport& stream_;
+    const std::atomic_bool& stop_;
+};
+}
+
+QString CloudDocument::load(const std::atomic_bool& canceled, const QByteArray* initial) {
+    if (entry.path.isEmpty() || entry.directory || entry.size < 0) return QObject::tr("Invalid file.");
+    for (const auto& part : entry.path.split('/'))
+        if (!validTransferName(part)) return QObject::tr("Invalid file name.");
+    auto directory = std::make_shared<QTemporaryDir>(QDir::temp().filePath("mvp-view-XXXXXX"));
+    if (!directory->isValid()) return QObject::tr("Cannot create the temporary viewer folder.");
+    QByteArray key(32, '\0');
+    for (int i = 0; i < 32; ++i) key[i] = char(QRandomGenerator::system()->generate() & 255);
+    auto created = core::Vault::create(std::filesystem::path(directory->path().toStdWString()) / "session",
+        std::string_view(key.constData(), size_t(key.size())), core::Argon2Parameters{8192, 1, 1});
+    key.fill(0);
+    if (!created) return QObject::tr("Could not initialize the encrypted viewer.");
+    vault = std::shared_ptr<core::Vault>(new core::Vault(std::move(created.value())),
+        [directory](core::Vault* v) { delete v; });
+    if (canceled.load()) return QObject::tr("Canceled.");
+    if (initial) {
+        auto result = vault->import_bytes({reinterpret_cast<const unsigned char*>(initial->constData()),
+            size_t(initial->size())}, entry.name.toStdString());
+        if (!result) return QObject::tr("Could not prepare the new document.");
+        id = result.value();
+        return save(*initial);
+    }
+    auto stream = vault->begin_stream_import(entry.name.toStdString(), entry.size);
+    if (!stream) return QObject::tr("This file cannot be opened in the viewer.");
+    CloudSink sink(stream.value(), canceled);
+    if (location.protocol == "smb") {
+        QFile input(QDir(QDir::fromNativeSeparators(location.address)).filePath(entry.path));
+        if (!input.open(QIODevice::ReadOnly)) return input.errorString();
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        while (!input.atEnd()) {
+            const auto part = input.read(256 * 1024);
+            if (part.isEmpty() || sink.write(part) != part.size()) return QObject::tr("Cannot read the shared file.");
+            hash.addData(part);
+        }
+        version = hash.result();
+    } else {
+#ifdef Q_OS_WIN
+        auto result = winDavDownload(location, entry.path, password, {}, &sink, &version);
+#else
+        auto result = qtDavDownload(location, entry.path, password, {}, &sink, &version);
+#endif
+        if (!result.ok) return result.error;
+    }
+    if (canceled.load()) return QObject::tr("Canceled.");
+    auto committed = stream.value().commit();
+    if (!committed) return QObject::tr("Incomplete download. Refresh the folder and try again.");
+    id = committed.value();
+    existing = true;
+    return {};
+}
+
+QString CloudDocument::save(const QByteArray& bytes) {
+    for (const auto& part : entry.path.split('/'))
+        if (!validTransferName(part)) return QObject::tr("Invalid file name.");
+    QBuffer input;
+    input.setData(bytes);
+    input.open(QIODevice::ReadOnly);
+    if (location.protocol == "smb") {
+        if (existing) {
+            const auto path = QDir(QDir::fromNativeSeparators(location.address)).filePath(entry.path);
+            QFile current(path);
+            QCryptographicHash hash(QCryptographicHash::Sha256);
+            if (!current.open(QIODevice::ReadOnly) || !hash.addData(&current) || hash.result() != version)
+                return QObject::tr("The shared file changed. Reopen it before saving.");
+            current.close();
+            QSaveFile out(path);
+            if (!out.open(QIODevice::WriteOnly) || out.write(bytes) != bytes.size() || !out.commit())
+                return out.errorString();
+        } else {
+            auto result = createRemote(location, password, entry.path, {}, &input);
+            if (!result.ok) return result.error;
+        }
+        version = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256);
+    } else {
+        if (existing && (version.size() < 2 || !version.startsWith('"') || !version.endsWith('"')
+                || version.contains('\r') || version.contains('\n')))
+            return QObject::tr("This server does not supply a file version for safe editing.");
+        QByteArray updated;
+        auto result = createRemote(location, password, entry.path, {}, &input, false, version, &updated);
+        if (!result.ok) return result.error;
+        version = updated;
+    }
+    existing = true;
+    return {};
+}
 
 QFuture<NetworkImport> NetworkBrowser::upload(QString parent, QStringList paths, QString newFolder,
         std::shared_ptr<std::atomic_bool> canceled) const {

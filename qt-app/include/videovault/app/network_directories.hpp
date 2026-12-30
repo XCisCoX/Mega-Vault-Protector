@@ -52,6 +52,20 @@ struct RemoteEntry {
     QDateTime modified;
 };
 
+// One opened file. The temporary vault owns an encrypted copy and never
+// participates in the user's library, sync, or local history.
+struct CloudDocument {
+    NetworkLocation location;
+    RemoteEntry entry;
+    QString password;
+    QByteArray version;
+    bool existing{false};
+    std::shared_ptr<core::Vault> vault;
+    qint64 id{0};
+    QString load(const std::atomic_bool& canceled, const QByteArray* initial = nullptr);
+    QString save(const QByteArray& bytes);
+};
+
 struct RemoteListing {
     QString path;
     QVector<RemoteEntry> entries;

@@ -80,7 +80,6 @@ class LibraryExplorer final : public QObject {
     QWidget* navigation;
     QPointer<QFrame> switcher;
     QPushButton* newDirectory = nullptr;
-    QVector<QToolButton*> localActions;
     QHBoxLayout* pathRow;
     std::function<void(bool)> switchLayout;
     std::function<void(bool, bool)> placeCommands;
@@ -375,7 +374,6 @@ class LibraryExplorer final : public QObject {
                 "QToolButton:focus { border-color:palette(highlight); }"
                 "QToolButton[sharing=\"true\"] { background:rgba(41,174,113,38); border-color:rgba(41,174,113,130); }"));
         };
-        localActions = {note, record};
         place(addFiles, "Import", "download", "Import files, a folder, or a package");
         place(note, "Note", "documents", "Create a note");
         place(record, "Record", "user", "Create a record");
@@ -740,8 +738,11 @@ class LibraryExplorer final : public QObject {
 
 public:
     void goBack() { step(true); }
+    void showPreview() {
+        if (!info->isChecked()) info->click();
+    }
+
     void setRemoteMode(bool remote) {
-        for (auto* action : localActions) action->setEnabled(!remote);
         if (auto* add = w.folderPane_->findChild<QToolButton*>(QStringLiteral("libraryImport"))) {
             add->setToolTip(remote ? tr("Upload, download or import")
                                    : tr("Import files, a folder, or a package"));

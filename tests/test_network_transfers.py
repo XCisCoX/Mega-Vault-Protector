@@ -143,6 +143,32 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(self.request("PUT", "/enabled", b"123")[0], 201)
         self.assertIn(b">4999999997<", self.request("PROPFIND", "/")[1])
 
+    def test_conditional_document_save(self):
+        self.server.config["quota_bytes"] = 5
+        management.enable(self.server.config, "test")
+
+        def send(method, data=None, headers=None):
+            client = http.client.HTTPConnection(*self.server.server_address, timeout=5)
+            try:
+                auth = "Basic " + base64.b64encode(b"test:demo").decode()
+                client.request(method, "/note.txt", data, {"Authorization": auth, **(headers or {})})
+                reply = client.getresponse()
+                return reply.status, reply.getheader("ETag"), reply.read()
+            finally:
+                client.close()
+
+        status, first, _ = send("PUT", b"first", {"If-None-Match": "*"})
+        self.assertEqual(status, 201)
+        self.assertTrue(first)
+        self.assertEqual(send("GET"), (200, first, b"first"))
+        self.assertEqual(send("PUT", b"second", {"If-Match": first})[0], 507)
+        status, second, _ = send("PUT", b"next", {"If-Match": first})
+        self.assertEqual(status, 200)
+        self.assertNotEqual(first, second)
+        self.assertEqual(send("PUT", b"stale", {"If-Match": first})[0], 412)
+        self.assertEqual(send("GET"), (200, second, b"next"))
+        self.assertEqual(send("PUT", b"third", {"If-Match": second})[0], 200)
+
     def test_access_and_paths(self):
         for method in ("MKCOL", "PUT"):
             self.assertEqual(self.request(method, "/item", auth=False)[0], 401)

@@ -40,6 +40,7 @@ class RecordWindow final : public QWidget {
 
 public:
     explicit RecordWindow(QWidget* parent = nullptr);
+    void setRemoteSave(std::function<QString(const QByteArray&)> save) { remoteSave_ = std::move(save); }
 
     // `folderId` is where the item lives, so a template saved from this record lands
     // beside it rather than at the library root.
@@ -139,6 +140,7 @@ private:
     void updateEmptyState();
     void copyToClipboard(const QString& text, bool secret, const QString& note);
 
+    std::function<QString(const QByteArray&)> remoteSave_;
     std::shared_ptr<core::Vault> vault_;
     std::int64_t folderId_{0};
     std::int64_t recordId_{0};

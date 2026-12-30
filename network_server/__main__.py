@@ -151,6 +151,11 @@ def safe_resolve(root: Path, url_path: str) -> tuple[Path, str] | None:
     return resolved, canonical
 
 
+def file_version(stat):
+    # Every remote write publishes a new inode. Include local edits too.
+    return f'"{stat.st_ino:x}-{stat.st_mtime_ns:x}-{stat.st_size:x}"'
+
+
 class WebDavHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "mvp-network-server"
@@ -389,8 +394,8 @@ class WebDavHandler(BaseHTTPRequestHandler):
                             {"Allow": self.allowed_methods()})
             return
         try:
-            stat = path.stat()
             handle = path.open("rb")
+            stat = os.fstat(handle.fileno())
         except OSError:
             self.send_plain(HTTPStatus.FORBIDDEN, "That file cannot be read.")
             return
@@ -401,6 +406,7 @@ class WebDavHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Disposition", "attachment")
             self.send_header("Content-Security-Policy", "sandbox; default-src 'none'")
             self.send_header("Content-Length", str(stat.st_size))
+            self.send_header("ETag", file_version(stat))
             self.send_header("Last-Modified", formatdate(stat.st_mtime, usegmt=True))
             self.send_header("Accept-Ranges", "none")
             self.send_header("X-Content-Type-Options", "nosniff")
@@ -462,10 +468,17 @@ class WebDavHandler(BaseHTTPRequestHandler):
         if directory and remaining:
             self.send_plain(415, "MKCOL must have an empty body.")
             return
-        if path.exists():
+        expected = self.headers.get("If-Match")
+        if expected is not None:
+            if (directory or not self.config.get("admin") or self.user != self.config["admin"]
+                    or "If-None-Match" in self.headers):
+                self.send_plain(403, "Editing requires the share owner.")
+                return
+        elif path.exists():
             self.send_plain(412, "Destination already exists.")
             return
         reserved = 0
+        response = {"Connection": "close"}
         active = False
         try:
             with self.server.quota_lock:
@@ -475,11 +488,18 @@ class WebDavHandler(BaseHTTPRequestHandler):
                 if directory:
                     path.mkdir()
                 else:
+                    old_size = 0
+                    if expected is not None:
+                        if not path.is_file() or file_version(path.stat()) != expected:
+                            self.send_plain(412, "The file has changed. Reopen it before saving.")
+                            return
+                        old_size = path.stat().st_size
+                    growth = max(0, remaining - old_size)
                     limit = self.config.get("quota_bytes")
-                    if limit and self.used_bytes() + self.server.reserved_bytes + remaining > limit:
+                    if limit and self.used_bytes() + self.server.reserved_bytes + growth > limit:
                         self.send_plain(507, "Share storage limit exceeded.")
                         return
-                    reserved = remaining
+                    reserved = growth
                     self.server.reserved_bytes += reserved
                     self.server.active_uploads += 1
                     active = True
@@ -500,7 +520,15 @@ class WebDavHandler(BaseHTTPRequestHandler):
                             remaining -= len(block)
                         tmp.close()
                         with self.server.quota_lock:
-                            os.link(staged, path)
+                            if expected is not None:
+                                if not path.is_file() or file_version(path.stat()) != expected:
+                                    self.send_plain(412, "Another edit was saved first.")
+                                    return
+                                os.replace(staged, path)
+                            else:
+                                os.link(staged, path)
+                                staged.unlink()
+                            response["ETag"] = file_version(path.stat())
                             self.server.reserved_bytes -= reserved
                             reserved = 0
                     finally:
@@ -528,7 +556,7 @@ class WebDavHandler(BaseHTTPRequestHandler):
                 with self.server.quota_lock:
                     self.server.reserved_bytes -= reserved
                     self.server.active_uploads -= 1
-        self.send_plain(201, "Created.", {"Connection": "close"})
+        self.send_plain(200 if expected is not None else 201, "Saved.", response)
 
     def do_PUT(self) -> None:
         self.create_resource(False)

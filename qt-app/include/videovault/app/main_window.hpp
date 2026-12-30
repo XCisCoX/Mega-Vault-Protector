@@ -97,6 +97,7 @@ class NetworkPanel;
 class PeerBrowser;
 class ShareServer;
 struct NetworkLocation;
+struct CloudDocument;
 struct RemoteEntry;
 struct PeerCopyPlan;
 
@@ -286,13 +287,17 @@ private:
     void beginUpdateInstall(bool automatic = false);
     void setUpdateProgress(qint64 done, qint64 total);
     void offerUpdateRestart();
-    void beginPlayback(std::int64_t video_id, const QString& fallbackTitle = {});
-    void beginMusic(std::int64_t video_id);
-    void beginPdf(std::int64_t video_id, const QString& title, bool previous, bool next);
+    void prepareCloudFile(const RemoteEntry& entry, bool open, QByteArray initial = {});
+    void scheduleCloudPreview();
+    std::shared_ptr<CloudDocument> cloudDestination(const QString& name);
+    void beginPlayback(std::int64_t video_id, const QString& fallbackTitle = {},
+                       std::shared_ptr<CloudDocument> cloud = {});
+    void beginMusic(std::int64_t video_id, std::shared_ptr<CloudDocument> cloud = {});
+    void beginPdf(std::int64_t video_id, const QString& title, bool previous, bool next, std::shared_ptr<CloudDocument> cloud = {});
     void closePdf();
     // A note is a plain text item, edited in the in-window sheet.
     void beginNewNote();
-    void beginText(std::int64_t video_id, const QString& title);
+    void beginText(std::int64_t video_id, const QString& title, std::shared_ptr<CloudDocument> cloud = {});
     // Returns false when the reader stays open.
     bool closeText(bool force = false);
     void saveOpenText(bool closeAfter);
@@ -304,7 +309,7 @@ private:
     void beginNewRecordFromTemplate();
     void showTemplateChooser(const QVector<QPair<QString, RecordEntry>>& choices);
     void createRecordItem(const QString& title, const QByteArray& bytes);
-    void beginRecord(std::int64_t video_id, const QString& title);
+    void beginRecord(std::int64_t video_id, const QString& title, std::shared_ptr<CloudDocument> cloud = {});
     void closeRecord();
     void stepPlayback(int delta);
     void embedPlayer();

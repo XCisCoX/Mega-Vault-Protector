@@ -1268,6 +1268,10 @@ void RecordWindow::promptSaveTemplate(const RecordEntry& entry, const QString& d
 }
 
 void RecordWindow::writeTemplate(const QString& name, const RecordEntry& entry) {
+    if (remoteSave_) {
+        setStatus(tr("Save templates from a local record."), true);
+        return;
+    }
     if (vault_ == nullptr || name.isEmpty()) {
         return;
     }
@@ -1826,8 +1830,13 @@ void RecordWindow::writeContent(const QByteArray& bytes, const QString& success,
             setStatus(success, false);
             emit saved();
         });
-    watcher->setFuture(QtConcurrent::run([vault, id, bytes, fallback] {
+    watcher->setFuture(QtConcurrent::run([vault, id, bytes, fallback, remoteSave = remoteSave_] {
         LoadOutcome outcome;
+        if (remoteSave) {
+            outcome.error = remoteSave(bytes);
+            outcome.ok = outcome.error.isEmpty();
+            return outcome;
+        }
         // Keep whatever name the item has now: renaming is done from the gallery,
         // and this window may have been open across a rename.
         QString name = fallback;

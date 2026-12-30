@@ -23,7 +23,18 @@ to let every authenticated account create files (PUT) and folders (MKCOL).
 With systemd, update the installed service's ExecStart command, then run
 `sudo systemctl daemon-reload` and `sudo systemctl restart mvp-network-server`.
 Use a dedicated share with write permissions and hard link support.
-Anonymous uploads, overwrites and moves are disabled. Deletion requires the optional admin account. Files are stored
+Anonymous uploads, unconditional overwrites and moves are disabled. Only the
+configured admin can delete files or edit existing notes and records. GET and
+PUT return an ETag. To replace a file, send its current ETag in If-Match.
+A stale edit returns HTTP 412 and leaves the newer file untouched.
+
+In **Settings → Network**, internal viewing and automatic previews are on by
+default. With the preview pane open, selecting a file up to 32 MiB downloads
+it into encrypted temporary storage. Use Preview or Open for larger files.
+Playback starts after download. Opening a copy in a system app does not sync
+edits back to the share.
+
+Cloud notes, records and other files are stored
 as ordinary files on the server. Use TLS and keep sensitive files in an encrypted
 vault when server-side access is a concern. Interrupted batches can leave
 completed files and folders in place.

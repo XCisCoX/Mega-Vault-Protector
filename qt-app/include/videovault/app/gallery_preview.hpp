@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QFileInfo>
+#include <functional>
 #include <QListWidget>
 #include <QPainter>
 #include <QPainterPath>
@@ -34,6 +35,8 @@ public:
         }
     }
 
+    std::function<void()> onShown;
+
     void clear() {
         refresh_.stop();
         thumbnail_ = {};
@@ -48,6 +51,7 @@ protected:
     void showEvent(QShowEvent* event) override {
         QWidget::showEvent(event);
         refresh();
+        if (onShown) onShown();
     }
 
     void hideEvent(QHideEvent* event) override {
@@ -153,7 +157,8 @@ private:
         if (row) {
             for (int i = 0; i < icons_->count(); ++i) {
                 auto* candidate = icons_->item(i);
-                if (candidate->data(Qt::UserRole) == row->data(0, Qt::UserRole)
+                if (candidate->data(Qt::UserRole + 24) == row->data(0, Qt::UserRole + 24)
+                    && candidate->data(Qt::UserRole) == row->data(0, Qt::UserRole)
                     && candidate->data(Qt::UserRole + 12) == row->data(0, Qt::UserRole + 12)) {
                     tile = candidate;
                     break;
@@ -162,7 +167,8 @@ private:
         } else {
             for (int i = 0; i < details_->topLevelItemCount(); ++i) {
                 auto* candidate = details_->topLevelItem(i);
-                if (candidate->data(0, Qt::UserRole) == tile->data(Qt::UserRole)
+                if (candidate->data(0, Qt::UserRole + 24) == tile->data(Qt::UserRole + 24)
+                    && candidate->data(0, Qt::UserRole) == tile->data(Qt::UserRole)
                     && candidate->data(0, Qt::UserRole + 12) == tile->data(Qt::UserRole + 12)) {
                     row = candidate;
                     break;
@@ -182,16 +188,22 @@ private:
         };
         const int kind = detailsActive ? row->data(0, Qt::UserRole + 12).toInt()
                                        : tile->data(Qt::UserRole + 12).toInt();
-        if (kind == 0) {
+        if (kind == 0 || kind == 11) {
             const QString suffix = QFileInfo(title_).suffix().toUpper();
-            add(tr("Type"), suffix.isEmpty() ? tr("File") : suffix);
+            const auto detected = tile ? tile->data(Qt::UserRole + 26).toString() : QString();
+            add(tr("Type"), !detected.isEmpty() ? detected : suffix.isEmpty() ? tr("File") : suffix);
+            if (kind == 11 && tile) {
+                add(tr("Artist"), tile->data(Qt::UserRole + 13).toString());
+                add(tr("Album"), tile->data(Qt::UserRole + 27).toString());
+                add(tr("Title"), tile->data(Qt::UserRole + 14).toString());
+            }
             add(tr("Tags"), row ? row->text(5) : tile->data(Qt::UserRole + 2).toString());
             add(tr("Size"), row ? row->text(1) : tile->data(Qt::UserRole + 5).toString());
             if (row) {
                 add(tr("Dimensions"), row->text(3));
                 add(tr("Duration"), row->text(2));
                 add(tr("Codec"), row->text(4));
-                add(tr("Imported"), row->text(6));
+                add(kind == 11 ? tr("Modified") : tr("Imported"), row->text(6));
             }
         } else if (tile) {
             add(tr("Contents"), tile->data(Qt::UserRole + 5).toString());

@@ -911,6 +911,27 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
     connect(regenerateButton_, &QPushButton::clicked, this, &SettingsDialog::beginRegenerateMissing);
     auto* proxies = section(QStringLiteral("network"), QStringLiteral("Network"),
         QStringLiteral("Route internet requests through HTTP or SOCKS5. SOCKS5 resolves destination names on the proxy. No MTProto."));
+    auto* cloudCard = card(proxies);
+    auto* internal = new PillSwitch(this);
+    internal->setObjectName("cloudInternal");
+    internal->setAccessibleName(tr("Open cloud files in Mega Vault"));
+    internal->setChecked(QSettings().value("network/internalViewer", true).toBool());
+    row(cloudCard, tr("Open cloud files in Mega Vault"),
+        tr("Download to encrypted temporary storage for viewing. Turn off to open a downloaded copy in the system app."), internal);
+    auto* previews = new PillSwitch(this);
+    previews->setObjectName("cloudPreviews");
+    previews->setAccessibleName(tr("Automatic cloud previews"));
+    previews->setChecked(QSettings().value("network/automaticPreviews", true).toBool());
+    previews->setEnabled(internal->isChecked());
+    row(cloudCard, tr("Automatic cloud previews"),
+        tr("When the preview pane is open, download the selected file up to 32 MiB. Use Preview for larger files."), previews);
+    connect(internal, &QCheckBox::toggled, this, [previews](bool enabled) {
+        QSettings().setValue("network/internalViewer", enabled);
+        previews->setEnabled(enabled);
+    });
+    connect(previews, &QCheckBox::toggled, this, [](bool enabled) {
+        QSettings().setValue("network/automaticPreviews", enabled);
+    });
     auto* proxyCard = card(proxies);
     QString proxyError;
     auto proxyState = std::make_shared<ProxySettings>(loadProxySettings(&proxyError));
