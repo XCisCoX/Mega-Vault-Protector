@@ -23,7 +23,7 @@ to let every authenticated account create files (PUT) and folders (MKCOL).
 With systemd, update the installed service's ExecStart command, then run
 `sudo systemctl daemon-reload` and `sudo systemctl restart mvp-network-server`.
 Use a dedicated share with write permissions and hard link support.
-Anonymous uploads, overwrites, deletes and moves are disabled. Files are stored
+Anonymous uploads, overwrites and moves are disabled. Deletion requires the optional admin account. Files are stored
 as ordinary files on the server. Use TLS and keep sensitive files in an encrypted
 vault when server-side access is a concern. Interrupted batches can leave
 completed files and folders in place.
@@ -37,10 +37,34 @@ limit. With systemd, change the value in the service's ExecStart line, reload
 systemd and restart the service. Only the server administrator sets this limit.
 
 The Library footer shows used, total and free storage after a directory refresh.
-Usage counts regular file contents, including existing files. Reducing the limit
+Usage counts regular file contents, including existing files. Active uploads
+reserve their full size until completion or disconnect. Refresh the folder
+to see the updated amount. Reducing the limit
 does not delete files. Writes outside the server are not constrained by this
 option. Uploads over the limit get HTTP 507. WebDAV clients can request
 `quota-used-bytes` and `quota-available-bytes` on any folder.
+
+### Server settings and Trash
+
+Add `--admin-user admin` to enable management for a named WebDAV user.
+This requires authentication and HTTPS outside loopback. Install the entire
+`network_server` package, including `management.py`. Use a dedicated share
+and reserve `.mvp-private` for the server.
+
+Open **+ → Server settings and Trash** inside the connected vault, or open
+`https://YOUR_SERVER/.mvp-private/manage` and sign in with that WebDAV account.
+The panel lets the owner set a quota, pause uploads, browse folders, move
+items to Trash, restore them, and permanently delete individual trashed items.
+File management is paused during active uploads. Refresh the Library with F5
+after making changes in the browser.
+
+On first launch the command-line quota and upload flags initialize
+`.mvp-private/settings.json`. Saved settings then take precedence after
+restarts. The server excludes its private directory from listings and
+quota usage. Trash still consumes physical disk space until permanently
+deleted. Keep the private directory in your backups. The admin account can
+use WebDAV DELETE or the desktop's MVPTRASH command to move items to Trash.
+Other users cannot delete or access settings.
 
 ## Quick start on Ubuntu
 

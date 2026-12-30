@@ -33,6 +33,11 @@ from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 from xml.sax.saxutils import escape
 
+if __package__:
+    from . import management
+else:
+    import management  # zipapp or direct script
+
 PROTOCOL_NAME = "mvp-network-v1"
 SCRYPT_N = 2**14
 SCRYPT_R = 8
@@ -120,7 +125,7 @@ def is_loopback(bind: str) -> bool:
 def safe_resolve(root: Path, url_path: str) -> tuple[Path, str] | None:
     """Map a URL path to a path inside root. Returns (path, canonical_url_path)."""
     decoded = unquote(urlsplit(url_path).path)
-    if "\\" in decoded or any(part.casefold().startswith(".mvp-part-") for part in decoded.split("/")):
+    if "\\" in decoded or any(management.hidden(part) for part in decoded.split("/")):
         return None
     if "\x00" in decoded:
         return None
@@ -135,7 +140,8 @@ def safe_resolve(root: Path, url_path: str) -> tuple[Path, str] | None:
     except OSError:
         return None
     try:
-        resolved.relative_to(root)
+        if any(management.hidden(p) for p in resolved.relative_to(root).parts):
+            return None
     except ValueError:
         return None
     canonical_parts = [quote(part, safe="") for part in parts]
@@ -150,6 +156,14 @@ class WebDavHandler(BaseHTTPRequestHandler):
     server_version = "mvp-network-server"
     sys_version = ""
 
+    def handle(self) -> None:
+        # Windows clients can close a keep-alive socket between requests.
+        # The transfer's finally blocks still run on an interrupted upload.
+        try:
+            super().handle()
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, ssl.SSLEOFError):
+            self.close_connection = True
+
     def log_message(self, fmt: str, *args) -> None:
         sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
 
@@ -159,12 +173,17 @@ class WebDavHandler(BaseHTTPRequestHandler):
         return self.server.config  # type: ignore[attr-defined]
 
     def send_plain(self, status: int, message: str, extra_headers: dict[str, str] | None = None) -> None:
+        # A rejected request can still have an unread body on the socket.
+        if status >= 400:
+            self.close_connection = True
         body = (message + "\n").encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
+        if self.close_connection and "Connection" not in (extra_headers or {}):
+            self.send_header("Connection", "close")
         if extra_headers:
             for key, value in extra_headers.items():
                 self.send_header(key, value)
@@ -202,6 +221,7 @@ class WebDavHandler(BaseHTTPRequestHandler):
             self.send_plain(HTTPStatus.UNAUTHORIZED, "The user name or password is wrong.",
                             {"WWW-Authenticate": 'Basic realm="Mega Vault Network"'})
             return False
+        self.user = user
         return True
 
     def target(self) -> tuple[Path, str] | None:
@@ -211,14 +231,15 @@ class WebDavHandler(BaseHTTPRequestHandler):
             return None
         return result
 
-    def used_bytes(self) -> int:
+    def used_bytes(self, directory=None) -> int:
         def fail(error):
             raise error
 
         total = 0
-        for parent, _, names in os.walk(self.config["root"], onerror=fail):
+        for parent, dirs, names in os.walk(directory or self.config["root"], onerror=fail):
+            dirs[:] = [d for d in dirs if not management.hidden(d)]
             for name in names:
-                if name.startswith(".mvp-part-"):
+                if management.hidden(name):
                     continue
                 path = Path(parent) / name
                 if not path.is_symlink():
@@ -240,6 +261,8 @@ class WebDavHandler(BaseHTTPRequestHandler):
             f"<D:resourcetype>{resource_type}</D:resourcetype>",
             f"<D:getlastmodified>{escape(modified)}</D:getlastmodified>",
         ]
+        if self.config.get("admin") and self.user == self.config["admin"]:
+            props.append('<M:manage xmlns:M="urn:mega-vault">trash-v1</M:manage>')
         if quota is not None:
             used, limit = quota
             props.extend([
@@ -260,7 +283,8 @@ class WebDavHandler(BaseHTTPRequestHandler):
 
     # -- methods ---------------------------------------------------------
     def allowed_methods(self) -> str:
-        return ALLOWED_METHODS + (", PUT, MKCOL" if self.config.get("writable") else "")
+        methods = ALLOWED_METHODS + (", PUT, MKCOL" if self.config.get("writable") else "")
+        return methods + (", DELETE" if self.config.get("admin") else "")
 
     def do_OPTIONS(self) -> None:
         self.send_response(HTTPStatus.OK)
@@ -284,18 +308,22 @@ class WebDavHandler(BaseHTTPRequestHandler):
         if depth not in {"0", "1"}:
             self.send_plain(HTTPStatus.FORBIDDEN, "Only Depth: 0 and Depth: 1 are supported.")
             return
-        # Consume any request body (clients normally send a propfind body).
-        try:
-            length = int(self.headers.get("Content-Length") or "0")
-        except ValueError:
-            length = 0
-        if length > 0:
-            remaining = min(length, 1024 * 1024)
-            while remaining > 0:
-                chunk = self.rfile.read(min(64 * 1024, remaining))
-                if not chunk:
-                    break
-                remaining -= len(chunk)
+        # Always consume a complete request before reusing a connection.
+        lengths = self.headers.get_all("Content-Length", ["0"])
+        if ("Transfer-Encoding" in self.headers or len(lengths) != 1
+                or not lengths[0].isascii() or not lengths[0].isdigit() or len(lengths[0]) > 19):
+            self.send_plain(400, "Invalid listing request length.")
+            return
+        remaining = int(lengths[0])
+        if remaining > 1024 * 1024:
+            self.send_plain(413, "Listing request too large.")
+            return
+        while remaining:
+            chunk = self.rfile.read(min(64 * 1024, remaining))
+            if not chunk:
+                self.send_plain(400, "Incomplete listing request.")
+                return
+            remaining -= len(chunk)
 
         entries: list[str] = []
         display = path.name if path != self.config["root"] else self.config["root"].name or "root"
@@ -305,7 +333,10 @@ class WebDavHandler(BaseHTTPRequestHandler):
         quota = None
         if self.config.get("quota_bytes"):
             try:
-                quota = self.used_bytes(), self.config["quota_bytes"]
+                # Use the same snapshot as PUT. Publication exchanges reserved
+                # bytes for a completed file while holding this lock.
+                with self.server.quota_lock:
+                    quota = self.used_bytes() + self.server.reserved_bytes, self.config["quota_bytes"]
             except OSError:
                 self.send_plain(500, "Could not read storage usage.")
                 return
@@ -313,15 +344,13 @@ class WebDavHandler(BaseHTTPRequestHandler):
         if path.is_dir() and depth == "1":
             try:
                 children = sorted(
-                    path.iterdir(),
+                    (child for child in path.iterdir() if not management.hidden(child.name)),
                     key=lambda child: (not child.is_dir(), child.name.casefold()),
                 )
             except OSError:
                 self.send_plain(HTTPStatus.INTERNAL_SERVER_ERROR, "Could not read that folder.")
                 return
             for child in children:
-                if child.name.casefold().startswith(".mvp-part-"):
-                    continue
                 if child.is_symlink():
                     try:
                         child.resolve(strict=True).relative_to(self.config["root"])
@@ -369,6 +398,8 @@ class WebDavHandler(BaseHTTPRequestHandler):
             content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", content_type)
+            self.send_header("Content-Disposition", "attachment")
+            self.send_header("Content-Security-Policy", "sandbox; default-src 'none'")
             self.send_header("Content-Length", str(stat.st_size))
             self.send_header("Last-Modified", formatdate(stat.st_mtime, usegmt=True))
             self.send_header("Accept-Ranges", "none")
@@ -387,6 +418,9 @@ class WebDavHandler(BaseHTTPRequestHandler):
                 return
 
     def do_GET(self) -> None:
+        if self.config.get("admin") and urlsplit(self.path).path == management.PANEL:
+            management.dispatch(self)
+            return
         self.serve_file(False)
 
     def do_HEAD(self) -> None:
@@ -432,18 +466,24 @@ class WebDavHandler(BaseHTTPRequestHandler):
             self.send_plain(412, "Destination already exists.")
             return
         reserved = 0
+        active = False
         try:
-            limit = self.config.get("quota_bytes")
-            if limit and not directory:
-                with self.server.quota_lock:
-                    if self.used_bytes() + self.server.reserved_bytes + remaining > limit:
+            with self.server.quota_lock:
+                if not self.config["writable"]:
+                    self.send_plain(403, "Uploads disabled.")
+                    return
+                if directory:
+                    path.mkdir()
+                else:
+                    limit = self.config.get("quota_bytes")
+                    if limit and self.used_bytes() + self.server.reserved_bytes + remaining > limit:
                         self.send_plain(507, "Share storage limit exceeded.")
                         return
                     reserved = remaining
                     self.server.reserved_bytes += reserved
-            if directory:
-                path.mkdir()
-            else:
+                    self.server.active_uploads += 1
+                    active = True
+            if not directory:
                 # A hard link publishes only a complete file and never replaces
                 # a competing upload. Stage on the destination filesystem.
                 with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".mvp-part-",
@@ -475,20 +515,51 @@ class WebDavHandler(BaseHTTPRequestHandler):
         except PermissionError:
             self.send_plain(403, "Write access denied.")
             return
+        except TimeoutError:
+            self.send_plain(408, "Upload timed out.")
+            return
+        except (ConnectionError, ssl.SSLEOFError):
+            return
         except OSError:
             self.send_plain(507, "Could not store the upload.")
             return
         finally:
-            if reserved:
+            if active:
                 with self.server.quota_lock:
                     self.server.reserved_bytes -= reserved
+                    self.server.active_uploads -= 1
         self.send_plain(201, "Created.", {"Connection": "close"})
 
     def do_PUT(self) -> None:
         self.create_resource(False)
 
+    # Dedicated verb lets the desktop request recoverable deletion without
+    # sending a permanent DELETE to an unrelated DAV implementation.
+    def do_MVPTRASH(self) -> None:
+        self.do_DELETE()
+
     def do_DELETE(self) -> None:
-        self.not_allowed()
+        self.close_connection = True
+        if not self.config.get("admin"):
+            self.not_allowed()
+            return
+        if not self.authorized():
+            return
+        if self.user != self.config["admin"]:
+            self.send_plain(403, "Administrator access required.")
+            return
+        try:
+            raw = unquote(urlsplit(self.path).path, errors="strict").strip("/")
+            with self.server.quota_lock:
+                if self.server.active_uploads:
+                    raise ValueError("An upload is in progress.")
+                management.move_to_trash(self.config, raw)
+        except (OSError, ValueError):
+            self.send_plain(409, "Cannot trash this path. Refresh and retry after any uploads finish.")
+            return
+        self.send_response(204)
+        self.send_header("Connection", "close")
+        self.end_headers()
 
     def do_MKCOL(self) -> None:
         self.create_resource(True)
@@ -500,6 +571,9 @@ class WebDavHandler(BaseHTTPRequestHandler):
         self.not_allowed()
 
     def do_POST(self) -> None:
+        if self.config.get("admin") and urlsplit(self.path).path == management.PANEL:
+            management.dispatch(self)
+            return
         self.not_allowed()
 
     def do_LOCK(self) -> None:
@@ -517,6 +591,7 @@ class NetworkDavServer(ThreadingHTTPServer):
     def __init__(self, *args, **kwargs):
         self.quota_lock = threading.Lock()
         self.reserved_bytes = 0
+        self.active_uploads = 0
         super().__init__(*args, **kwargs)
 
     def process_request_thread(self, request, client_address):
@@ -561,6 +636,10 @@ def serve(args: argparse.Namespace) -> int:
         "quota_bytes": (args.quota_gb or 0) * 1_000_000_000,
         "dummy_hash": dummy_hash,
     }
+    if args.admin_user:
+        if not args.cert and not is_loopback(args.bind):
+            raise SystemExit("Server administration requires HTTPS outside loopback")
+        management.enable(server.config, args.admin_user)
     scheme = "http"
     if args.cert and args.key:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -569,7 +648,7 @@ def serve(args: argparse.Namespace) -> int:
         server.tls_context = context
         scheme = "https"
     host_for_url = "127.0.0.1" if args.bind in {"0.0.0.0", "::"} else args.bind
-    print(f"{PROTOCOL_NAME} WebDAV server (uploads {'enabled' if args.writable else 'disabled'})", flush=True)
+    print(f"{PROTOCOL_NAME} WebDAV server (uploads {'enabled' if server.config['writable'] else 'disabled'})", flush=True)
     print(f"Root: {root}", flush=True)
     print(f"Listening: {scheme}://{host_for_url}:{args.port}/", flush=True)
     print(f"Users: {', '.join(sorted(users)) if users else '(anonymous)'}", flush=True)
@@ -593,6 +672,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     serve_parser = sub.add_parser("serve", help="Run the WebDAV server")
     serve_parser.add_argument("--root", required=True, help="Folder to expose")
+    serve_parser.add_argument("--admin-user", help="Enable server settings and recoverable deletion for this account")
     serve_parser.add_argument("--quota-gb", type=int, help="Total file storage limit in decimal GB for the entire share")
     serve_parser.add_argument("--writable", action="store_true", help="Allow authenticated users to create files and folders")
     serve_parser.add_argument("--bind", default="0.0.0.0", help="Bind address (default 0.0.0.0)")

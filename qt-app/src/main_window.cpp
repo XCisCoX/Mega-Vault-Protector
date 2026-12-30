@@ -121,6 +121,7 @@
 #include <QRandomGenerator>
 #include <QAbstractSlider>
 #include <QUrl>
+#include <QDesktopServices>
 #include <QTreeWidget>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -2370,6 +2371,10 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
         }
         if (galleryHasFocus()
             && key->key() == Qt::Key_Delete && key->modifiers() == Qt::NoModifier) {
+            if (networkMode_) {
+                networkTransfer(11);
+                return true;
+            }
             std::vector<std::int64_t> folder_ids;
             const auto take = [&folder_ids](const int kind, const qlonglong role) {
                 if (kind == 1 && role < 0) {
@@ -4490,6 +4495,10 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
         if (folder || file) menu.quick(tr("Copy"), 9, QStringLiteral("arke/copy"), tr("Ctrl+C"));
         if (!galleryCache_->copiedLocal.isEmpty())
             menu.quick(folder ? tr("Paste into folder") : tr("Paste"), 10, QStringLiteral("arke/paste"), tr("Ctrl+V"));
+        if ((folder || file) && networkBrowser_->canManage())
+            menu.quick(tr("Delete"), 11, QStringLiteral("arke/trash"), tr("Del"), true);
+        if (networkBrowser_->canManage())
+            menu.row(tr("Server settings and Trash…"), 12, QStringLiteral("arke/settings"));
         if (folder || file) menu.row(tr("Open"), 1, QStringLiteral("arke/open"), tr("Enter"));
         if (!networkBrowser_->entries().isEmpty()) {
             menu.row(on_item ? tr("Import to vault…") : tr("Import folder contents…"),
@@ -4513,7 +4522,8 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
             }
         }
         if (choice == 4) refreshGallery();
-        if (choice == 9) copySelection(0, remotePath);
+        if (choice == 11) networkTransfer(11, {remotePath});
+        else if (choice == 9) copySelection(0, remotePath);
         else if (choice == 10) pasteCopy(0, folder ? remotePath : activeNetworkPath_);
         else if (choice >= 5) networkTransfer(choice);
         return;
@@ -4934,6 +4944,8 @@ void MainWindow::networkMenu(QWidget* anchor) {
     icons::apply(menu.addCommand(tr("Upload files…"), 6), QStringLiteral("arke/arrow-up"));
     icons::apply(menu.addCommand(tr("Upload folder…"), 7), QStringLiteral("arke/folder"));
     icons::apply(menu.addCommand(tr("New folder…"), 8), QStringLiteral("arke/folder-plus"));
+    if (networkBrowser_->canManage())
+        icons::apply(menu.addCommand(tr("Server settings and Trash…"), 12), QStringLiteral("arke/settings"));
     bool all = false;
     if (!networkSelection(&all).isEmpty()) {
         icons::apply(menu.addCommand(all ? tr("Download visible items to…") : tr("Download selection to…"), 5),
@@ -4975,6 +4987,43 @@ void MainWindow::networkTransfer(int command, QStringList sources) {
         sources.append(path);
         break;
     }
+    case 12: {
+        if (!networkBrowser_->canManage()) return;
+        auto url = QUrl(networkBrowser_->location().address);
+        url.setPath(QStringLiteral("/.mvp-private/manage"));
+        url.setUserInfo({});
+        if (!QDesktopServices::openUrl(url)) showStatus(tr("Could not open the server settings."), true);
+        return;
+    }
+    case 11: {
+        if (!networkBrowser_->canManage()) {
+            showStatus(tr("This connection does not offer recoverable deletion."), true);
+            return;
+        }
+        bool all = false;
+        selected = networkSelection(&all);
+        if (all) selected.clear();
+        if (!sources.isEmpty() && std::none_of(selected.begin(), selected.end(),
+                [&](const auto& item) { return item.path == sources.first(); })) {
+            selected.clear();
+            for (const auto& item : networkBrowser_->entries())
+                if (item.path == sources.first()) selected.append(item);
+        }
+        if (selected.isEmpty()) {
+            showStatus(tr("Select the files or folders to delete."), false);
+            return;
+        }
+        InWindowSheet confirm(this);
+        confirm.setTitle(tr("Move to server Trash?"));
+        confirm.setMessage(selected.size() == 1
+            ? tr("Move “%1” to Trash on %2? Restore it from Server settings.").arg(selected.first().name, activeNetworkName_)
+            : tr("Move %1 items and their contents to Trash on %2?").arg(selected.size()).arg(activeNetworkName_));
+        auto* cancel = confirm.addButton(tr("Cancel"), 0, false);
+        confirm.addButton(tr("Move to Trash"), 1, true, QStringLiteral("arke/trash"));
+        confirm.setDefaultAction(cancel);
+        if (confirm.run() != 1) return;
+        break;
+    }
     case 9:
         if (galleryCache_->copiedLocal.isEmpty() || sources.size() != 1) return;
         break;
@@ -4986,7 +5035,7 @@ void MainWindow::networkTransfer(int command, QStringList sources) {
     }
     if (!networkMode_ || generation != galleryGeneration_ || batchBusy_ || !vault_ || !vault_->is_unlocked()) return;
     batchBusy_ = true;
-    batchLabel_ = command == 5 ? tr("Downloading") : command == 8 ? tr("Creating folder") : tr("Uploading");
+    batchLabel_ = command == 11 ? tr("Moving to Trash") : command == 5 ? tr("Downloading") : command == 8 ? tr("Creating folder") : tr("Uploading");
     progressBar_->setRange(0, 0);
     progressBar_->show();
     importButton_->setEnabled(false);
@@ -5000,7 +5049,7 @@ void MainWindow::networkTransfer(int command, QStringList sources) {
         watcher->deleteLater();
         networkImportStop_.reset();
         const bool ok = !stop->load() && result.error.isEmpty();
-        const auto message = command == 5 ? tr("Download complete.") :
+        const auto message = command == 11 ? tr("Moved to server Trash.") : command == 5 ? tr("Download complete.") :
             command == 8 ? tr("Folder created.") : tr("Upload complete.");
         finishBatch(ok, ok ? message : stop->load() ? tr("Transfer canceled.") : result.error, 0);
         if (!ok && networkMode_ && source == activeNetworkId_) {
@@ -5011,6 +5060,10 @@ void MainWindow::networkTransfer(int command, QStringList sources) {
             }
         }
     });
+    if (command == 11) {
+        watcher->setFuture(networkBrowser_->trash(selected, networkImportStop_));
+        return;
+    }
     if (command == 9) {
         watcher->setFuture(networkBrowser_->uploadVault(sources.first(), vault_, galleryCache_->copiedLocal,
                                                         networkImportStop_));

@@ -343,6 +343,8 @@ RemoteListing parseDavMultistatus(const QUrl& requestUrl, const QUrl& baseUrl, c
                     href = xml.readElementText();
                 } else if (name == QStringLiteral("displayname")) {
                     displayName = xml.readElementText();
+                } else if (name == "manage" && xml.namespaceUri() == QStringLiteral("urn:mega-vault")) {
+                    listing.canManage = xml.readElementText() == "trash-v1";
                 } else if (name == "quota-used-bytes" || name == "quota-available-bytes") {
                     bool ok = false;
                     const auto value = xml.readElementText().toLongLong(&ok);
@@ -1355,6 +1357,7 @@ NetworkBrowser::NetworkBrowser(QWidget* parent) : QObject(parent) {}
 
 void NetworkBrowser::clear() {
     ++listGeneration_;
+    canManage_ = false;
     used_ = available_ = -1;
     location_ = {};
     password_.clear();
@@ -1378,6 +1381,7 @@ void NetworkBrowser::setLocation(const NetworkLocation& location, const QString&
         watcher->deleteLater();
         if (generation != listGeneration_) return;
         listing_ = false;
+        canManage_ = result.canManage;
         used_ = result.used;
         available_ = result.available;
         entries_ = result.entries;
@@ -1426,8 +1430,10 @@ private:
 };
 
 RemoteTransfer createRemote(const NetworkLocation& location, const QString& password,
-                            const QString& path, const QString& source, QIODevice* stream = nullptr) {
-    const bool directory = source.isEmpty() && !stream;
+                            const QString& path, const QString& source, QIODevice* stream = nullptr,
+                            bool trash = false) {
+    if (trash && location.protocol != "webdav") return {false, false, QObject::tr("Trash is unavailable.")};
+    const bool directory = source.isEmpty() && !stream && !trash;
     if (location.protocol == "smb") {
         const auto target = QDir(QDir::fromNativeSeparators(location.address)).filePath(path);
         if (stream) {
@@ -1449,11 +1455,11 @@ RemoteTransfer createRemote(const NetworkLocation& location, const QString& pass
     }
     QFile local(source);
     QIODevice& file = stream ? *stream : static_cast<QIODevice&>(local);
-    if (!directory && !stream && !file.open(QIODevice::ReadOnly)) return {false, false, file.errorString()};
+    if (!trash && !directory && !stream && !file.open(QIODevice::ReadOnly)) return {false, false, file.errorString()};
     const auto url = webDavUrl(location.address, path, directory);
     const auto auth = basicAuthHeader(location.username, password);
-    const QByteArray verb = directory ? "MKCOL" : "PUT";
-    const qint64 length = directory ? 0 : file.size();
+    const QByteArray verb = trash ? "MVPTRASH" : directory ? "MKCOL" : "PUT";
+    const qint64 length = (trash || directory) ? 0 : file.size();
 #ifdef Q_OS_WIN
     WinHttpHandle session, connection, request;
     QString error;
@@ -1463,7 +1469,8 @@ RemoteTransfer createRemote(const NetworkLocation& location, const QString& pass
     DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
     if (!WinHttpSetOption(request.value, WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects)))
         return {false, false, winHttpErrorText(GetLastError())};
-    QByteArray headers = "If-None-Match: *\r\nContent-Length: " + QByteArray::number(length) + "\r\n";
+    QByteArray headers = "Content-Length: " + QByteArray::number(length) + "\r\n";
+    if (!trash) headers += "If-None-Match: *\r\n";
     if (!auth.isEmpty()) headers += "Authorization: " + auth + "\r\n";
     const auto wide = QString::fromLatin1(headers).toStdWString();
     const DWORD total = length >= MAXDWORD ? WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH : static_cast<DWORD>(length);
@@ -1489,9 +1496,9 @@ RemoteTransfer createRemote(const NetworkLocation& location, const QString& pass
     QNetworkRequest request(url);
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     request.setHeader(QNetworkRequest::ContentLengthHeader, length);
-    request.setRawHeader("If-None-Match", "*");
+    if (!trash) request.setRawHeader("If-None-Match", "*");
     if (!auth.isEmpty()) request.setRawHeader("Authorization", auth);
-    auto* reply = manager.sendCustomRequest(request, verb, directory ? nullptr : &file);
+    auto* reply = manager.sendCustomRequest(request, verb, (trash || directory) ? nullptr : &file);
     if (location.allowSelfSigned) reply->ignoreSslErrors();
     QEventLoop loop;
     QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
@@ -1499,6 +1506,10 @@ RemoteTransfer createRemote(const NetworkLocation& location, const QString& pass
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     if (!status) return {false, false, reply->errorString()};
 #endif
+    if (trash) {
+        if (status == 204) return {true};
+        return {false, status == 401, QObject::tr("Cannot move %1 to Trash. Check access and wait for uploads to finish (HTTP %2).").arg(path).arg(status)};
+    }
     if (status == 200 || status == 201 || status == 204) return {true};
     if (status == 507) return {false, false, QObject::tr("Not enough storage on the server for %1.").arg(path)};
     if (status == 412) return {false, false, QObject::tr("Already exists: %1").arg(path)};
@@ -1562,6 +1573,29 @@ QFuture<NetworkImport> NetworkBrowser::upload(QString parent, QStringList paths,
         if (!newFolder.isEmpty()) send(send, parent, newFolder, {}, 0);
         for (const auto& path : paths)
             if (!send(send, parent, QFileInfo(path).fileName(), path, 0)) break;
+        return result;
+    });
+}
+
+QFuture<NetworkImport> NetworkBrowser::trash(QVector<RemoteEntry> selected,
+        std::shared_ptr<std::atomic_bool> canceled) const {
+    return QtConcurrent::run([location = location_, password = password_, selected, canceled] {
+        NetworkImport result;
+        for (const auto& entry : selected) {
+            if (canceled->load()) break;
+            for (const auto& part : entry.path.split('/')) {
+                if (!validTransferName(part)) {
+                    result.error = tr("Invalid remote path.");
+                    return result;
+                }
+            }
+            const auto response = createRemote(location, password, entry.path, {}, nullptr, true);
+            if (!response.ok) {
+                result.error = response.error;
+                result.authRequired = response.authRequired;
+                break;
+            }
+        }
         return result;
     });
 }
