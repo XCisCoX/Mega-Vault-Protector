@@ -1,5 +1,7 @@
 #pragma once
 
+#include <QString>
+
 #include <cstdint>
 #include <cstddef>
 
@@ -44,6 +46,19 @@ public:
     // Drops the connection / outstanding work and wakes every blocked reader,
     // which then sees end-of-stream. Safe to call from another thread.
     virtual void cancel() {}
+
+    // Optional playback state for progressive network sources. Offline
+    // sources keep the defaults, so the player can query any ByteSource.
+    virtual bool failed() const { return false; }
+    virtual QString errorString() const { return {}; }
+    // True when the decoder is waiting for network bytes at the playhead.
+    virtual bool buffering() const { return false; }
+    // End of the contiguous bytes available from the current playhead, or -1
+    // when the source cannot report buffered progress.
+    virtual std::int64_t buffered_until() const { return -1; }
+    virtual QString content_type() const { return {}; }
+    // True while a transient transport failure is being retried.
+    virtual bool retrying() const { return false; }
 };
 
 // AVSEEK_SIZE from libavutil, restated so this header stays FFmpeg-free.

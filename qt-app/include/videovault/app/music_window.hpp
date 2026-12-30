@@ -1,8 +1,11 @@
 #pragma once
 
+#include "videovault/app/network_directories.hpp"
+
 #include <QByteArray>
 #include <QImage>
 #include <QString>
+#include <QVector>
 #include <QWidget>
 
 #include <atomic>
@@ -33,6 +36,7 @@ class Vault;
 namespace videovault::app {
 
 class AudioSink;
+class ByteSource;
 class GlyphButton;
 class MediaDecoder;
 class LocalAudioReader;
@@ -75,6 +79,15 @@ public:
         const std::shared_ptr<videovault::core::Vault>& vault,
         const std::vector<MusicTrack>& tracks,
         int index);
+    // Cloud music uses this same player, queue, transport, shuffle/repeat and
+    // background playback. Each track streams through an authenticated
+    // ByteSource instead of a local vault package.
+    void playCloudQueue(
+        const std::shared_ptr<videovault::core::Vault>& vault,
+        const NetworkLocation& location,
+        const QString& password,
+        const QVector<RemoteEntry>& entries,
+        int index);
     // Queue management for the page that owns the bar. `playNext` inserts in
     // playback order (also reverse/shuffle), otherwise tracks go to the end.
     // An empty bar needs playQueue(vault, tracks, 0) to establish its vault.
@@ -113,6 +126,7 @@ private:
     void seekTo(std::int64_t ms);
     void refreshClock();
     void onTrackEnded();
+    void requestCloudMetadata();
     void ensureOutput();
     void applySeekClear();
     void layoutControls();
@@ -157,6 +171,17 @@ private:
     void adoptPendingTrack(bool prepare = true);
 
     std::shared_ptr<videovault::core::Vault> vault_;
+    struct CloudTrack {
+        NetworkLocation location;
+        QString password;
+        QString path;
+        QString name;
+        QByteArray version;
+        qint64 size{0};
+    };
+    std::vector<CloudTrack> cloudTracks_;
+    bool cloudMode_{false};
+    std::shared_ptr<ByteSource> cloudSource_;
     std::vector<MusicTrack> tracks_;
     int index_{0};
     int order_{0};

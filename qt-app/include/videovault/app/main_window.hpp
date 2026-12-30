@@ -3,6 +3,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 
+#include "videovault/app/network_directories.hpp"
 #include "videovault/app/sync_state.hpp"
 
 #include <QHash>
@@ -137,7 +138,7 @@ private:
     void beginImportMany(std::vector<std::filesystem::path> sources, std::int64_t folder_id);
     void beginNetworkImport();
     void importFromShare(QVector<RemoteEntry> selected, std::int64_t destination,
-                         const NetworkLocation& location, const QString& password);
+                         const NetworkLocation& location, const QString& password, bool move = false);
     void copySelection(qlonglong clickedId = 0, const QString& clickedPath = {});
     void pasteCopy(std::int64_t destination, const QString& remotePath = {});
     void updateShareSpace(const QString& id, qint64 used, qint64 available);
@@ -287,9 +288,31 @@ private:
     void beginUpdateInstall(bool automatic = false);
     void setUpdateProgress(qint64 done, qint64 total);
     void offerUpdateRestart();
-    void prepareCloudFile(const RemoteEntry& entry, bool open, QByteArray initial = {});
+    void prepareCloudFile(const RemoteEntry& entry, bool open, QByteArray initial = {},
+                          bool forceDownload = false);
     void scheduleCloudPreview();
     std::shared_ptr<CloudDocument> cloudDestination(const QString& name);
+    void decorateCloudVisible();
+    void pumpCloudThumbnails();
+    void ensureCloudThumbnail(const RemoteEntry& entry, bool priority);
+    void applyCloudProbeResult(const RemoteEntry& entry, const QString& key,
+        const RemoteProbe& probe, const QPixmap& pixmap);
+    void beginCloudMusic(const RemoteEntry& entry);
+    void beginCloudPlayback(const RemoteEntry& entry);
+    void beginCloudImage(const RemoteEntry& entry);
+    void beginCloudFallback(const RemoteEntry& entry, QByteArray initial = {});
+    void stepCloudPlayback(int delta);
+    PlayerWindow* ensureCloudPlayerWindow();
+    void beginCloudRename(const RemoteEntry& entry);
+    void beginCloudSaveAs(const RemoteEntry& entry);
+    void beginCloudSystemOpen(const RemoteEntry& entry);
+    void enqueueCloudTransfer(const QString& title, const QString& direction,
+        const QString& source, const QString& destination,
+        std::function<RemoteTransferOutcome(const TransferControl&, const TransferProgressFn&)> run,
+        std::function<void()> onDone = {});
+    void applyTransferProgress(quint64 id, const TransferProgress& progress);
+    void finishCloudTransfer(quint64 id, const RemoteTransferOutcome& outcome);
+    void scheduleTransfersRefresh();
     void beginPlayback(std::int64_t video_id, const QString& fallbackTitle = {},
                        std::shared_ptr<CloudDocument> cloud = {});
     void beginMusic(std::int64_t video_id, std::shared_ptr<CloudDocument> cloud = {});
@@ -350,6 +373,8 @@ private:
     void showTransfers();
     void refreshTransfers();
     void notePeerCopyFinished(bool ok, const QString& message);
+    struct CloudState;
+    std::unique_ptr<CloudState> cloudState_;
     // Ordinary Lock: stops sharing, wipes the keys and closes the database.
     // When a phone is connected the user is asked to choose explicitly between
     // this and the privacy screen; the privacy screen is never silent.
@@ -472,6 +497,7 @@ private:
     // Captured when a gallery drag starts, consumed by the next drop.
     std::vector<GalleryRow> dragPayload_;
     bool dragPayloadValid_{false};
+    QStringList cloudDragPaths_;
     // Bit mask of detail-view columns the user chose to hide (bits 1..6;
     // Name stays visible so a row is always identifiable).
     int hiddenGalleryColumns_{0};
@@ -564,16 +590,35 @@ private:
     std::shared_ptr<std::atomic_bool> networkImportStop_;
     std::int64_t networkImportTarget_{0};
     bool peerCopyActive_{false};
-    struct PeerTransfer {
+    struct TransferJob {
         quint64 id{0};
+        enum class Kind { Peer, Cloud } kind{Kind::Cloud};
         QString title;
+        QString direction;
+        QString source;
+        QString destination;
+        QString currentFile;
+        int filesDone{0};
+        int filesTotal{0};
+        qint64 bytesDone{0};
+        qint64 bytesTotal{0};
         int percent{0};
-        enum State { Waiting, Running, Done, Failed, Canceled } state{Waiting};
+        enum State { Waiting, Running, Paused, Done, Failed, Canceled } state{Waiting};
+        QString error;
+        bool retryable{false};
         std::shared_ptr<PeerCopyPlan> plan;
         std::shared_ptr<std::atomic_bool> stop;
+        std::shared_ptr<std::atomic_bool> paused;
+        std::function<RemoteTransferOutcome(const TransferControl&, const TransferProgressFn&)> run;
+        std::function<void()> onDone;
+        qint64 startedAt{0};
+        qint64 lastAt{0};
+        qint64 lastBytes{0};
+        qint64 speedBps{0};
     };
-    std::vector<PeerTransfer> transfers_;
+    std::vector<TransferJob> transfers_;
     quint64 transferSerial_{1};
+    QTimer* transferRefreshTimer_{nullptr};
     QWidget* transferPanel_{nullptr};
     QWidget* approvalVeil_{nullptr};
     std::function<void(bool)> pendingPeerAnswer_;

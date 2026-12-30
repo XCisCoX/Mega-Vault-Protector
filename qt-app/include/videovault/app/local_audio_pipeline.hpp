@@ -13,6 +13,8 @@
 
 namespace videovault::app {
 
+class ByteSource;
+
 // Every local queue member uses the SAME device format, including mixed-rate
 // albums. The reader and its FFmpeg state have exactly one owning thread.
 class LocalAudioReader final {
@@ -25,6 +27,9 @@ public:
     LocalAudioReader& operator=(const LocalAudioReader&) = delete;
     bool open(const std::shared_ptr<core::Vault>& vault, std::int64_t id,
               const QByteArray& hint, QString* error);
+    // Opens any ByteSource (a cloud stream) with the same PCM format and
+    // resampler. The caller keeps the source alive for the reader's lifetime.
+    bool open_source(ByteSource* source, const QByteArray& hint, QString* error);
     bool read(std::vector<std::int16_t>* samples);
     bool seek(std::int64_t ms);
     std::int64_t duration() const;

@@ -21,7 +21,9 @@ import hmac
 import mimetypes
 import os
 import secrets
+import shutil
 import ssl
+import subprocess
 import sys
 import time
 import tempfile
@@ -46,6 +48,7 @@ SCRYPT_MAXMEM = 64 * 1024 * 1024
 CHUNK = 256 * 1024
 
 ALLOWED_METHODS = "OPTIONS, GET, HEAD, PROPFIND"
+FFMPEG_PATH = shutil.which("ffmpeg")
 
 
 def hash_password(password: str, salt: bytes | None = None) -> str:
@@ -266,8 +269,14 @@ class WebDavHandler(BaseHTTPRequestHandler):
             f"<D:resourcetype>{resource_type}</D:resourcetype>",
             f"<D:getlastmodified>{escape(modified)}</D:getlastmodified>",
         ]
+        try:
+            props.append(f"<D:getetag>{escape(file_version(path.stat()))}</D:getetag>")
+        except OSError:
+            pass
         if self.config.get("admin") and self.user == self.config["admin"]:
             props.append('<M:manage xmlns:M="urn:mega-vault">trash-v1</M:manage>')
+        if FFMPEG_PATH:
+            props.append('<M:thumbs xmlns:M="urn:mega-vault">ffmpeg</M:thumbs>')
         if quota is not None:
             used, limit = quota
             props.extend([
@@ -289,7 +298,11 @@ class WebDavHandler(BaseHTTPRequestHandler):
     # -- methods ---------------------------------------------------------
     def allowed_methods(self) -> str:
         methods = ALLOWED_METHODS + (", PUT, MKCOL" if self.config.get("writable") else "")
-        return methods + (", DELETE" if self.config.get("admin") else "")
+        if self.config.get("admin"):
+            methods += ", DELETE"
+            if self.config.get("writable"):
+                methods += ", MOVE"
+        return methods
 
     def do_OPTIONS(self) -> None:
         self.send_response(HTTPStatus.OK)
@@ -393,6 +406,43 @@ class WebDavHandler(BaseHTTPRequestHandler):
             self.send_plain(HTTPStatus.METHOD_NOT_ALLOWED, "This is a folder; use PROPFIND.",
                             {"Allow": self.allowed_methods()})
             return
+        thumbnail = self.headers.get("X-MVP-Thumbnail") if not head_only else None
+        if thumbnail is not None:
+            if not FFMPEG_PATH:
+                self.send_plain(HTTPStatus.NOT_IMPLEMENTED, "Thumbnails are unavailable on this server.")
+                return
+            try:
+                max_dim = max(32, min(1024, int(thumbnail.strip())))
+            except ValueError:
+                self.send_plain(HTTPStatus.BAD_REQUEST, "Invalid thumbnail size.")
+                return
+            try:
+                stat = path.stat()
+                produced = subprocess.run(
+                    [FFMPEG_PATH, "-v", "error", "-nostdin", "-threads", "1", "-i", str(path),
+                     "-map", "0:v:0", "-frames:v", "1",
+                     "-vf", f"scale={max_dim}:{max_dim}:force_original_aspect_ratio=decrease",
+                     "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=12, check=False)
+            except (OSError, subprocess.SubprocessError):
+                self.send_plain(HTTPStatus.NOT_FOUND, "No thumbnail for this file.")
+                return
+            image = produced.stdout
+            if produced.returncode != 0 or not image.startswith(b"\xff\xd8"):
+                self.send_plain(HTTPStatus.NOT_FOUND, "No thumbnail for this file.")
+                return
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(image)))
+            self.send_header("ETag", file_version(stat))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "private, max-age=60")
+            self.end_headers()
+            try:
+                self.wfile.write(image)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            return
         try:
             handle = path.open("rb")
             stat = os.fstat(handle.fileno())
@@ -401,25 +451,59 @@ class WebDavHandler(BaseHTTPRequestHandler):
             return
         with handle:
             content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-            self.send_response(HTTPStatus.OK)
+            start, end = 0, stat.st_size - 1
+            ranged = False
+            range_header = self.headers.get("Range") if not head_only else None
+            if range_header and (not self.headers.get("If-Range") or
+                                 self.headers.get("If-Range") == file_version(stat)):
+                try:
+                    unit, value = range_header.split("=", 1)
+                    first, last = value.split("-", 1)
+                    if unit != "bytes" or "," in value or not stat.st_size:
+                        raise ValueError()
+                    if first:
+                        if not first.isascii() or not first.isdecimal():
+                            raise ValueError()
+                        start = int(first)
+                        if last:
+                            if not last.isascii() or not last.isdecimal():
+                                raise ValueError()
+                            end = min(int(last), end)
+                    else:
+                        if not last.isascii() or not last.isdecimal() or int(last) == 0:
+                            raise ValueError()
+                        start = max(0, stat.st_size - int(last))
+                    if start >= stat.st_size or end < start:
+                        raise ValueError()
+                    ranged = True
+                except ValueError:
+                    self.send_plain(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE,
+                                    "Invalid byte range.", {"Content-Range": f"bytes */{stat.st_size}"})
+                    return
+            self.send_response(HTTPStatus.PARTIAL_CONTENT if ranged else HTTPStatus.OK)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Disposition", "attachment")
             self.send_header("Content-Security-Policy", "sandbox; default-src 'none'")
-            self.send_header("Content-Length", str(stat.st_size))
+            self.send_header("Content-Length", str(end - start + 1))
+            if ranged:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{stat.st_size}")
             self.send_header("ETag", file_version(stat))
             self.send_header("Last-Modified", formatdate(stat.st_mtime, usegmt=True))
-            self.send_header("Accept-Ranges", "none")
+            self.send_header("Accept-Ranges", "bytes")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             if head_only:
                 return
             try:
-                while True:
-                    chunk = handle.read(CHUNK)
+                handle.seek(start)
+                remaining = end - start + 1
+                while remaining:
+                    chunk = handle.read(min(CHUNK, remaining))
                     if not chunk:
                         break
                     self.wfile.write(chunk)
+                    remaining -= len(chunk)
             except (BrokenPipeError, ConnectionResetError):
                 return
 
@@ -593,7 +677,64 @@ class WebDavHandler(BaseHTTPRequestHandler):
         self.create_resource(True)
 
     def do_MOVE(self) -> None:
-        self.not_allowed()
+        self.close_connection = True
+        if not (self.config.get("admin") and self.config.get("writable")):
+            self.not_allowed()
+            return
+        if not self.authorized():
+            return
+        if self.user != self.config["admin"]:
+            self.send_plain(403, "Administrator access required.")
+            return
+        destination = self.headers.get("Destination")
+        if not destination:
+            self.send_plain(400, "Moving requires a Destination header.")
+            return
+        source_target = self.target()
+        if source_target is None:
+            return
+        source, _ = source_target
+        if source == self.config["root"]:
+            self.send_plain(403, "Cannot move the share root.")
+            return
+        try:
+            destination_target = safe_resolve(self.config["root"], urlsplit(destination).path)
+        except (ValueError, UnicodeDecodeError):
+            destination_target = None
+        if destination_target is None:
+            self.send_plain(403, "Invalid destination.")
+            return
+        target, _ = destination_target
+        if target == self.config["root"] or target == source:
+            self.send_plain(412, "Destination already exists.")
+            return
+        if target.exists() and (self.headers.get("Overwrite") or "").upper() != "T":
+            self.send_plain(412, "Destination already exists.")
+            return
+        if not target.parent.is_dir():
+            self.send_plain(409, "Parent folder does not exist.")
+            return
+        if source.is_dir():
+            try:
+                target.resolve().relative_to(source.resolve())
+                self.send_plain(403, "Cannot move a folder into itself.")
+                return
+            except (OSError, ValueError):
+                pass
+        try:
+            with self.server.quota_lock:
+                if self.server.active_uploads:
+                    raise ValueError("An upload is in progress.")
+                shutil.move(str(source), str(target))
+        except (OSError, ValueError):
+            self.send_plain(409, "Cannot move this path. Refresh and retry after uploads finish.")
+            return
+        extra = {}
+        try:
+            extra["ETag"] = file_version(target.stat())
+        except OSError:
+            pass
+        self.send_plain(201, "Moved.", extra)
 
     def do_COPY(self) -> None:
         self.not_allowed()

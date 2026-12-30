@@ -4,6 +4,7 @@
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkProxy>
+#include <QSslError>
 #include <QSslSocket>
 #include <QNetworkRequest>
 #include <QRegularExpression>
@@ -63,6 +64,8 @@ RemoteStreamSource::RemoteStreamSource(QUrl url, Limits limits, QObject* parent)
     : QObject(parent), url_(std::move(url)), limits_(std::move(limits)) {
     limits_.buffer_bytes = std::clamp<qint64>(limits_.buffer_bytes, 256 * 1024, 128LL << 20);
     limits_.stall_timeout_ms = std::max(1000, limits_.stall_timeout_ms);
+    limits_.max_retries = std::clamp(limits_.max_retries, 0, 10);
+    origin_ = url_;
 }
 RemoteStreamSource::~RemoteStreamSource() {
     cancel();
@@ -75,7 +78,8 @@ bool RemoteStreamSource::host_allowed(const QUrl& url) const {
         return !limits_.require_https && url.scheme() == "http" && loopback(host)
             && (limits_.allowed_hosts.isEmpty() || limits_.allowed_hosts.contains(host));
     }
-    if (url.port(443) != 443 || host.isEmpty()) return false;
+    if (host.isEmpty()) return false;
+    if (!limits_.allow_custom_port && url.port(443) != 443) return false;
     for (const auto& allowed : limits_.allowed_hosts) {
         const auto entry = allowed.toLower();
         if (host == entry) return true;
@@ -86,10 +90,19 @@ bool RemoteStreamSource::host_allowed(const QUrl& url) const {
     }
     return false;
 }
+bool RemoteStreamSource::same_origin(const QUrl& url) const {
+    return url.scheme() == origin_.scheme() && url.host().compare(origin_.host(), Qt::CaseInsensitive) == 0
+        && url.port(url.scheme() == "https" ? 443 : 80)
+            == origin_.port(origin_.scheme() == "https" ? 443 : 80);
+}
 void RemoteStreamSource::start() {
     { std::lock_guard lock(mutex_); if (started_ || cancelled_) return; started_ = true; }
     network_ = new QNetworkAccessManager(this);
     configureNetworkProxy(network_);
+    connect(network_, &QNetworkAccessManager::sslErrors, this,
+        [this](QNetworkReply* reply, const QList<QSslError>&) {
+            if (limits_.allow_self_signed && reply != nullptr) reply->ignoreSslErrors();
+        });
     timer_ = new QTimer(this);
     timer_->setInterval(10);
     connect(timer_, &QTimer::timeout, this, [this] { pump(); });
@@ -108,8 +121,17 @@ void RemoteStreamSource::set_failure_callback(Failure cb) { failure_ = std::move
 bool RemoteStreamSource::transport_active() const { return reply_ != nullptr || native_ != nullptr; }
 void RemoteStreamSource::pump() {
     bool stopped = false;
-    { std::lock_guard lock(mutex_); stopped = cancelled_ || failed_; }
+    bool waitingRetry = false;
+    {
+        std::lock_guard lock(mutex_);
+        stopped = cancelled_ || failed_;
+        if (retrying_) {
+            waitingRetry = QDateTime::currentMSecsSinceEpoch() < retry_at_ms_;
+            if (!waitingRetry) retrying_ = false;
+        }
+    }
     if (stopped) { abort_request_now(); if (timer_) timer_->stop(); return; }
+    if (waitingRetry) return;
     if (!host_allowed(url_)) { fail("The provider stream URL/redirect is outside its approved HTTPS hosts."); return; }
     // Demand has priority over the import frontier. Once the playhead has bytes,
     // fill the missing import prefix. Never pass a seek gap to an append-only sink.
@@ -187,7 +209,9 @@ void RemoteStreamSource::open_request(std::int64_t offset) {
         const auto state = std::make_shared<NativeRequest>(); native_ = state;
         const auto url = url_;
         const auto validator = validator_;
-        std::thread([state, url, offset, proxy, configuredProxy, validator] {
+        const auto authorization = limits_.authorization;
+        const bool allowSelfSigned = limits_.allow_self_signed;
+        std::thread([state, url, offset, proxy, configuredProxy, validator, authorization, allowSelfSigned] {
             struct Handle { HINTERNET h = nullptr; ~Handle() { if (h) WinHttpCloseHandle(h); } };
             auto finish = [&](QString error) {
                 std::lock_guard lock(state->mutex); state->error = std::move(error); state->done = true;
@@ -217,10 +241,17 @@ void RemoteStreamSource::open_request(std::int64_t offset) {
             if (configuredProxy && !proxy.user().isEmpty())
                 WinHttpSetCredentials(request.h, WINHTTP_AUTH_TARGET_PROXY, WINHTTP_AUTH_SCHEME_BASIC,
                     reinterpret_cast<LPCWSTR>(proxy.user().utf16()), reinterpret_cast<LPCWSTR>(proxy.password().utf16()), nullptr);
+            if (allowSelfSigned && url.scheme() == "https") {
+                DWORD security = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID
+                    | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
+                WinHttpSetOption(request.h, WINHTTP_OPTION_SECURITY_FLAGS, &security, sizeof(security));
+            }
             DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
             WinHttpSetOption(request.h, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy));
             auto headers = QStringLiteral("Range: bytes=%1-\r\nAccept-Encoding: identity\r\n").arg(offset);
             if (!validator.isEmpty()) headers += "If-Range: " + QString::fromLatin1(validator) + "\r\n";
+            if (!authorization.isEmpty())
+                headers += QStringLiteral("Authorization: ") + QString::fromLatin1(authorization) + QStringLiteral("\r\n");
             if (!WinHttpSendRequest(request.h, reinterpret_cast<LPCWSTR>(headers.utf16()), headers.size(),
                 WINHTTP_NO_REQUEST_DATA, 0, 0, 0) || !WinHttpReceiveResponse(request.h, nullptr)) {
                 finish(QStringLiteral("Windows HTTPS transport failed (%1).").arg(GetLastError())); return;
@@ -271,6 +302,7 @@ void RemoteStreamSource::open_request(std::int64_t offset) {
     request.setAttribute(QNetworkRequest::CacheSaveControlAttribute, false);
     request.setRawHeader("Range", "bytes=" + QByteArray::number(static_cast<qint64>(offset)) + "-");
     if (!validator_.isEmpty()) request.setRawHeader("If-Range", validator_);
+    if (!limits_.authorization.isEmpty()) request.setRawHeader("Authorization", limits_.authorization);
     request.setRawHeader("Accept-Encoding", "identity");
     request.setRawHeader("User-Agent", "MegaVaultProtect/2 (music-provider)");
     reply_ = network_->get(request); reply_->setReadBufferSize(2 * kBlock);
@@ -282,10 +314,14 @@ bool RemoteStreamSource::accept_headers(int status, const QByteArray& range, con
     const QString& type, const QUrl& location, const QByteArray& validator) {
     if (status >= 300 && status < 400) {
         const auto next = url_.resolved(location);
-        if (location.isEmpty() || ++redirects_ > 5 || !host_allowed(next)) {
+        if (location.isEmpty() || ++redirects_ > 5 || !host_allowed(next)
+            || (!limits_.authorization.isEmpty() && !same_origin(next))) {
             fail("The provider redirect is not approved."); return false;
         }
         abort_request_now(); url_ = next; return false;
+    }
+    if (status == 408 || status == 429 || status >= 500) {
+        schedule_retry(QStringLiteral("The provider stream failed (HTTP %1).").arg(status)); return false;
     }
     if (status != 200 && status != 206) { fail(QStringLiteral("The provider stream failed (HTTP %1).").arg(status)); return false; }
     bool lengthOk = false; const auto size = length.toLongLong(&lengthOk);
@@ -304,17 +340,28 @@ bool RemoteStreamSource::accept_headers(int status, const QByteArray& range, con
         }
     } else if (lengthOk && size >= 0) total = size;
     bool invalid = false;
+    bool versionChanged = false;
     {
         std::lock_guard lock(mutex_);
+        const bool expectedValidatorMismatch = !limits_.expected_validator.isEmpty()
+            && validator != limits_.expected_validator;
+        const bool expectedSizeMismatch = limits_.expected_size >= 0
+            && ((total >= 0 && total != limits_.expected_size)
+                || (status == 200 && lengthOk && size != limits_.expected_size));
+        versionChanged = expectedValidatorMismatch || expectedSizeMismatch;
         invalid = (!validator_.isEmpty() && validator != validator_)
             || (total_ >= 0 && total >= 0 && total != total_) || (limits_.max_bytes > 0 && total > limits_.max_bytes);
-        if (!invalid) {
+        if (!invalid && !versionChanged) {
             if (total >= 0) total_ = total;
             if (validator_.isEmpty()) validator_ = validator;
             stream_offset_ = start; response_end_ = status == 206 ? end + 1 : total;
             range_ignored_ = range_ignored_ || status == 200;
             content_type_ = type; final_url_ = url_; headers_done_ = true;
         }
+    }
+    if (versionChanged) {
+        fail(QStringLiteral("This file changed on the server while it was open. Reopen it to see the new version."));
+        return false;
     }
     if (invalid || total == 0 || (limits_.require_flac && total >= 0 && total < 42)) { fail("The provider returned an empty stream, changed its length or exceeded the size limit."); return false; }
     last_activity_ms_ = QDateTime::currentMSecsSinceEpoch();
@@ -392,16 +439,48 @@ void RemoteStreamSource::on_finished(QNetworkReply* reply) {
 }
 void RemoteStreamSource::finish_response(const QString& error) {
     bool shortBody = false;
+    bool shouldRetry = false;
     {
         std::lock_guard lock(mutex_);
         shortBody = response_end_ >= 0 && stream_offset_ != response_end_;
         if (error.isEmpty() && !shortBody) {
             if (total_ < 0 && response_end_ < 0) eof_offset_ = stream_offset_;
             complete_ = total_ < 0 ? eof_offset_ >= 0 : stream_offset_ == total_;
+            failures_ = 0; retrying_ = false;
+            request_offset_ = -1; wake_.notify_all();
+            return;
         }
-        request_offset_ = -1; wake_.notify_all();
+        shouldRetry = !cancelled_ && !failed_ && failures_ < limits_.max_retries;
+        request_offset_ = -1;
     }
-    if (!error.isEmpty() || shortBody) fail(error.isEmpty() ? "The provider stream ended before its declared length." : error);
+    if (shouldRetry) {
+        schedule_retry(error.isEmpty() ? QStringLiteral("The network stream ended early.") : error);
+        return;
+    }
+    fail(error.isEmpty() ? "The provider stream ended before its declared length." : error);
+}
+void RemoteStreamSource::schedule_retry(const QString& message) {
+    {
+        std::lock_guard lock(mutex_);
+        if (cancelled_ || failed_) return;
+        if (failures_ >= limits_.max_retries) {
+            failed_ = true; complete_ = false; retrying_ = false;
+            error_ = message.isEmpty() ? QStringLiteral("The network stream failed.") : message;
+            wake_.notify_all();
+        } else {
+            retrying_ = true;
+            retry_at_ms_ = QDateTime::currentMSecsSinceEpoch()
+                + std::min<qint64>(4000, 250LL << std::min(failures_, 4));
+            ++failures_;
+            wake_.notify_all();
+        }
+    }
+    abort_request_now();
+    if (failed()) {
+        QString error;
+        { std::lock_guard lock(mutex_); error = error_; }
+        if (failure_) failure_(error);
+    }
 }
 void RemoteStreamSource::abort_request_now() {
     if (native_) {
@@ -422,7 +501,7 @@ void RemoteStreamSource::fail(const QString& message) {
 }
 void RemoteStreamSource::cancel() {
     {
-        std::lock_guard lock(mutex_); cancelled_ = true;
+        std::lock_guard lock(mutex_); cancelled_ = true; retrying_ = false;
         for (auto& chunk : chunks_) erase(chunk.data);
         chunks_.clear(); buffered_total_ = 0; erase(flac_header_); wake_.notify_all();
     }
@@ -463,8 +542,8 @@ int RemoteStreamSource::read(unsigned char* buffer, int size) {
         const auto end = total_ >= 0 ? total_ : eof_offset_;
         if (end >= 0 && position_ >= end) { reader_waiting_ = false; return 0; }
         reader_waiting_ = true;
-        if (received != received_) { received = received_; last = std::chrono::steady_clock::now(); }
-        if (std::chrono::steady_clock::now() - last > std::chrono::milliseconds(limits_.stall_timeout_ms)) {
+        if (received != received_ || retrying_) { received = received_; last = std::chrono::steady_clock::now(); }
+        if (!retrying_ && std::chrono::steady_clock::now() - last > std::chrono::milliseconds(limits_.stall_timeout_ms)) {
             // Owner reports the failure/callback on the next pump, never call
             // QObject/network methods from the decoder thread.
             lock.unlock();
@@ -503,6 +582,31 @@ bool RemoteStreamSource::honours_ranges() const { std::lock_guard lock(mutex_); 
 bool RemoteStreamSource::failed() const { std::lock_guard lock(mutex_); return failed_; }
 bool RemoteStreamSource::complete() const { std::lock_guard lock(mutex_); return complete_; }
 QString RemoteStreamSource::errorString() const { std::lock_guard lock(mutex_); return error_; }
+bool RemoteStreamSource::retrying() const { std::lock_guard lock(mutex_); return retrying_; }
+bool RemoteStreamSource::buffering() const {
+    std::lock_guard lock(mutex_);
+    if (cancelled_ || failed_ || complete_ || retrying_) return false;
+    const auto end = total_ >= 0 ? total_ : eof_offset_;
+    if (end >= 0 && position_ >= end) return false;
+    return !covers_locked(position_);
+}
+std::int64_t RemoteStreamSource::buffered_until() const {
+    std::lock_guard lock(mutex_);
+    auto cursor = position_;
+    for (;;) {
+        bool advanced = false;
+        for (const auto& chunk : chunks_) {
+            if (cursor >= chunk.offset && cursor < chunk.end()) {
+                cursor = chunk.end();
+                advanced = true;
+                break;
+            }
+        }
+        if (!advanced) break;
+    }
+    return cursor;
+}
+QByteArray RemoteStreamSource::validator() const { std::lock_guard lock(mutex_); return validator_; }
 qint64 RemoteStreamSource::received_bytes() const { std::lock_guard lock(mutex_); return received_; }
 qint64 RemoteStreamSource::buffered_bytes() const { std::lock_guard lock(mutex_); return buffered_total_; }
 qint64 RemoteStreamSource::bytes_served() const { std::lock_guard lock(mutex_); return served_; }

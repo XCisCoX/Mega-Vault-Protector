@@ -48,6 +48,23 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(self.request("MKCOL", "/folder/")[0], 412)
         self.assertFalse(list(self.root.rglob(".mvp-part-*")))
 
+    def test_partial_reads(self):
+        (self.root / "video").write_bytes(b"0123456789")
+        auth = "Basic " + base64.b64encode(b"test:demo").decode()
+        def get(range_value, extra=None):
+            client = http.client.HTTPConnection(*self.server.server_address, timeout=5)
+            try:
+                client.request("GET", "/video", headers={"Authorization": auth, "Range": range_value, **(extra or {})})
+                response = client.getresponse()
+                return response.status, response.getheader("Content-Range"), response.read()
+            finally:
+                client.close()
+        self.assertEqual(get("bytes=2-5"), (206, "bytes 2-5/10", b"2345"))
+        self.assertEqual(get("bytes=-3"), (206, "bytes 7-9/10", b"789"))
+        self.assertEqual(get("bytes=8-"), (206, "bytes 8-9/10", b"89"))
+        self.assertEqual(get("bytes=10-")[0], 416)
+        self.assertEqual(get("bytes=1-2", {"If-Range": '"old"'})[2], b"0123456789")
+
     def test_quota_across_folders(self):
         self.server.config["quota_bytes"] = 5
         self.assertEqual(self.request("MKCOL", "/sub/")[0], 201)

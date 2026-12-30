@@ -1,7 +1,11 @@
 #include "videovault/app/network_directories.hpp"
 
+#include "videovault/app/byte_source.hpp"
 #include "videovault/app/icons.hpp"
+#include "videovault/app/media_decoder.hpp"
+#include "videovault/app/pdf_window.hpp"
 #include "videovault/app/proxy_settings.hpp"
+#include "videovault/app/remote_stream_source.hpp"
 
 
 #include "videovault/core/vault.hpp"
@@ -42,6 +46,7 @@
 #include <QPalette>
 #include <QPointer>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QStyle>
@@ -52,6 +57,11 @@
 #include <QVBoxLayout>
 #include <QXmlStreamReader>
 #include <QtConcurrent/QtConcurrentRun>
+#include <chrono>
+#include <cstdio>
+#include <limits>
+#include <mutex>
+#include <thread>
 
 #ifndef Q_OS_WIN
 #include <QEventLoop>
@@ -75,6 +85,15 @@
 #endif
 
 namespace videovault::app {
+
+bool TransferControl::waitIfPaused() const {
+    for (;;) {
+        if (canceled()) return false;
+        if (!paused || !paused->load()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    }
+}
+
 namespace {
 
 constexpr auto kLocationsKey = "network/locations";
@@ -327,6 +346,7 @@ RemoteListing parseDavMultistatus(const QUrl& requestUrl, const QUrl& baseUrl, c
     QString displayName;
     QString lengthText;
     QString modifiedText;
+    QString versionText;
     while (!xml.atEnd()) {
         xml.readNext();
         if (xml.isStartElement()) {
@@ -339,6 +359,7 @@ RemoteListing parseDavMultistatus(const QUrl& requestUrl, const QUrl& baseUrl, c
                 displayName.clear();
                 lengthText.clear();
                 modifiedText.clear();
+                versionText.clear();
             } else if (inResponse) {
                 if (name == QStringLiteral("collection")) {
                     isDirectory = true;
@@ -348,6 +369,10 @@ RemoteListing parseDavMultistatus(const QUrl& requestUrl, const QUrl& baseUrl, c
                     displayName = xml.readElementText();
                 } else if (name == "manage" && xml.namespaceUri() == QStringLiteral("urn:mega-vault")) {
                     listing.canManage = xml.readElementText() == "trash-v1";
+                } else if (name == "thumbs" && xml.namespaceUri() == QStringLiteral("urn:mega-vault")) {
+                    if (!xml.readElementText().trimmed().isEmpty()) listing.thumbnails = true;
+                } else if (name == QStringLiteral("getetag")) {
+                    versionText = xml.readElementText().trimmed();
                 } else if (name == "quota-used-bytes" || name == "quota-available-bytes") {
                     bool ok = false;
                     const auto value = xml.readElementText().toLongLong(&ok);
@@ -382,6 +407,7 @@ RemoteListing parseDavMultistatus(const QUrl& requestUrl, const QUrl& baseUrl, c
             const qlonglong size = lengthText.trimmed().toLongLong(&sizeOk);
             entry.size = sizeOk ? size : 0;
             entry.modified = parseDavDate(modifiedText);
+            if (!versionText.isEmpty()) entry.version = versionText.toLatin1();
             listing.entries.append(entry);
         }
     }
@@ -434,8 +460,14 @@ QByteArray responseVersion(HINTERNET request) {
 }
 
 DWORD readWinHttpResponse(HINTERNET request, QByteArray* body, QIODevice* file, const qint64 limit,
-                          QString* error) {
+                          QString* error, const TransferControl* control = nullptr,
+                          const std::function<void(qint64)>& onBytes = {}) {
+    qint64 total = 0;
     for (;;) {
+        if (control != nullptr && !control->waitIfPaused()) {
+            if (error) *error = QStringLiteral("Canceled.");
+            return ERROR_CANCELLED;
+        }
         DWORD available = 0;
         if (!WinHttpQueryDataAvailable(request, &available)) {
             if (error) *error = winHttpErrorText(GetLastError());
@@ -461,6 +493,8 @@ DWORD readWinHttpResponse(HINTERNET request, QByteArray* body, QIODevice* file, 
             }
             body->append(chunk);
         }
+        total += chunk.size();
+        if (onBytes) onBytes(total);
     }
 }
 
@@ -535,8 +569,9 @@ RemoteListing qtDavList(const NetworkLocation& location, const QString& path, co
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     static const QByteArray body =
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
-        "<d:propfind xmlns:d=\"DAV:\"><d:prop><d:displayname/><d:resourcetype/>"
-        "<d:getcontentlength/><d:getlastmodified/><d:quota-used-bytes/><d:quota-available-bytes/></d:prop></d:propfind>";
+        "<d:propfind xmlns:d=\"DAV:\" xmlns:m=\"urn:mega-vault\"><d:prop><d:displayname/><d:resourcetype/>"
+        "<d:getcontentlength/><d:getlastmodified/><d:getetag/><d:quota-used-bytes/><d:quota-available-bytes/>"
+        "<m:thumbs/></d:prop></d:propfind>";
     auto* reply = manager.sendCustomRequest(request, QByteArrayLiteral("PROPFIND"), body);
     QEventLoop loop;
     QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
@@ -567,7 +602,9 @@ RemoteListing qtDavList(const NetworkLocation& location, const QString& path, co
 
 RemoteTransfer qtDavDownload(const NetworkLocation& location, const QString& remotePath,
                              const QString& password, const QString& destination,
-                              QIODevice* sink = nullptr, QByteArray* version = nullptr) {
+                              QIODevice* sink = nullptr, QByteArray* version = nullptr,
+                              const TransferControl* control = nullptr,
+                              const std::function<void(qint64, qint64)>& progress = {}) {
     RemoteTransfer result;
     const QUrl url = webDavUrl(location.address, remotePath, false);
     if (!url.isValid()) {
@@ -589,17 +626,27 @@ RemoteTransfer qtDavDownload(const NetworkLocation& location, const QString& rem
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     auto* reply = manager.get(request);
     bool writeFailed = false;
+    bool canceled = false;
+    qint64 written = 0;
     QEventLoop loop;
     QObject::connect(&manager, &QNetworkAccessManager::sslErrors, &loop,
         [reply, allow = location.allowSelfSigned](QNetworkReply*, const QList<QSslError>&) {
             if (allow) reply->ignoreSslErrors();
         });
     QObject::connect(reply, &QNetworkReply::readyRead, &loop, [&] {
+        if (control != nullptr && !control->waitIfPaused()) {
+            canceled = true;
+            reply->abort();
+            return;
+        }
         const QByteArray chunk = reply->readAll();
         if ((sink ? sink : &file)->write(chunk) != chunk.size()) {
             writeFailed = true;
             reply->abort();
+            return;
         }
+        written += chunk.size();
+        if (progress) progress(written, reply->header(QNetworkRequest::ContentLengthHeader).toLongLong());
     });
     QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
     loop.exec();
@@ -611,6 +658,11 @@ RemoteTransfer qtDavDownload(const NetworkLocation& location, const QString& rem
     if (version) *version = reply->rawHeader("ETag");
     reply->deleteLater();
     file.close();
+    if (canceled) {
+        if (!sink) QFile::remove(destination);
+        result.error = QStringLiteral("Canceled.");
+        return result;
+    }
     if (writeFailed) {
         if (!sink) QFile::remove(destination);
         result.error = QStringLiteral("Could not write the downloaded file.");
@@ -652,8 +704,9 @@ RemoteListing winDavList(const NetworkLocation& location, const QString& path, c
     const std::wstring wideHeaders = headers.toStdWString();
     static const QByteArray body =
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
-        "<d:propfind xmlns:d=\"DAV:\"><d:prop><d:displayname/><d:resourcetype/>"
-        "<d:getcontentlength/><d:getlastmodified/><d:quota-used-bytes/><d:quota-available-bytes/></d:prop></d:propfind>";
+        "<d:propfind xmlns:d=\"DAV:\" xmlns:m=\"urn:mega-vault\"><d:prop><d:displayname/><d:resourcetype/>"
+        "<d:getcontentlength/><d:getlastmodified/><d:getetag/><d:quota-used-bytes/><d:quota-available-bytes/>"
+        "<m:thumbs/></d:prop></d:propfind>";
     const wchar_t* headerPtr = wideHeaders.empty() ? nullptr : wideHeaders.c_str();
     const DWORD headerLength = wideHeaders.empty() ? 0 : static_cast<DWORD>(-1L);
     if (!WinHttpSendRequest(request.value, headerPtr, headerLength,
@@ -691,7 +744,9 @@ RemoteListing winDavList(const NetworkLocation& location, const QString& path, c
 
 RemoteTransfer winDavDownload(const NetworkLocation& location, const QString& remotePath,
                               const QString& password, const QString& destination,
-                              QIODevice* sink = nullptr, QByteArray* version = nullptr) {
+                              QIODevice* sink = nullptr, QByteArray* version = nullptr,
+                              const TransferControl* control = nullptr,
+                              const std::function<void(qint64, qint64)>& progress = {}) {
     RemoteTransfer result;
     const QUrl url = webDavUrl(location.address, remotePath, false);
     WinHttpHandle session, connection, request;
@@ -736,7 +791,19 @@ RemoteTransfer winDavDownload(const NetworkLocation& location, const QString& re
         return result;
     }
     if (version) *version = responseVersion(request.value);
-    DWORD readError = readWinHttpResponse(request.value, nullptr, sink ? sink : &file, 0, &error);
+    qint64 expectedTotal = -1;
+    {
+        wchar_t lengthBuffer[64]{};
+        DWORD lengthSize = sizeof(lengthBuffer);
+        if (WinHttpQueryHeaders(request.value, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX,
+                lengthBuffer, &lengthSize, WINHTTP_NO_HEADER_INDEX)) {
+            bool ok = false;
+            const auto parsed = QString::fromWCharArray(lengthBuffer).toLongLong(&ok);
+            if (ok) expectedTotal = parsed;
+        }
+    }
+    DWORD readError = readWinHttpResponse(request.value, nullptr, sink ? sink : &file, 0, &error,
+        control, [&](qint64 done) { if (progress) progress(done, expectedTotal); });
     file.close();
     if (readError != 0) {
         if (!sink) QFile::remove(destination);
@@ -747,6 +814,311 @@ RemoteTransfer winDavDownload(const NetworkLocation& location, const QString& re
     return result;
 }
 #endif
+
+struct RangeRead {
+    bool ok{false};
+    bool authRequired{false};
+    bool ranged{false};
+    int status{0};
+    QByteArray body;
+    QByteArray validator;
+    QByteArray contentType;
+    qint64 total{-1};
+    QString error;
+};
+
+QString rangeHeaderValue(const qint64 offset, const qint64 length) {
+    const auto start = std::max<qint64>(0, offset);
+    if (length == 0) return QStringLiteral("bytes=%1-%1").arg(start);
+    if (length < 0) return QStringLiteral("bytes=%1-").arg(start);
+    return QStringLiteral("bytes=%1-%2").arg(start).arg(start + length - 1);
+}
+
+qint64 contentRangeTotal(const QByteArray& header, qint64* first = nullptr, qint64* last = nullptr) {
+    const QString text = QString::fromLatin1(header).trimmed();
+    if (!text.startsWith(QStringLiteral("bytes "), Qt::CaseInsensitive)) return -1;
+    const QString span = text.mid(6).trimmed();
+    const int slash = span.indexOf('/');
+    if (slash < 0) return -1;
+    const QString range = span.left(slash).trimmed();
+    const QString totalText = span.mid(slash + 1).trimmed();
+    if (range != QStringLiteral("*")) {
+        const QStringList bounds = range.split('-');
+        if (bounds.size() == 2) {
+            if (first) *first = bounds.at(0).toLongLong();
+            if (last) *last = bounds.at(1).toLongLong();
+        }
+    }
+    bool ok = false;
+    const qint64 total = totalText == QStringLiteral("*") ? -1 : totalText.toLongLong(&ok);
+    return ok ? total : -1;
+}
+
+#ifdef Q_OS_WIN
+QByteArray winHttpHeaderText(HINTERNET request, DWORD field) {
+    DWORD size = 0;
+    WinHttpQueryHeaders(request, field, WINHTTP_HEADER_NAME_BY_INDEX, nullptr, &size, WINHTTP_NO_HEADER_INDEX);
+    if (!size) return {};
+    std::wstring text(size / sizeof(wchar_t) + 1, L'\0');
+    if (!WinHttpQueryHeaders(request, field, WINHTTP_HEADER_NAME_BY_INDEX, text.data(), &size, WINHTTP_NO_HEADER_INDEX)) return {};
+    return QString::fromWCharArray(text.c_str()).toLatin1().trimmed();
+}
+
+RangeRead winRangeRead(const NetworkLocation& location, const QString& password,
+                       const QString& remotePath, const qint64 offset, const qint64 length,
+                       const int thumbnailMax = 0, const QByteArray& expectedValidator = {}) {
+    RangeRead result;
+    const QUrl url = webDavUrl(location.address, remotePath, false);
+    WinHttpHandle session, connection, request;
+    QString error;
+    if (!winHttpOpenRequest(url, QStringLiteral("GET"), location.username, password,
+            location.allowSelfSigned, &session, &connection, &request, &error)) {
+        result.error = error;
+        return result;
+    }
+    QByteArray headers;
+    const QByteArray auth = basicAuthHeader(location.username, password);
+    if (!auth.isEmpty()) headers += "Authorization: " + auth + "\r\n";
+    headers += "Range: " + rangeHeaderValue(offset, length).toLatin1() + "\r\n";
+    headers += "Accept-Encoding: identity\r\n";
+    if (!expectedValidator.isEmpty()) headers += "If-Range: " + expectedValidator + "\r\n";
+    if (thumbnailMax > 0) headers += "X-MVP-Thumbnail: " + QByteArray::number(thumbnailMax) + "\r\n";
+    const std::wstring wide = QString::fromLatin1(headers).toStdWString();
+    if (!WinHttpSendRequest(request.value, wide.c_str(), -1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0)
+        || !WinHttpReceiveResponse(request.value, nullptr)) {
+        result.error = winHttpErrorText(GetLastError());
+        return result;
+    }
+    DWORD status = 0, size = sizeof(status);
+    if (!WinHttpQueryHeaders(request.value, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX)) {
+        result.error = winHttpErrorText(GetLastError());
+        return result;
+    }
+    result.status = static_cast<int>(status);
+    result.validator = responseVersion(request.value);
+    result.contentType = winHttpHeaderText(request.value, WINHTTP_QUERY_CONTENT_TYPE);
+    const QByteArray contentRange = winHttpHeaderText(request.value, WINHTTP_QUERY_CONTENT_RANGE);
+    result.total = contentRangeTotal(contentRange);
+    if (status == 401 || status == 403) {
+        result.authRequired = true;
+        result.error = winHttpStatusText(status, nullptr);
+        return result;
+    }
+    if (status == 416) {
+        if (result.total == 0) {
+            result.ok = true;
+            result.ranged = true;
+            return result;
+        }
+        result.error = QStringLiteral("That byte range is not available.");
+        return result;
+    }
+    if (status != 200 && status != 206) {
+        result.error = winHttpStatusText(status, nullptr);
+        return result;
+    }
+    if (!expectedValidator.isEmpty() && !result.validator.isEmpty()
+        && result.validator != expectedValidator) {
+        result.error = QStringLiteral("This file changed on the server. Refresh the folder and try again.");
+        return result;
+    }
+    result.ranged = status == 206;
+    const QByteArray lengthText = winHttpHeaderText(request.value, WINHTTP_QUERY_CONTENT_LENGTH);
+    bool lengthOk = false;
+    const qint64 contentLength = lengthText.toLongLong(&lengthOk);
+    if (result.total < 0 && status == 200 && lengthOk) result.total = contentLength;
+    qint64 skip = (status == 200 && offset > 0) ? offset : 0;
+    qint64 want = length > 0 ? length : (length == 0 ? 1 : -1);
+    if (length < 0) {
+        // Unbounded read is only used by callers that cap the response size.
+        want = 64LL * 1024 * 1024;
+    }
+    for (;;) {
+        DWORD available = 0;
+        if (!WinHttpQueryDataAvailable(request.value, &available)) {
+            result.error = winHttpErrorText(GetLastError());
+            return result;
+        }
+        if (available == 0) break;
+        const qint64 needed = (want >= 0 || skip > 0) ? (skip + std::max<qint64>(0, want < 0 ? 0 : want)) : -1;
+        DWORD chunkSize = available;
+        if (needed > 0 && static_cast<qint64>(chunkSize) > needed)
+            chunkSize = static_cast<DWORD>(needed);
+        if (chunkSize == 0) chunkSize = available;
+        QByteArray chunk(static_cast<int>(chunkSize), '\0');
+        DWORD read = 0;
+        if (!WinHttpReadData(request.value, chunk.data(), chunkSize, &read)) {
+            result.error = winHttpErrorText(GetLastError());
+            return result;
+        }
+        chunk.resize(static_cast<int>(read));
+        if (skip > 0) {
+            const qint64 cut = std::min<qint64>(skip, chunk.size());
+            chunk.remove(0, static_cast<int>(cut));
+            skip -= cut;
+        }
+        if (want >= 0) {
+            if (chunk.size() > want) chunk.truncate(static_cast<int>(want));
+            want -= chunk.size();
+        }
+        if (!chunk.isEmpty()) result.body.append(chunk);
+        if (want == 0) break;
+    }
+    result.ok = true;
+    return result;
+}
+#endif
+
+#ifndef Q_OS_WIN
+RangeRead qtRangeRead(const NetworkLocation& location, const QString& password,
+                      const QString& remotePath, qint64 offset, qint64 length,
+                      const int thumbnailMax = 0, const QByteArray& expectedValidator = {}) {
+    RangeRead result;
+    const QUrl url = webDavUrl(location.address, remotePath, false);
+    if (!url.isValid()) {
+        result.error = QStringLiteral("The WebDAV address is not valid.");
+        return result;
+    }
+    QNetworkAccessManager manager;
+    configureNetworkProxy(&manager);
+    QNetworkRequest request(url);
+    request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("MegaVaultProtect/1.0 (network)"));
+    const QByteArray auth = basicAuthHeader(location.username, password);
+    if (!auth.isEmpty()) request.setRawHeader("Authorization", auth);
+    request.setRawHeader("Range", rangeHeaderValue(offset, length).toLatin1());
+    request.setRawHeader("Accept-Encoding", "identity");
+    if (!expectedValidator.isEmpty()) request.setRawHeader("If-Range", expectedValidator);
+    if (thumbnailMax > 0) request.setRawHeader("X-MVP-Thumbnail", QByteArray::number(thumbnailMax));
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+    auto* reply = manager.get(request);
+    reply->setReadBufferSize(256 * 1024);
+    qint64 skip = 0;
+    bool skippedInit = false;
+    qint64 want = length > 0 ? length : (length == 0 ? 1 : 64LL * 1024 * 1024);
+    bool bounded = true;
+    bool readFinished = false;
+    QEventLoop loop;
+    QObject::connect(&manager, &QNetworkAccessManager::sslErrors, &loop,
+        [reply, allow = location.allowSelfSigned](QNetworkReply*, const QList<QSslError>&) {
+            if (allow) reply->ignoreSslErrors();
+        });
+    QObject::connect(reply, &QNetworkReply::readyRead, &loop, [&] {
+        if (readFinished) { reply->readAll(); return; }
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        // A server that ignored Range streams from zero. Only skip the prefix
+        // when it actually sent the whole object; bounded reads stop early.
+        if (!skippedInit) {
+            skippedInit = true;
+            skip = (status == 200 && offset > 0) ? offset : 0;
+        }
+        QByteArray chunk = reply->readAll();
+        if (skip > 0) {
+            const int cut = static_cast<int>(std::min<qint64>(skip, chunk.size()));
+            chunk.remove(0, cut);
+            skip -= cut;
+        }
+        if (bounded && chunk.size() > want) chunk.truncate(static_cast<int>(want));
+        if (!chunk.isEmpty()) result.body.append(chunk);
+        if (bounded) {
+            want -= chunk.size();
+            if (want <= 0) {
+                readFinished = true;
+                result.ranged = status == 206;
+                reply->abort();
+            }
+        }
+    });
+    QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+    loop.exec();
+    result.status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    result.validator = reply->hasRawHeader("ETag") ? reply->rawHeader("ETag") : reply->rawHeader("Last-Modified");
+    result.contentType = reply->rawHeader("Content-Type");
+    const QByteArray contentRange = reply->rawHeader("Content-Range");
+    result.total = contentRangeTotal(contentRange);
+    const bool networkFailed = !readFinished && reply->error() != QNetworkReply::NoError;
+    const QString networkError = reply->errorString();
+    if (result.status == 401 || result.status == 403) {
+        result.authRequired = true;
+        result.error = httpStatusError(result.status, nullptr);
+    } else if (result.status == 416) {
+        if (result.total == 0) {
+            result.ok = true;
+            result.ranged = true;
+        } else {
+            result.error = QStringLiteral("That byte range is not available.");
+        }
+    } else if (result.status != 200 && result.status != 206) {
+        result.error = result.status > 0 ? httpStatusError(result.status, nullptr)
+            : (networkError.isEmpty() ? QStringLiteral("The server could not be reached.") : networkError);
+    } else if (result.status == 0) {
+        result.error = networkError.isEmpty() ? QStringLiteral("The server could not be reached.") : networkError;
+    } else if (networkFailed) {
+        result.error = networkError;
+    } else if (!expectedValidator.isEmpty() && !result.validator.isEmpty()
+               && result.validator != expectedValidator) {
+        result.error = QStringLiteral("This file changed on the server. Refresh the folder and try again.");
+    } else {
+        result.ranged = result.status == 206;
+        if (result.total < 0 && result.status == 200) {
+            bool lengthOk = false;
+            const auto lengthHeader = reply->header(QNetworkRequest::ContentLengthHeader).toLongLong(&lengthOk);
+            if (lengthOk) result.total = lengthHeader;
+        }
+        result.ok = true;
+    }
+    reply->deleteLater();
+    return result;
+}
+#endif
+
+RangeRead readRemoteRange(const NetworkLocation& location, const QString& password,
+                          const QString& remotePath, const qint64 offset, const qint64 length,
+                          const int thumbnailMax = 0, const QByteArray& expectedValidator = {}) {
+    if (location.protocol == QStringLiteral("smb")) {
+        RangeRead result;
+        if (thumbnailMax > 0) {
+            result.error = QStringLiteral("Thumbnail endpoint is unavailable.");
+            return result;
+        }
+        QString base = location.address;
+        while (base.endsWith('\\') || base.endsWith('/')) base.chop(1);
+        QString relative = remotePath;
+        relative.replace('/', '\\');
+        const QString full = relative.isEmpty() ? base : base + QLatin1Char('\\') + relative;
+        QFile file(full);
+        if (!file.open(QIODevice::ReadOnly)) {
+            result.error = QStringLiteral("The shared file could not be opened.");
+            return result;
+        }
+        result.total = file.size();
+        result.validator = QByteArray::number(result.total) + "-"
+            + QByteArray::number(QFileInfo(full).lastModified().toMSecsSinceEpoch());
+        result.ranged = true;
+        if (!expectedValidator.isEmpty() && result.validator != expectedValidator) {
+            result.error = QStringLiteral("This file changed on the server while it was open.");
+            return result;
+        }
+        if (!file.seek(std::max<qint64>(0, offset))) {
+            result.error = QStringLiteral("The shared file could not be read.");
+            return result;
+        }
+        const qint64 want = length > 0 ? length : (length == 0 ? 1 : 64LL * 1024 * 1024);
+        result.body = file.read(want);
+        result.ok = true;
+        return result;
+    }
+    if (location.protocol != QStringLiteral("webdav")) {
+        RangeRead result;
+        result.error = QStringLiteral("Unsupported network protocol.");
+        return result;
+    }
+#ifdef Q_OS_WIN
+    return winRangeRead(location, password, remotePath, offset, length, thumbnailMax, expectedValidator);
+#else
+    return qtRangeRead(location, password, remotePath, offset, length, thumbnailMax, expectedValidator);
+#endif
+}
 
 } // namespace
 
@@ -933,6 +1305,8 @@ RemoteListing listRemoteDirectory(const NetworkLocation& location, const QString
             entry.directory = info.isDir();
             entry.size = entry.directory ? 0 : info.size();
             entry.modified = info.lastModified();
+            entry.version = QByteArray::number(entry.size) + "-"
+                + QByteArray::number(entry.modified.toMSecsSinceEpoch());
             listing.entries.append(entry);
         }
         return listing;
@@ -990,6 +1364,388 @@ RemoteTransfer downloadRemoteFile(const NetworkLocation& location, const QString
     }
     result.error = QStringLiteral("Unsupported network protocol.");
     return result;
+}
+
+QString networkCacheDirectory(const QString& locationId) {
+    QString base = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+    if (base.isEmpty()) base = QDir::tempPath();
+    const QString key = QString::fromLatin1(
+        QCryptographicHash::hash(locationId.toUtf8(), QCryptographicHash::Sha256).toHex().left(32));
+    const QString dir = QDir(base).filePath(QStringLiteral("network/") + key);
+    QDir().mkpath(dir);
+    return dir;
+}
+
+QByteArray fetchRemoteRange(const NetworkLocation& location, const QString& password,
+    const QString& path, qint64 offset, qint64 length, QString* error, bool* authRequired,
+    bool* rangeHonoured) {
+    if (error) error->clear();
+    if (authRequired) *authRequired = false;
+    if (rangeHonoured) *rangeHonoured = false;
+    const RangeRead response = readRemoteRange(location, password, path, offset, length);
+    if (authRequired) *authRequired = response.authRequired;
+    if (rangeHonoured) *rangeHonoured = response.ranged || location.protocol == QStringLiteral("smb");
+    if (!response.ok) {
+        if (error) *error = response.error;
+        return {};
+    }
+    return response.body;
+}
+
+bool remoteSupportsRanges(const NetworkLocation& location, const QString& password,
+    const RemoteEntry& entry, QString* error, bool* authRequired) {
+    if (error) error->clear();
+    if (authRequired) *authRequired = false;
+    if (location.protocol == QStringLiteral("smb")) return true;
+    const RangeRead response = readRemoteRange(location, password, entry.path, 0, 1);
+    if (authRequired) *authRequired = response.authRequired;
+    if (!response.ok) {
+        if (error) *error = response.error;
+        return false;
+    }
+    if (response.ranged || (response.status == 416 && response.total == 0)) return true;
+    if (error) *error = QStringLiteral("This server does not support byte-range requests.");
+    return false;
+}
+
+QImage fetchRemoteThumbnail(const NetworkLocation& location, const QString& password,
+    const QString& path, int maxEdge, QString* error) {
+    if (error) error->clear();
+    if (location.protocol == QStringLiteral("smb")) {
+        if (error) *error = QStringLiteral("Thumbnail endpoint is unavailable.");
+        return {};
+    }
+    const RangeRead response = readRemoteRange(location, password, path, 0,
+        8LL * 1024 * 1024, std::clamp(maxEdge, 32, 1024));
+    if (!response.ok) {
+        if (error) *error = response.error;
+        return {};
+    }
+    if (response.body.isEmpty()) {
+        if (error) *error = QStringLiteral("No thumbnail.");
+        return {};
+    }
+    QImage image;
+    if (!image.loadFromData(response.body)) {
+        if (error) *error = QStringLiteral("No thumbnail.");
+        return {};
+    }
+    if (maxEdge > 0 && (image.width() > maxEdge || image.height() > maxEdge))
+        image = image.scaled(maxEdge, maxEdge, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    return image;
+}
+
+namespace {
+
+// Blocking, bounded random-access ByteSource for thumbnail/metadata probes.
+// One 1 MiB window is fetched per miss; the probe never downloads a whole
+// large video just to decode its first frame.
+class ProbeByteSource final : public ByteSource {
+public:
+    ProbeByteSource(NetworkLocation location, QString password, RemoteEntry entry,
+                    const std::atomic_bool* cancel)
+        : location_(std::move(location)), password_(std::move(password)),
+          entry_(std::move(entry)), size_(entry_.size), version_(entry_.version),
+          cancel_(cancel) {}
+
+    int read(unsigned char* buffer, int size) override {
+        if (!buffer || size <= 0) return 0;
+        if (cancel_ && cancel_->load()) return -1;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (failed_) return -1;
+        if (size_ >= 0 && position_ >= size_) return 0;
+        const qint64 offset = position_ - blockStart_;
+        if (blockStart_ < 0 || offset < 0 || offset >= block_.size()) {
+            qint64 want = kBlock;
+            if (size_ >= 0) want = std::min(want, size_ - position_);
+            if (want <= 0) return 0;
+            const RangeRead response = readRemoteRange(location_, password_, entry_.path,
+                position_, want, 0, version_);
+            if (!response.ok) {
+                failed_ = true;
+                authRequired_ = response.authRequired;
+                error_ = response.error;
+                return -1;
+            }
+            if (version_.isEmpty() && !response.validator.isEmpty()) version_ = response.validator;
+            else if (!version_.isEmpty() && !response.validator.isEmpty()
+                     && response.validator != version_) {
+                failed_ = true;
+                error_ = QStringLiteral("This file changed on the server while it was open.");
+                return -1;
+            }
+            if (size_ < 0 && response.total >= 0) size_ = response.total;
+            blockStart_ = position_;
+            block_ = response.body;
+            if (block_.isEmpty()) return 0;
+        }
+        const qint64 offsetNow = position_ - blockStart_;
+        const int got = static_cast<int>(std::min<qint64>(
+            size, static_cast<qint64>(block_.size()) - offsetNow));
+        if (got <= 0) return 0;
+        std::memcpy(buffer, block_.constData() + offsetNow, static_cast<std::size_t>(got));
+        position_ += got;
+        return got;
+    }
+
+    std::int64_t seek(std::int64_t offset, int whence) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (whence == kSeekSize) return size_;
+        std::int64_t base = 0;
+        if (whence == SEEK_CUR) base = position_;
+        else if (whence == SEEK_END) {
+            if (size_ < 0) return -1;
+            base = size_;
+        } else if (whence != SEEK_SET) return -1;
+        if ((offset > 0 && base > std::numeric_limits<std::int64_t>::max() - offset)
+            || (offset < 0 && offset < -base)) return -1;
+        position_ = std::max<std::int64_t>(0, base + offset);
+        if (size_ >= 0) position_ = std::min(position_, size_);
+        return position_;
+    }
+
+    std::int64_t size() const override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return size_;
+    }
+
+    void cancel() override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        cancelled_ = true;
+    }
+
+    bool authRequired() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return authRequired_;
+    }
+    QString error() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return error_;
+    }
+
+private:
+    static constexpr qint64 kBlock = 1024 * 1024;
+    NetworkLocation location_;
+    QString password_;
+    RemoteEntry entry_;
+    std::int64_t size_{-1};
+    QByteArray version_;
+    const std::atomic_bool* cancel_{nullptr};
+    mutable std::mutex mutex_;
+    std::int64_t position_{0};
+    qint64 blockStart_{-1};
+    QByteArray block_;
+    bool failed_{false};
+    bool cancelled_{false};
+    bool authRequired_{false};
+    QString error_;
+};
+
+bool imageSuffix(const QString& suffix) {
+    static const QStringList names = {
+        QStringLiteral("jpg"), QStringLiteral("jpeg"), QStringLiteral("png"),
+        QStringLiteral("webp"), QStringLiteral("bmp"), QStringLiteral("gif"),
+        QStringLiteral("heic"), QStringLiteral("heif"), QStringLiteral("tif"),
+        QStringLiteral("tiff"),
+    };
+    return names.contains(suffix);
+}
+bool videoSuffix(const QString& suffix) {
+    static const QStringList names = {
+        QStringLiteral("mp4"), QStringLiteral("m4v"), QStringLiteral("mkv"),
+        QStringLiteral("avi"), QStringLiteral("mov"), QStringLiteral("wmv"),
+        QStringLiteral("webm"), QStringLiteral("ts"), QStringLiteral("mts"),
+        QStringLiteral("m2ts"), QStringLiteral("flv"), QStringLiteral("3gp"),
+        QStringLiteral("mpg"), QStringLiteral("mpeg"), QStringLiteral("vob"),
+        QStringLiteral("asf"),
+    };
+    return names.contains(suffix);
+}
+bool audioSuffix(const QString& suffix) {
+    static const QStringList names = {
+        QStringLiteral("mp3"), QStringLiteral("flac"), QStringLiteral("wav"),
+        QStringLiteral("wave"), QStringLiteral("ogg"), QStringLiteral("oga"),
+        QStringLiteral("opus"), QStringLiteral("m4a"), QStringLiteral("aac"),
+        QStringLiteral("wma"), QStringLiteral("aiff"), QStringLiteral("aif"),
+        QStringLiteral("alac"), QStringLiteral("mp2"), QStringLiteral("mka"),
+    };
+    return names.contains(suffix);
+}
+
+QImage scaledProbeImage(const QImage& source, const int maxEdge) {
+    if (source.isNull() || maxEdge <= 0) return source;
+    if (source.width() <= maxEdge && source.height() <= maxEdge) return source;
+    return source.scaled(maxEdge, maxEdge, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+}
+
+} // namespace
+
+RemoteProbe probeRemoteEntry(const NetworkLocation& location, const QString& password,
+    const RemoteEntry& entry, const int maxEdge, const std::atomic_bool* cancel,
+    const bool fullMetadata) {
+    RemoteProbe probe;
+    if (entry.directory || entry.path.isEmpty()) {
+        probe.error = QStringLiteral("Not a file.");
+        return probe;
+    }
+    const QString suffix = QFileInfo(entry.name).suffix().toLower();
+    const bool isImage = imageSuffix(suffix);
+    const bool isVideo = videoSuffix(suffix);
+    const bool isAudio = audioSuffix(suffix);
+    const bool isPdf = suffix == QStringLiteral("pdf");
+
+    if (isImage) {
+        const qint64 cap = 64LL * 1024 * 1024;
+        const qint64 want = entry.size > 0 ? std::min(entry.size, cap) : cap;
+        const RangeRead response = readRemoteRange(location, password, entry.path, 0, want, 0, entry.version);
+        if (!response.ok) {
+            probe.error = response.error;
+            probe.authRequired = response.authRequired;
+            return probe;
+        }
+        probe.rangeSupported = response.ranged || location.protocol == QStringLiteral("smb");
+        probe.head = response.body.left(560);
+        if (entry.size > cap && response.body.size() < entry.size) {
+            probe.ok = true;
+            probe.error = QStringLiteral("Image is too large for a listing thumbnail.");
+            return probe;
+        }
+        QImage decoded;
+        if (!decoded.loadFromData(response.body)) {
+            probe.ok = true;
+            return probe;
+        }
+        probe.image = scaledProbeImage(decoded, maxEdge);
+        probe.width = decoded.width();
+        probe.height = decoded.height();
+        probe.ok = true;
+        return probe;
+    }
+
+    if (isPdf) {
+        probe.head = QByteArray("%PDF-");
+        probe.ok = true;
+        probe.rangeSupported = location.protocol == QStringLiteral("smb")
+            || remoteSupportsRanges(location, password, entry, nullptr, nullptr);
+        const qint64 cap = 32LL * 1024 * 1024;
+        if (entry.size <= 0 || entry.size > cap) return probe;
+        const RangeRead response = readRemoteRange(location, password, entry.path, 0, entry.size, 0, entry.version);
+        if (!response.ok) {
+            probe.error = response.error;
+            probe.authRequired = response.authRequired;
+            probe.ok = false;
+            return probe;
+        }
+        std::vector<unsigned char> bytes(response.body.begin(), response.body.end());
+        const QImage page = renderPdfFirstPage(bytes, std::max(64, maxEdge));
+        if (!page.isNull()) {
+            probe.image = page;
+            probe.width = page.width();
+            probe.height = page.height();
+        }
+        return probe;
+    }
+
+    if (isVideo || isAudio) {
+        if (cancel && cancel->load()) {
+            probe.error = QStringLiteral("Canceled.");
+            return probe;
+        }
+        if (location.protocol != QStringLiteral("smb")) {
+            const RangeRead check = readRemoteRange(location, password, entry.path, 0, 1);
+            probe.rangeSupported = check.ok && check.ranged;
+            if (check.authRequired) {
+                probe.authRequired = true;
+                probe.error = check.error;
+                return probe;
+            }
+            if (!check.ok) {
+                probe.error = check.error;
+                return probe;
+            }
+            if (!check.ranged && entry.size > 4LL * 1024 * 1024) {
+                probe.ok = false;
+                probe.error = QStringLiteral("This server does not support byte-range requests.");
+                return probe;
+            }
+        } else {
+            probe.rangeSupported = true;
+        }
+        ProbeByteSource source(location, password, entry, cancel);
+        MediaDecoder decoder;
+        if (isAudio) {
+            decoder.prepare_for_audio();
+            decoder.set_stream_cache_bytes(256U * 1024U);
+        } else {
+            decoder.set_stream_cache_bytes(1024U * 1024U);
+        }
+        QString openError;
+        const QByteArray hint = entry.name.toUtf8();
+        if (!decoder.open_source(&source, &openError, hint.constData())) {
+            probe.error = openError;
+            probe.authRequired = source.authRequired();
+            probe.ok = false;
+            return probe;
+        }
+        probe.ok = true;
+        probe.hasMedia = true;
+        probe.durationMs = decoder.duration_ms();
+        probe.codec = QString::fromStdString(decoder.video_codec_name());
+        if (decoder.has_audio()) {
+            const AudioTags tags = decoder.audio_tags();
+            probe.title = tags.title;
+            probe.artist = tags.artist;
+            probe.album = tags.album;
+        }
+        if (isAudio) {
+            const QImage cover = decoder.attached_cover();
+            if (!cover.isNull()) {
+                probe.image = scaledProbeImage(cover, maxEdge);
+                probe.imageIsCover = true;
+                probe.width = cover.width();
+                probe.height = cover.height();
+            }
+            decoder.close();
+            return probe;
+        }
+        probe.width = decoder.video_width();
+        probe.height = decoder.video_height();
+        if (fullMetadata && decoder.has_video()) {
+            DecodedFrame frame;
+            for (int guard = 0; guard < 600; ++guard) {
+                if (cancel && cancel->load()) break;
+                const DecodeStep step = decoder.decode_next_video_frame(&frame);
+                if (step == DecodeStep::VideoFrame) {
+                    if (!frame.image.isNull()) {
+                        probe.image = scaledProbeImage(frame.image, maxEdge);
+                        if (frame.source_width > 0) probe.width = frame.source_width;
+                        if (frame.source_height > 0) probe.height = frame.source_height;
+                    }
+                    break;
+                }
+                if (step == DecodeStep::AudioReady) {
+                    (void)decoder.take_audio_samples(64U * 1024U);
+                    continue;
+                }
+                break;
+            }
+        }
+        decoder.close();
+        return probe;
+    }
+
+    // Unknown/text/record: the first bytes let the UI identify the type using
+    // the same sniffing as the local library.
+    const RangeRead response = readRemoteRange(location, password, entry.path, 0, 560, 0, entry.version);
+    if (!response.ok) {
+        probe.error = response.error;
+        probe.authRequired = response.authRequired;
+        return probe;
+    }
+    probe.head = response.body;
+    probe.rangeSupported = response.ranged || location.protocol == QStringLiteral("smb");
+    probe.ok = true;
+    return probe;
 }
 
 // ---------------------------------------------------------------------------
@@ -1373,6 +2129,7 @@ NetworkBrowser::NetworkBrowser(QWidget* parent) : QObject(parent) {}
 void NetworkBrowser::clear() {
     ++listGeneration_;
     canManage_ = false;
+    thumbnails_ = false;
     used_ = available_ = -1;
     location_ = {};
     password_.clear();
@@ -1397,6 +2154,7 @@ void NetworkBrowser::setLocation(const NetworkLocation& location, const QString&
         if (generation != listGeneration_) return;
         listing_ = false;
         canManage_ = result.canManage;
+        thumbnails_ = result.thumbnails;
         used_ = result.used;
         available_ = result.available;
         entries_ = result.entries;
@@ -1409,6 +2167,12 @@ void NetworkBrowser::setLocation(const NetworkLocation& location, const QString&
     watcher->setFuture(QtConcurrent::run([location, password, path] {
         return listRemoteDirectory(location, path, password);
     }));
+}
+
+QByteArray NetworkBrowser::serverVersion(const QString& path) const {
+    for (const auto& entry : entries_)
+        if (entry.path == path) return entry.version;
+    return {};
 }
 
 namespace {
@@ -1446,27 +2210,46 @@ private:
 
 RemoteTransfer createRemote(const NetworkLocation& location, const QString& password,
                             const QString& path, const QString& source, QIODevice* stream = nullptr,
-                            bool trash = false, const QByteArray& expected = {}, QByteArray* revision = nullptr) {
+                            bool trash = false, const QByteArray& expected = {}, QByteArray* revision = nullptr,
+                            const TransferControl* control = nullptr,
+                            const std::function<void(qint64)>& onSent = {}) {
+    if (control != nullptr && !control->waitIfPaused()) return {false, false, QObject::tr("Canceled.")};
     if (trash && location.protocol != "webdav") return {false, false, QObject::tr("Trash is unavailable.")};
     const bool directory = source.isEmpty() && !stream && !trash;
     if (location.protocol == "smb") {
         const auto target = QDir(QDir::fromNativeSeparators(location.address)).filePath(path);
-        if (stream) {
-            QTemporaryFile output(target + ".XXXXXX");
-            if (!output.open()) return {false, false, output.errorString()};
-            while (stream->pos() < stream->size()) {
-                const auto bytes = stream->read(1024 * 1024);
-                if (bytes.isEmpty() || output.write(bytes) != bytes.size())
-                    return {false, false, QObject::tr("Copy failed for %1.").arg(path)};
-            }
-            if (output.flush() && output.rename(target)) {
-                output.setAutoRemove(false);
-                return {true};
-            }
-            return {false, false, output.errorString()};
+        if (trash) return {false, false, QObject::tr("Trash is unavailable.")};
+        if (directory) {
+            if (QDir().mkdir(target)) return {true};
+            return {false, false, QObject::tr("Cannot create %1. Check permissions and existing names.").arg(path)};
         }
-        if (directory ? QDir().mkdir(target) : QFile::copy(source, target)) return {true};
-        return {false, false, QObject::tr("Cannot create %1. Check permissions and existing names.").arg(path)};
+        QFile local(source);
+        QIODevice* input = stream;
+        if (input == nullptr) {
+            if (!local.open(QIODevice::ReadOnly)) return {false, false, local.errorString()};
+            input = &local;
+        }
+        QTemporaryFile output(target + ".XXXXXX");
+        if (!output.open()) return {false, false, output.errorString()};
+        qint64 totalSent = 0;
+        for (;;) {
+            if (control != nullptr && !control->waitIfPaused())
+                return {false, false, QObject::tr("Canceled.")};
+            const auto bytes = input->read(256 * 1024);
+            if (bytes.isEmpty()) break;
+            if (output.write(bytes) != bytes.size())
+                return {false, false, QObject::tr("Copy failed for %1.").arg(path)};
+            totalSent += bytes.size();
+            if (onSent) onSent(totalSent);
+        }
+        if (output.flush() && output.rename(target)) {
+            output.setAutoRemove(false);
+            return {true};
+        }
+        const QString writeError = output.errorString();
+        return {false, false, writeError.isEmpty()
+            ? QObject::tr("Cannot create %1. Check permissions and existing names.").arg(path)
+            : writeError};
     }
     QFile local(source);
     QIODevice& file = stream ? *stream : static_cast<QIODevice&>(local);
@@ -1493,13 +2276,18 @@ RemoteTransfer createRemote(const NetworkLocation& location, const QString& pass
     if (!WinHttpSendRequest(request.value, wide.c_str(), -1L, nullptr, 0, total, 0))
         return {false, false, winHttpErrorText(GetLastError())};
     qint64 remaining = length;
+    qint64 sent = 0;
     while (remaining > 0) {
+        if (control != nullptr && !control->waitIfPaused())
+            return {false, false, QObject::tr("Canceled.")};
         const auto chunk = file.read(qMin<qint64>(remaining, 256 * 1024));
         if (chunk.isEmpty()) return {false, false, QObject::tr("Could not read the entire file.")};
         DWORD written = 0;
         if (!WinHttpWriteData(request.value, chunk.constData(), chunk.size(), &written) || written != chunk.size())
             return {false, false, winHttpErrorText(GetLastError())};
         remaining -= written;
+        sent += written;
+        if (onSent) onSent(sent);
     }
     DWORD status = 0, size = sizeof(status);
     if (!WinHttpReceiveResponse(request.value, nullptr)
@@ -1518,8 +2306,18 @@ RemoteTransfer createRemote(const NetworkLocation& location, const QString& pass
     auto* reply = manager.sendCustomRequest(request, verb, (trash || directory) ? nullptr : &file);
     if (location.allowSelfSigned) reply->ignoreSslErrors();
     QEventLoop loop;
+    bool canceled = false;
     QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+    QObject::connect(reply, &QNetworkReply::uploadProgress, &loop, [&](qint64 sent, qint64) {
+        if (control != nullptr && control->canceled()) {
+            canceled = true;
+            reply->abort();
+            return;
+        }
+        if (onSent) onSent(sent);
+    });
     loop.exec();
+    if (canceled) return {false, false, QObject::tr("Canceled.")};
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     if (revision) *revision = reply->rawHeader("ETag");
     if (!status) return {false, false, reply->errorString()};
@@ -1609,6 +2407,70 @@ QString CloudDocument::load(const std::atomic_bool& canceled, const QByteArray* 
     id = committed.value();
     existing = true;
     return {};
+}
+
+CloudDocument::Text CloudDocument::loadText(const std::atomic_bool& canceled, const std::uint64_t cap) {
+    Text result;
+    if (entry.path.isEmpty() || entry.directory) {
+        result.error = QObject::tr("Invalid file.");
+        return result;
+    }
+    for (const auto& part : entry.path.split('/'))
+        if (!validTransferName(part)) {
+            result.error = QObject::tr("Invalid file name.");
+            return result;
+        }
+    if (canceled.load()) {
+        result.error = QObject::tr("Canceled.");
+        return result;
+    }
+    QByteArray bytes;
+    if (location.protocol == QStringLiteral("smb")) {
+        QString base = location.address;
+        while (base.endsWith('\\') || base.endsWith('/')) base.chop(1);
+        QString relative = entry.path;
+        relative.replace('/', '\\');
+        QFile file(base + QLatin1Char('\\') + relative);
+        if (!file.open(QIODevice::ReadOnly)) {
+            result.error = file.errorString();
+            return result;
+        }
+        const qint64 want = static_cast<qint64>(std::min<std::uint64_t>(
+            cap + 1U, std::numeric_limits<qint64>::max()));
+        bytes = file.read(want);
+        result.truncated = file.size() > static_cast<qint64>(cap);
+        if (!result.truncated) {
+            version = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256);
+            existing = true;
+        }
+    } else if (location.protocol == QStringLiteral("webdav")) {
+        const qint64 want = static_cast<qint64>(std::min<std::uint64_t>(
+            cap + 1U, static_cast<std::uint64_t>(std::numeric_limits<qint64>::max())));
+        const RangeRead response = readRemoteRange(location, password, entry.path, 0, want, 0, entry.version);
+        if (!response.ok) {
+            result.error = response.error;
+            result.authRequired = response.authRequired;
+            return result;
+        }
+        bytes = response.body;
+        if (!response.validator.isEmpty()) version = response.validator;
+        else if (!entry.version.isEmpty()) version = entry.version;
+        existing = true;
+        result.truncated = bytes.size() > static_cast<int>(std::min<std::uint64_t>(
+            cap, static_cast<std::uint64_t>(std::numeric_limits<int>::max())))
+            || (response.total > static_cast<qint64>(std::min<std::uint64_t>(
+                cap, static_cast<std::uint64_t>(std::numeric_limits<qint64>::max()))));
+    } else {
+        result.error = QObject::tr("Unsupported network protocol.");
+        return result;
+    }
+    if (result.truncated) {
+        bytes.truncate(static_cast<int>(std::min<std::uint64_t>(
+            cap, static_cast<std::uint64_t>(std::numeric_limits<int>::max()))));
+    }
+    result.body = QString::fromUtf8(bytes);
+    if (result.body.startsWith(QChar(0xFEFF))) result.body.remove(0, 1);
+    return result;
 }
 
 QString CloudDocument::save(const QByteArray& bytes) {
@@ -1951,6 +2813,1330 @@ void NetworkBrowser::finishTransfer(const RemoteTransfer& transfer) {
     } else {
         emit statusChanged(QStringLiteral("Saved to %1").arg(transferDestination_), false);
     }
+}
+
+namespace {
+
+QString remoteChild(const QString& parent, const QString& name) {
+    return parent.isEmpty() ? name : parent + QLatin1Char('/') + name;
+}
+
+bool validRemotePath(const QString& path, const bool allowEmpty) {
+    if (path.isEmpty()) return allowEmpty;
+    for (const auto& part : path.split('/'))
+        if (!validTransferName(part)) return false;
+    return true;
+}
+
+QString smbFullPath(const NetworkLocation& location, const QString& remotePath) {
+    QString base = location.address;
+    while (base.endsWith('\\') || base.endsWith('/')) base.chop(1);
+    QString relative = remotePath;
+    relative.replace('/', '\\');
+    return relative.isEmpty() ? base : base + QLatin1Char('\\') + relative;
+}
+
+RemoteTransfer downloadRemoteFileEx(const NetworkLocation& location, const QString& password,
+    const QString& remotePath, const QString& destination, QIODevice* sink, QByteArray* version,
+    const TransferControl* control, const std::function<void(qint64, qint64)>& progress,
+    const QByteArray& expectedVersion, const std::atomic_bool* cancel) {
+    RemoteTransfer result;
+    if (location.protocol == QStringLiteral("smb")) {
+        const QString full = smbFullPath(location, remotePath);
+        const QFileInfo info(full);
+        const QByteArray currentVersion = QByteArray::number(info.size()) + "-"
+            + QByteArray::number(info.lastModified().toMSecsSinceEpoch());
+        if (!info.exists() || !info.isFile()) {
+            result.error = QStringLiteral("The shared file could not be found.");
+            return result;
+        }
+        if (!expectedVersion.isEmpty() && currentVersion != expectedVersion) {
+            result.error = QStringLiteral("This file changed on the server. Refresh the folder and try again.");
+            return result;
+        }
+        if (version) *version = currentVersion;
+        QFile input(full);
+        if (!input.open(QIODevice::ReadOnly)) {
+            result.error = input.errorString();
+            return result;
+        }
+        if (!sink) QDir().mkpath(QFileInfo(destination).absolutePath());
+        QFile file(destination);
+        if (!sink && !file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            result.error = QStringLiteral("Could not write %1.").arg(destination);
+            return result;
+        }
+        QIODevice* output = sink ? sink : &file;
+        const qint64 total = info.size();
+        qint64 done = 0;
+        for (;;) {
+            if (cancel && cancel->load()) {
+                if (!sink) file.remove();
+                result.error = QStringLiteral("Canceled.");
+                return result;
+            }
+            if (control && !control->waitIfPaused()) {
+                if (!sink) file.remove();
+                result.error = QStringLiteral("Canceled.");
+                return result;
+            }
+            const QByteArray chunk = input.read(256 * 1024);
+            if (chunk.isEmpty()) break;
+            if (output->write(chunk) != chunk.size()) {
+                if (!sink) file.remove();
+                result.error = QStringLiteral("Could not write the downloaded file.");
+                return result;
+            }
+            done += chunk.size();
+            if (progress) progress(done, total);
+        }
+        if (!sink) {
+            file.flush();
+            if (file.size() != total) {
+                file.remove();
+                result.error = QStringLiteral("Incomplete download.");
+                return result;
+            }
+        }
+        result.ok = true;
+        return result;
+    }
+    if (location.protocol != QStringLiteral("webdav")) {
+        result.error = QStringLiteral("Unsupported network protocol.");
+        return result;
+    }
+    QByteArray downloadedVersion;
+#ifdef Q_OS_WIN
+    result = winDavDownload(location, remotePath, password, destination, sink,
+        &downloadedVersion, control, progress);
+#else
+    result = qtDavDownload(location, remotePath, password, destination, sink,
+        &downloadedVersion, control, progress);
+#endif
+    if (result.ok && expectedVersion.size() >= 2 && expectedVersion.startsWith('"')
+        && !downloadedVersion.isEmpty() && downloadedVersion != expectedVersion) {
+        if (!sink) QFile::remove(destination);
+        result.ok = false;
+        result.error = QStringLiteral("This file changed on the server. Refresh the folder and try again.");
+        return result;
+    }
+    if (version) *version = downloadedVersion;
+    return result;
+}
+
+struct RemoteStat {
+    bool ok{false};
+    bool authRequired{false};
+    qint64 size{-1};
+    QByteArray version;
+    QString error;
+};
+
+RemoteStat statRemoteFile(const NetworkLocation& location, const QString& password,
+    const QString& remotePath, const QByteArray& expectedVersion) {
+    RemoteStat stat;
+    if (location.protocol == QStringLiteral("smb")) {
+        const QString full = smbFullPath(location, remotePath);
+        const QFileInfo info(full);
+        if (!info.exists()) {
+            stat.error = QStringLiteral("The destination was not found on the server.");
+            return stat;
+        }
+        stat.ok = true;
+        stat.size = info.isDir() ? 0 : info.size();
+        stat.version = QByteArray::number(stat.size) + "-"
+            + QByteArray::number(info.lastModified().toMSecsSinceEpoch());
+        if (!expectedVersion.isEmpty() && stat.version != expectedVersion) {
+            stat.ok = false;
+            stat.error = QStringLiteral("The uploaded file did not match what the server stored.");
+        }
+        return stat;
+    }
+    const RangeRead response = readRemoteRange(location, password, remotePath, 0, 1, 0, expectedVersion);
+    if (response.status == 416 && response.total == 0) {
+        stat.ok = true;
+        stat.size = 0;
+        stat.version = response.validator;
+        return stat;
+    }
+    if (!response.ok) {
+        stat.authRequired = response.authRequired;
+        stat.error = response.error;
+        return stat;
+    }
+    if (!expectedVersion.isEmpty() && !response.validator.isEmpty()
+        && response.validator != expectedVersion) {
+        stat.error = QStringLiteral("The uploaded file changed before it could be verified.");
+        return stat;
+    }
+    stat.ok = true;
+    stat.size = response.total;
+    stat.version = response.validator;
+    return stat;
+}
+
+#ifdef Q_OS_WIN
+int winWebDavVerb(const NetworkLocation& location, const QString& password, const QString& verb,
+                  const QString& remotePath, const QString& extraHeaders, QString* error) {
+    const QUrl url = webDavUrl(location.address, remotePath, false);
+    WinHttpHandle session, connection, request;
+    QString openError;
+    if (!winHttpOpenRequest(url, verb, location.username, password, location.allowSelfSigned,
+            &session, &connection, &request, &openError)) {
+        if (error) *error = openError;
+        return -1;
+    }
+    QString headers = extraHeaders;
+    const QByteArray auth = basicAuthHeader(location.username, password);
+    if (!auth.isEmpty()) headers += QStringLiteral("Authorization: ") + QString::fromLatin1(auth) + QStringLiteral("\r\n");
+    const std::wstring wide = headers.toStdWString();
+    if (!WinHttpSendRequest(request.value, wide.empty() ? nullptr : wide.c_str(),
+            wide.empty() ? 0 : static_cast<DWORD>(-1L), WINHTTP_NO_REQUEST_DATA, 0, 0, 0)
+        || !WinHttpReceiveResponse(request.value, nullptr)) {
+        if (error) *error = winHttpErrorText(GetLastError());
+        return -1;
+    }
+    DWORD status = 0, size = sizeof(status);
+    if (!WinHttpQueryHeaders(request.value, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX)) {
+        if (error) *error = winHttpErrorText(GetLastError());
+        return -1;
+    }
+    return static_cast<int>(status);
+}
+#else
+int qtWebDavVerb(const NetworkLocation& location, const QString& password, const QString& verb,
+                 const QString& remotePath, const QString& extraHeaders, QString* error) {
+    const QUrl url = webDavUrl(location.address, remotePath, false);
+    if (!url.isValid()) {
+        if (error) *error = QStringLiteral("The WebDAV address is not valid.");
+        return -1;
+    }
+    QNetworkAccessManager manager;
+    configureNetworkProxy(&manager);
+    QNetworkRequest request(url);
+    request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("MegaVaultProtect/1.0 (network)"));
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+    const QByteArray auth = basicAuthHeader(location.username, password);
+    if (!auth.isEmpty()) request.setRawHeader("Authorization", auth);
+    for (const auto& line : extraHeaders.split(QStringLiteral("\r\n"), QString::SkipEmptyParts)) {
+        const int colon = line.indexOf(':');
+        if (colon > 0) request.setRawHeader(line.left(colon).toLatin1().trimmed(),
+            line.mid(colon + 1).trimmed().toLatin1());
+    }
+    auto* reply = manager.sendCustomRequest(request, verb.toLatin1());
+    if (location.allowSelfSigned) reply->ignoreSslErrors();
+    QEventLoop loop;
+    QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+    loop.exec();
+    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    if (!status && error) *error = reply->errorString();
+    reply->deleteLater();
+    return status;
+}
+#endif
+
+int webDavVerb(const NetworkLocation& location, const QString& password, const QString& verb,
+               const QString& remotePath, const QString& extraHeaders, QString* error) {
+#ifdef Q_OS_WIN
+    return winWebDavVerb(location, password, verb, remotePath, extraHeaders, error);
+#else
+    return qtWebDavVerb(location, password, verb, remotePath, extraHeaders, error);
+#endif
+}
+
+bool deleteLocalPath(const QString& path, QString* error) {
+    const QFileInfo info(path);
+    if (!info.exists()) return true;
+    const bool ok = info.isDir() ? QDir(path).removeRecursively() : QFile::remove(path);
+    if (!ok && error) *error = QStringLiteral("Could not remove %1.").arg(path);
+    return ok;
+}
+
+bool deleteRemotePath(const NetworkLocation& location, const QString& password, const QString& remotePath,
+                      const bool directory, const bool permanent, const TransferControl& control,
+                      bool* authRequired, QString* error) {
+    if (authRequired) *authRequired = false;
+    if (!control.waitIfPaused()) {
+        if (error) *error = QStringLiteral("Canceled.");
+        return false;
+    }
+    if (location.protocol == QStringLiteral("smb")) {
+        return deleteLocalPath(smbFullPath(location, remotePath), error);
+    }
+    if (location.protocol != QStringLiteral("webdav")) {
+        if (error) *error = QStringLiteral("Unsupported network protocol.");
+        return false;
+    }
+    int status = 0;
+    if (!permanent) {
+        const RemoteTransfer trash = createRemote(location, password, remotePath, {}, nullptr, true,
+            {}, nullptr, &control);
+        if (trash.ok) return true;
+        if (trash.authRequired) {
+            if (authRequired) *authRequired = true;
+            if (error) *error = trash.error;
+            return false;
+        }
+        status = 0;
+    }
+    if (directory) {
+        const RemoteListing listing = listRemoteDirectory(location, remotePath, password);
+        if (!listing.error.isEmpty()) {
+            if (listing.authRequired && authRequired) *authRequired = true;
+            if (error) *error = listing.error;
+            return false;
+        }
+        for (const auto& child : listing.entries) {
+            QString childError;
+            if (!deleteRemotePath(location, password, child.path, child.directory, true, control,
+                    authRequired, &childError)) {
+                if (error) *error = childError;
+                return false;
+            }
+        }
+    }
+    QString verbError;
+    status = webDavVerb(location, password, QStringLiteral("DELETE"), remotePath, {}, &verbError);
+    if (status == 200 || status == 204 || status == 404) return true;
+    if (status == 401 || status == 403) {
+        if (authRequired) *authRequired = true;
+        if (error) *error = QStringLiteral("You do not have permission to delete %1.").arg(remotePath);
+        return false;
+    }
+    if (error) *error = status > 0
+        ? QStringLiteral("Could not delete %1 (HTTP %2).").arg(remotePath).arg(status)
+        : (verbError.isEmpty() ? QStringLiteral("Could not delete %1.").arg(remotePath) : verbError);
+    return false;
+}
+
+struct TransferEntry {
+    QString name;
+    QString relative;
+    QString path;
+    qint64 size{0};
+    bool directory{false};
+    QByteArray version;
+};
+
+bool collectRemoteTransfer(const NetworkLocation& location, const QString& password,
+    const QString& path, const QString& prefix, int depth, const TransferControl& control,
+    QVector<TransferEntry>* plan, QString* error, bool* authRequired) {
+    if (depth > 100) {
+        if (error) *error = QStringLiteral("This folder is nested too deeply.");
+        return false;
+    }
+    if (!control.waitIfPaused()) {
+        if (error) *error = QStringLiteral("Canceled.");
+        return false;
+    }
+    const RemoteListing listing = listRemoteDirectory(location, path, password);
+    if (!listing.error.isEmpty()) {
+        if (error) *error = listing.error;
+        if (authRequired) *authRequired = listing.authRequired;
+        return false;
+    }
+    for (const auto& entry : listing.entries) {
+        if (!validTransferName(entry.name)) {
+            if (error) *error = QStringLiteral("Cannot transfer %1: invalid name.").arg(entry.name);
+            return false;
+        }
+        TransferEntry item;
+        item.name = entry.name;
+        item.relative = prefix.isEmpty() ? entry.name : prefix + QLatin1Char('/') + entry.name;
+        item.path = entry.path;
+        item.size = entry.size;
+        item.directory = entry.directory;
+        item.version = entry.version;
+        plan->append(item);
+        if (entry.directory && !collectRemoteTransfer(location, password, entry.path, item.relative,
+                depth + 1, control, plan, error, authRequired)) return false;
+    }
+    return true;
+}
+
+struct UploadPlan {
+    struct Entry {
+        QString name;
+        QString target;
+        QString local;
+        qint64 vaultId{0};
+        qint64 size{0};
+        bool folder{false};
+        bool vault{false};
+    };
+    QVector<Entry> items;
+    int filesTotal{0};
+    qint64 bytesTotal{0};
+};
+
+bool planLocalUpload(const QString& parent, const QString& name, const QString& local,
+    int depth, UploadPlan* plan, QString* error) {
+    if (depth > 100 || !validTransferName(name)) {
+        if (error) *error = QStringLiteral("Cannot upload %1. Check its name and folder depth.").arg(name);
+        return false;
+    }
+    const QFileInfo info(local);
+    const bool folder = info.isDir();
+    if (info.isSymLink() || !info.isReadable() || (!folder && !info.isFile())) {
+        if (error) *error = QStringLiteral("Cannot upload %1. Check its permissions and links.").arg(name);
+        return false;
+    }
+    UploadPlan::Entry entry;
+    entry.name = name;
+    entry.target = remoteChild(parent, name);
+    entry.local = local;
+    entry.folder = folder;
+    entry.size = folder ? 0 : info.size();
+    plan->items.append(entry);
+    if (!folder) {
+        ++plan->filesTotal;
+        plan->bytesTotal += entry.size;
+        return true;
+    }
+    const auto children = QDir(local).entryInfoList(QDir::AllEntries | QDir::Hidden
+        | QDir::System | QDir::NoDotAndDotDot);
+    for (const auto& child : children) {
+        if (!planLocalUpload(entry.target, child.fileName(), child.absoluteFilePath(),
+                depth + 1, plan, error)) return false;
+    }
+    return true;
+}
+
+RemoteTransferOutcome runUploadPlan(const NetworkLocation& location, const QString& password,
+    const std::shared_ptr<core::Vault>& vault, const UploadPlan& plan,
+    const TransferControl& control, const TransferProgressFn& progress) {
+    RemoteTransferOutcome outcome;
+    int filesDone = 0;
+    qint64 bytesDone = 0;
+    if (progress) progress({QString(), 0, plan.filesTotal, 0, plan.bytesTotal, 0, 0});
+    for (const auto& item : plan.items) {
+        if (!control.waitIfPaused()) {
+            outcome.canceled = true;
+            outcome.error = QStringLiteral("Canceled.");
+            return outcome;
+        }
+        if (item.folder) {
+            if (progress) progress({item.name, filesDone, plan.filesTotal, bytesDone,
+                plan.bytesTotal, 0, 0});
+            const RemoteTransfer created = createRemote(location, password, item.target, {}, nullptr,
+                false, {}, nullptr, &control);
+            if (!created.ok) {
+                outcome.error = created.error;
+                outcome.authRequired = created.authRequired;
+                outcome.canceled = control.canceled();
+                return outcome;
+            }
+            continue;
+        }
+        if (progress) progress({item.name, filesDone, plan.filesTotal, bytesDone,
+            plan.bytesTotal, 0, item.size});
+        QByteArray revision;
+        RemoteTransfer transfer;
+        const auto onSent = [&](qint64 sent) {
+            if (progress) progress({item.name, filesDone, plan.filesTotal,
+                bytesDone + std::min(sent, item.size), plan.bytesTotal,
+                std::min(sent, item.size), item.size});
+        };
+        std::atomic_bool neverStop{false};
+        const std::atomic_bool& stop = control.stop ? *control.stop : neverStop;
+        if (item.vault) {
+            if (!vault || !vault->is_unlocked()) {
+                outcome.error = QStringLiteral("The local vault is locked.");
+                return outcome;
+            }
+            VaultUploadDevice stream(*vault, item.vaultId, item.size, stop);
+            transfer = createRemote(location, password, item.target, {}, &stream, false, {},
+                &revision, &control, onSent);
+        } else {
+            transfer = createRemote(location, password, item.target, item.local, nullptr, false,
+                {}, &revision, &control, onSent);
+        }
+        if (!transfer.ok) {
+            outcome.error = transfer.error;
+            outcome.authRequired = transfer.authRequired;
+            outcome.canceled = control.canceled();
+            return outcome;
+        }
+        const RemoteStat stored = statRemoteFile(location, password, item.target, revision);
+        if (!stored.ok) {
+            outcome.error = stored.error.isEmpty()
+                ? QStringLiteral("Uploaded %1 could not be verified.").arg(item.name) : stored.error;
+            outcome.authRequired = stored.authRequired;
+            return outcome;
+        }
+        if (stored.size >= 0 && stored.size != item.size) {
+            outcome.error = QStringLiteral("The server stored a different size for %1.").arg(item.name);
+            return outcome;
+        }
+        if (!revision.isEmpty() && !stored.version.isEmpty() && revision != stored.version) {
+            outcome.error = QStringLiteral("The uploaded version of %1 did not match.").arg(item.name);
+            return outcome;
+        }
+        bytesDone += item.size;
+        ++filesDone;
+        if (progress) progress({item.name, filesDone, plan.filesTotal, bytesDone,
+            plan.bytesTotal, item.size, item.size});
+    }
+    outcome.ok = true;
+    return outcome;
+}
+
+RemoteTransferOutcome planDownload(const NetworkLocation& location, const QString& password,
+    const QVector<RemoteEntry>& selected, const TransferControl& control,
+    QVector<TransferEntry>* plan, QString* error, bool* authRequired) {
+    RemoteTransferOutcome outcome;
+    for (const auto& entry : selected) {
+        if (!validTransferName(entry.name)) {
+            outcome.error = QStringLiteral("Cannot download %1: invalid name.").arg(entry.name);
+            return outcome;
+        }
+        TransferEntry item;
+        item.name = entry.name;
+        item.relative = entry.name;
+        item.path = entry.path;
+        item.size = entry.size;
+        item.directory = entry.directory;
+        item.version = entry.version;
+        plan->append(item);
+        if (entry.directory && !collectRemoteTransfer(location, password, entry.path, item.relative,
+                1, control, plan, error, authRequired)) {
+            outcome.error = *error;
+            return outcome;
+        }
+    }
+    outcome.ok = true;
+    return outcome;
+}
+
+RemoteTransferOutcome deleteSelectedRemote(const NetworkLocation& location, const QString& password,
+    const QVector<RemoteEntry>& selected, const bool permanent, const TransferControl& control,
+    const TransferProgressFn& progress) {
+    RemoteTransferOutcome outcome;
+    QVector<TransferEntry> plan;
+    QString planError;
+    bool planAuth = false;
+    for (const auto& entry : selected) {
+        TransferEntry root;
+        root.name = entry.name;
+        root.relative = entry.name;
+        root.path = entry.path;
+        root.size = entry.size;
+        root.directory = entry.directory;
+        root.version = entry.version;
+        plan.append(root);
+        if (entry.directory && !collectRemoteTransfer(location, password, entry.path, entry.name,
+                1, control, &plan, &planError, &planAuth)) {
+            outcome.error = planError;
+            outcome.authRequired = planAuth;
+            return outcome;
+        }
+    }
+    const int filesTotal = plan.size();
+    int filesDone = 0;
+    qint64 bytesTotal = 0;
+    for (const auto& item : plan) if (!item.directory) bytesTotal += item.size;
+    qint64 bytesDone = 0;
+    if (progress) progress({QString(), 0, filesTotal, 0, bytesTotal, 0, 0});
+    for (const auto& entry : selected) {
+        if (!control.waitIfPaused()) {
+            outcome.canceled = true;
+            outcome.error = QStringLiteral("Canceled.");
+            return outcome;
+        }
+        if (progress) progress({entry.name, filesDone, filesTotal, bytesDone, bytesTotal, 0, 0});
+        bool auth = false;
+        QString error;
+        if (!deleteRemotePath(location, password, entry.path, entry.directory, permanent, control,
+                &auth, &error)) {
+            outcome.error = error;
+            outcome.authRequired = auth;
+            outcome.canceled = control.canceled();
+            return outcome;
+        }
+        for (const auto& item : plan) {
+            if (item.relative == entry.name
+                || item.relative.startsWith(entry.name + QLatin1Char('/'))) {
+                ++filesDone;
+                if (!item.directory) bytesDone += item.size;
+            }
+        }
+        if (progress) progress({entry.name, filesDone, filesTotal, bytesDone, bytesTotal, 0, 0});
+    }
+    outcome.ok = true;
+    return outcome;
+}
+
+RemoteTransferOutcome copyPlannedRemote(const NetworkLocation& sourceLocation,
+    const QString& sourcePassword, const NetworkLocation& targetLocation, const QString& targetPassword,
+    const QString& targetParent, const QVector<TransferEntry>& plan,
+    const TransferControl& control, const TransferProgressFn& progress) {
+    RemoteTransferOutcome outcome;
+    int filesTotal = 0;
+    qint64 bytesTotal = 0;
+    for (const auto& item : plan) {
+        if (!item.directory) {
+            ++filesTotal;
+            bytesTotal += item.size;
+        }
+    }
+    int filesDone = 0;
+    qint64 bytesDone = 0;
+    if (progress) progress({QString(), 0, filesTotal, 0, bytesTotal, 0, 0});
+    for (const auto& item : plan) {
+        if (!control.waitIfPaused()) {
+            outcome.canceled = true;
+            outcome.error = QStringLiteral("Canceled.");
+            return outcome;
+        }
+        const QString target = remoteChild(targetParent, item.relative);
+        if (item.directory) {
+            if (progress) progress({item.name, filesDone, filesTotal, bytesDone, bytesTotal, 0, 0});
+            const RemoteTransfer made = createRemote(targetLocation, targetPassword, target, {},
+                nullptr, false, {}, nullptr, &control);
+            if (!made.ok) {
+                outcome.error = made.error;
+                outcome.authRequired = made.authRequired;
+                outcome.canceled = control.canceled();
+                return outcome;
+            }
+            continue;
+        }
+        if (progress) progress({item.name, filesDone, filesTotal, bytesDone, bytesTotal, 0, item.size});
+        QByteArray revision;
+        RemoteTransfer transfer;
+        const auto onSent = [&](qint64 sent) {
+            if (progress) progress({item.name, filesDone, filesTotal,
+                bytesDone + std::min(sent, item.size), bytesTotal,
+                std::min(sent, item.size), item.size});
+        };
+        if (sourceLocation.protocol == QStringLiteral("smb")) {
+            QFile input(smbFullPath(sourceLocation, item.path));
+            if (!input.open(QIODevice::ReadOnly)) {
+                outcome.error = input.errorString();
+                return outcome;
+            }
+            transfer = createRemote(targetLocation, targetPassword, target, {}, &input, false, {},
+                &revision, &control, onSent);
+        } else {
+            RemoteEntry sourceEntry;
+            sourceEntry.name = item.name;
+            sourceEntry.path = item.path;
+            sourceEntry.size = item.size;
+            sourceEntry.version = item.version;
+            ProbeByteSource source(sourceLocation, sourcePassword, sourceEntry, control.stop.get());
+            QFile input;
+            QIODevice* stream = nullptr;
+            class SourceDevice final : public QIODevice {
+            public:
+                SourceDevice(ProbeByteSource& source, const TransferControl& control)
+                    : source_(source), control_(control) {
+                    open(QIODevice::ReadOnly | QIODevice::Unbuffered);
+                }
+                qint64 size() const override { return source_.size(); }
+                bool isSequential() const override { return false; }
+                qint64 bytesAvailable() const override {
+                    const qint64 total = source_.size();
+                    return total >= 0 ? std::max<qint64>(0, total - pos()) : 0;
+                }
+            private:
+                qint64 readData(char* data, qint64 maxSize) override {
+                    if (!control_.waitIfPaused()) return -1;
+                    const int want = static_cast<int>(std::min<qint64>(maxSize, 256 * 1024));
+                    return source_.read(reinterpret_cast<unsigned char*>(data), want);
+                }
+                qint64 writeData(const char*, qint64) override { return -1; }
+                ProbeByteSource& source_;
+                const TransferControl& control_;
+            } device(source, control);
+            stream = &device;
+            transfer = createRemote(targetLocation, targetPassword, target, {}, stream, false, {},
+                &revision, &control, onSent);
+            if (!transfer.ok && !source.error().isEmpty() && !control.canceled())
+                transfer.error = source.error();
+        }
+        if (!transfer.ok) {
+            outcome.error = transfer.error;
+            outcome.authRequired = transfer.authRequired;
+            outcome.canceled = control.canceled();
+            return outcome;
+        }
+        const RemoteStat stored = statRemoteFile(targetLocation, targetPassword, target, revision);
+        if (!stored.ok) {
+            outcome.error = stored.error.isEmpty()
+                ? QStringLiteral("Copied %1 could not be verified.").arg(item.name) : stored.error;
+            outcome.authRequired = stored.authRequired;
+            return outcome;
+        }
+        if (stored.size >= 0 && stored.size != item.size) {
+            outcome.error = QStringLiteral("The destination stored a different size for %1.").arg(item.name);
+            return outcome;
+        }
+        if (!revision.isEmpty() && !stored.version.isEmpty() && revision != stored.version) {
+            outcome.error = QStringLiteral("The copied version of %1 did not match.").arg(item.name);
+            return outcome;
+        }
+        bytesDone += item.size;
+        ++filesDone;
+        if (progress) progress({item.name, filesDone, filesTotal, bytesDone,
+            bytesTotal, item.size, item.size});
+    }
+    outcome.ok = true;
+    return outcome;
+}
+
+class ImportSink final : public QIODevice {
+public:
+    ImportSink(core::StreamImport& stream, const TransferControl& control)
+        : stream_(stream), control_(control) {
+        open(QIODevice::WriteOnly | QIODevice::Unbuffered);
+    }
+    bool isSequential() const override { return true; }
+private:
+    qint64 readData(char*, qint64) override { return -1; }
+    qint64 writeData(const char* data, qint64 length) override {
+        if (!control_.waitIfPaused()) return -1;
+        return stream_.append({reinterpret_cast<const unsigned char*>(data),
+            static_cast<std::size_t>(length)}) ? length : -1;
+    }
+    core::StreamImport& stream_;
+    const TransferControl& control_;
+};
+
+} // namespace
+
+RemoteTransferOutcome uploadRemotePaths(const NetworkLocation& location, const QString& password,
+    const QString& parent, const QStringList& paths, const QString& newFolder,
+    const TransferControl& control, const TransferProgressFn& progress) {
+    RemoteTransferOutcome outcome;
+    if (!validRemotePath(parent, true)) {
+        outcome.error = QStringLiteral("Invalid destination.");
+        return outcome;
+    }
+    UploadPlan plan;
+    QString planError;
+    if (!newFolder.isEmpty()) {
+        if (!validTransferName(newFolder)) {
+            outcome.error = QStringLiteral("Choose a folder name without path separators.");
+            return outcome;
+        }
+        UploadPlan::Entry folder;
+        folder.name = newFolder;
+        folder.target = remoteChild(parent, newFolder);
+        folder.folder = true;
+        plan.items.append(folder);
+    }
+    for (const auto& raw : paths) {
+        QString path = raw;
+        while (path.size() > 1 && (path.endsWith('/') || path.endsWith('\\'))) path.chop(1);
+        const QFileInfo info(path);
+        if (!planLocalUpload(parent, info.fileName(), path, 0, &plan, &planError)) {
+            outcome.error = planError;
+            return outcome;
+        }
+    }
+    return runUploadPlan(location, password, {}, plan, control, progress);
+}
+
+RemoteTransferOutcome uploadRemoteVault(const NetworkLocation& location, const QString& password,
+    const QString& parent, std::shared_ptr<core::Vault> vault, QVector<qint64> ids,
+    const TransferControl& control, const TransferProgressFn& progress, bool move) {
+    RemoteTransferOutcome outcome;
+    if (!validRemotePath(parent, true)) {
+        outcome.error = QStringLiteral("Invalid destination.");
+        return outcome;
+    }
+    if (!vault || !vault->is_unlocked()) {
+        outcome.error = QStringLiteral("The local vault is locked.");
+        return outcome;
+    }
+    auto folders = vault->list_folders();
+    auto files = vault->list_videos();
+    if (!folders || !files) {
+        outcome.error = QStringLiteral("Cannot read the unlocked library.");
+        return outcome;
+    }
+    struct Source { QString name; qint64 size; bool folder; };
+    QHash<qint64, Source> sources;
+    QHash<qint64, QVector<qint64>> children;
+    for (const auto& folder : folders.value()) {
+        sources.insert(-folder.id, {QString::fromStdString(folder.name), 0, true});
+        children[-folder.parent_id].append(-folder.id);
+    }
+    for (const auto& file : files.value()) {
+        sources.insert(file.id, {QString::fromStdString(file.display_name),
+            qint64(file.original_size), false});
+        children[-file.folder_id].append(file.id);
+    }
+    UploadPlan plan;
+    QSet<QString> destinations;
+    auto collect = [&](auto&& recurse, qint64 id, const QString& base, int depth) -> bool {
+        if (!control.waitIfPaused()) return false;
+        const auto source = sources.value(id);
+        if (depth > 100 || !validTransferName(source.name)) {
+            outcome.error = QStringLiteral("The selection changed or has an invalid name. Copy it again.");
+            return false;
+        }
+        const QString target = remoteChild(base, source.name);
+        if (destinations.contains(target.toCaseFolded())) {
+            outcome.error = QStringLiteral("Two selected items have the same destination: %1").arg(target);
+            return false;
+        }
+        destinations.insert(target.toCaseFolded());
+        UploadPlan::Entry entry;
+        entry.name = source.name;
+        entry.target = target;
+        entry.folder = source.folder;
+        entry.vault = true;
+        if (source.folder) {
+            plan.items.append(entry);
+            for (const auto child : children.value(id))
+                if (!recurse(recurse, child, target, depth + 1)) return false;
+        } else {
+            entry.vaultId = id;
+            entry.size = source.size;
+            plan.items.append(entry);
+            ++plan.filesTotal;
+            plan.bytesTotal += entry.size;
+        }
+        return true;
+    };
+    for (const auto id : ids)
+        if (!collect(collect, id, parent, 0)) return outcome;
+    const RemoteTransferOutcome uploaded = runUploadPlan(location, password, vault, plan, control, progress);
+    if (!uploaded.ok) return uploaded;
+    if (move) {
+        QSet<qint64> selectedFolders;
+        for (const auto id : ids) if (id < 0) selectedFolders.insert(-id);
+        for (const auto id : ids) {
+            if (!control.waitIfPaused()) {
+                outcome.canceled = true;
+                outcome.error = QStringLiteral("Canceled.");
+                return outcome;
+            }
+            if (id < 0) {
+                // Descendants of a selected folder disappear with it.
+                bool covered = false;
+                const auto& folderList = folders.value();
+                const auto folder = std::find_if(folderList.begin(), folderList.end(),
+                    [id](const core::FolderInfo& f) { return -f.id == id; });
+                if (folder != folderList.end()) {
+                    qint64 parentId = folder->parent_id;
+                    for (int guard = 0; guard < 64 && parentId != 0; ++guard) {
+                        if (selectedFolders.contains(parentId)) { covered = true; break; }
+                        const auto up = std::find_if(folderList.begin(), folderList.end(),
+                            [parentId](const core::FolderInfo& f) { return f.id == parentId; });
+                        if (up == folderList.end()) break;
+                        parentId = up->parent_id;
+                    }
+                }
+                if (covered) continue;
+                const auto removed = vault->remove_folder(-id);
+                if (!removed) {
+                    outcome.error = QStringLiteral("Copied, but the local folder could not be removed.");
+                    return outcome;
+                }
+            } else {
+                bool covered = false;
+                const auto& fileList = files.value();
+                const auto file = std::find_if(fileList.begin(), fileList.end(),
+                    [id](const core::VideoInfo& f) { return f.id == id; });
+                if (file != fileList.end()) covered = selectedFolders.contains(file->folder_id);
+                if (covered) continue;
+                const auto removed = vault->remove_video(id);
+                if (!removed) {
+                    outcome.error = QStringLiteral("Copied, but the local item could not be removed.");
+                    return outcome;
+                }
+            }
+        }
+    }
+    outcome.ok = true;
+    return outcome;
+}
+
+RemoteTransferOutcome downloadRemoteToFolder(const NetworkLocation& location, const QString& password,
+    QVector<RemoteEntry> selected, const QString& destinationFolder,
+    const TransferControl& control, const TransferProgressFn& progress, bool move) {
+    RemoteTransferOutcome outcome;
+    if (!QDir().mkpath(destinationFolder)) {
+        outcome.error = QStringLiteral("Could not create the destination folder.");
+        return outcome;
+    }
+    QVector<TransferEntry> plan;
+    QString planError;
+    bool planAuth = false;
+    outcome = planDownload(location, password, selected, control, &plan, &planError, &planAuth);
+    if (!outcome.ok) return outcome;
+    int filesTotal = 0;
+    qint64 bytesTotal = 0;
+    for (const auto& item : plan) {
+        if (!item.directory) {
+            ++filesTotal;
+            bytesTotal += item.size;
+        }
+    }
+    for (const auto& entry : selected) {
+        if (QFileInfo::exists(QDir(destinationFolder).filePath(entry.name))) {
+            outcome.error = QStringLiteral("Already exists: %1").arg(entry.name);
+            return outcome;
+        }
+    }
+    int filesDone = 0;
+    qint64 bytesDone = 0;
+    if (progress) progress({QString(), 0, filesTotal, 0, bytesTotal, 0, 0});
+    for (const auto& item : plan) {
+        if (!control.waitIfPaused()) {
+            outcome.canceled = true;
+            outcome.error = QStringLiteral("Canceled.");
+            return outcome;
+        }
+        const QString destination = QDir(destinationFolder).filePath(item.relative);
+        if (item.directory) {
+            if (!QDir().mkpath(destination)) {
+                outcome.error = QStringLiteral("Could not create %1.").arg(item.relative);
+                return outcome;
+            }
+            continue;
+        }
+        if (progress) progress({item.name, filesDone, filesTotal, bytesDone, bytesTotal, 0, item.size});
+        QDir().mkpath(QFileInfo(destination).absolutePath());
+        const QString temp = destination + QStringLiteral(".mvp-download");
+        QFile::remove(temp);
+        const auto onBytes = [&](qint64 done, qint64) {
+            if (progress) progress({item.name, filesDone, filesTotal,
+                bytesDone + std::min(done, item.size), bytesTotal,
+                std::min(done, item.size), item.size});
+        };
+        const RemoteTransfer downloaded = downloadRemoteFileEx(location, password, item.path, temp,
+            nullptr, nullptr, &control, onBytes, item.version, control.stop.get());
+        if (!downloaded.ok) {
+            QFile::remove(temp);
+            outcome.error = downloaded.error;
+            outcome.authRequired = downloaded.authRequired;
+            outcome.canceled = control.canceled();
+            return outcome;
+        }
+        const QFileInfo info(temp);
+        if (item.size >= 0 && info.size() != item.size) {
+            QFile::remove(temp);
+            outcome.error = QStringLiteral("The downloaded size of %1 did not match.").arg(item.name);
+            return outcome;
+        }
+        QFile::remove(destination);
+        if (!QFile::rename(temp, destination)) {
+            QFile::remove(temp);
+            outcome.error = QStringLiteral("Could not finalize %1.").arg(item.relative);
+            return outcome;
+        }
+        bytesDone += std::max<qint64>(0, item.size);
+        ++filesDone;
+        if (progress) progress({item.name, filesDone, filesTotal, bytesDone, bytesTotal,
+            item.size, item.size});
+    }
+    if (move) {
+        const RemoteTransferOutcome removed = deleteSelectedRemote(location, password, selected,
+            false, control, progress);
+        if (!removed.ok) {
+            outcome.error = removed.error.isEmpty()
+                ? QStringLiteral("Downloaded, but the source could not be removed.") : removed.error;
+            outcome.authRequired = removed.authRequired;
+            return outcome;
+        }
+    }
+    outcome.ok = true;
+    return outcome;
+}
+
+RemoteTransferOutcome importRemoteToVault(const NetworkLocation& location, const QString& password,
+    QVector<RemoteEntry> selected, std::shared_ptr<core::Vault> vault, const qint64 folderId,
+    const TransferControl& control, const TransferProgressFn& progress, bool move) {
+    RemoteTransferOutcome outcome;
+    if (!vault || !vault->is_unlocked()) {
+        outcome.error = QStringLiteral("The local vault is locked.");
+        return outcome;
+    }
+    QVector<TransferEntry> plan;
+    QString planError;
+    bool planAuth = false;
+    outcome = planDownload(location, password, selected, control, &plan, &planError, &planAuth);
+    if (!outcome.ok) return outcome;
+    int filesTotal = 0;
+    qint64 bytesTotal = 0;
+    for (const auto& item : plan) {
+        if (!item.directory) {
+            ++filesTotal;
+            bytesTotal += item.size;
+        }
+    }
+    QHash<QString, std::int64_t> folders;
+    QVector<std::int64_t> createdFolders;
+    folders.insert(QString(), folderId);
+    int filesDone = 0;
+    qint64 bytesDone = 0;
+    if (progress) progress({QString(), 0, filesTotal, 0, bytesTotal, 0, 0});
+    auto fail = [&](const QString& error, bool auth, bool canceled) {
+        if (filesDone == 0) {
+            for (auto it = createdFolders.rbegin(); it != createdFolders.rend(); ++it)
+                (void)vault->remove_folder(*it);
+        }
+        outcome.error = error;
+        outcome.authRequired = auth;
+        outcome.canceled = canceled;
+        return outcome;
+    };
+    for (const auto& item : plan) {
+        if (!control.waitIfPaused()) return fail(QStringLiteral("Canceled."), false, true);
+        const QString parentRel = item.relative.contains('/')
+            ? item.relative.left(item.relative.lastIndexOf('/')) : QString();
+        if (item.directory) {
+            if (progress) progress({item.name, filesDone, filesTotal, bytesDone, bytesTotal, 0, 0});
+            const auto parentId = folders.value(parentRel, -1);
+            if (parentId < 0) return fail(QStringLiteral("Internal folder mapping error."), false, false);
+            auto created = vault->create_folder(parentId, item.name.toStdString());
+            if (!created) {
+                return fail(QString::fromStdString(core::user_message(created.error().code).data()),
+                    false, false);
+            }
+            folders.insert(item.relative, created.value());
+            createdFolders.append(created.value());
+            continue;
+        }
+        if (progress) progress({item.name, filesDone, filesTotal, bytesDone, bytesTotal, 0, item.size});
+        const auto parentId = folders.value(parentRel, -1);
+        if (parentId < 0) return fail(QStringLiteral("Internal folder mapping error."), false, false);
+        auto begun = vault->begin_stream_import(item.name.toUtf8().toStdString(),
+            static_cast<std::uint64_t>(std::max<qint64>(0, item.size)), parentId);
+        if (!begun) {
+            return fail(QString::fromStdString(core::user_message(begun.error().code).data()),
+                false, false);
+        }
+        core::StreamImport import = std::move(begun.value());
+        ImportSink sink(import, control);
+        const auto onBytes = [&](qint64 done, qint64) {
+            if (progress) progress({item.name, filesDone, filesTotal,
+                bytesDone + std::min(done, item.size), bytesTotal,
+                std::min(done, item.size), item.size});
+        };
+        const RemoteTransfer downloaded = downloadRemoteFileEx(location, password, item.path, {},
+            &sink, nullptr, &control, onBytes, item.version, control.stop.get());
+        if (!downloaded.ok) {
+            import.abort();
+            return fail(downloaded.error, downloaded.authRequired, control.canceled());
+        }
+        if (!control.waitIfPaused()) {
+            import.abort();
+            return fail(QStringLiteral("Canceled."), false, true);
+        }
+        auto committed = import.commit();
+        if (!committed) {
+            import.abort();
+            return fail(QStringLiteral("Incomplete download of %1.").arg(item.name), false, false);
+        }
+        bytesDone += std::max<qint64>(0, item.size);
+        ++filesDone;
+        if (progress) progress({item.name, filesDone, filesTotal, bytesDone, bytesTotal,
+            item.size, item.size});
+    }
+    if (move) {
+        const RemoteTransferOutcome removed = deleteSelectedRemote(location, password, selected,
+            false, control, progress);
+        if (!removed.ok) {
+            outcome.error = removed.error.isEmpty()
+                ? QStringLiteral("Imported, but the source could not be removed.") : removed.error;
+            outcome.authRequired = removed.authRequired;
+            return outcome;
+        }
+    }
+    outcome.ok = true;
+    return outcome;
+}
+
+RemoteTransferOutcome copyRemoteEntries(const NetworkLocation& sourceLocation, const QString& sourcePassword,
+    QVector<RemoteEntry> selected, const NetworkLocation& targetLocation, const QString& targetPassword,
+    const QString& targetParent, const TransferControl& control, const TransferProgressFn& progress,
+    bool move) {
+    RemoteTransferOutcome outcome;
+    if (!validRemotePath(targetParent, true)) {
+        outcome.error = QStringLiteral("Invalid destination.");
+        return outcome;
+    }
+    QVector<TransferEntry> plan;
+    QString planError;
+    bool planAuth = false;
+    outcome = planDownload(sourceLocation, sourcePassword, selected, control, &plan, &planError, &planAuth);
+    if (!outcome.ok) return outcome;
+    if (sourceLocation.id == targetLocation.id && sourceLocation.address == targetLocation.address) {
+        for (const auto& entry : selected) {
+            const QString target = remoteChild(targetParent, entry.name);
+            if (target == entry.path || target.startsWith(entry.path + QLatin1Char('/'))) {
+                outcome.error = QStringLiteral("Cannot copy a folder into itself.");
+                return outcome;
+            }
+        }
+    }
+    const RemoteTransferOutcome copied = copyPlannedRemote(sourceLocation, sourcePassword,
+        targetLocation, targetPassword, targetParent, plan, control, progress);
+    if (!copied.ok) return copied;
+    if (move) {
+        const RemoteTransferOutcome removed = deleteSelectedRemote(sourceLocation, sourcePassword,
+            selected, false, control, progress);
+        if (!removed.ok) {
+            outcome.error = removed.error.isEmpty()
+                ? QStringLiteral("Copied, but the source could not be removed.") : removed.error;
+            outcome.authRequired = removed.authRequired;
+            return outcome;
+        }
+    }
+    outcome.ok = true;
+    return outcome;
+}
+
+RemoteTransferOutcome moveRemoteEntry(const NetworkLocation& location, const QString& password,
+    const RemoteEntry& entry, const QString& newParent, const QString& newName,
+    const TransferControl& control, const TransferProgressFn& progress) {
+    RemoteTransferOutcome outcome;
+    if (entry.path.isEmpty() || !validTransferName(entry.name) || !validTransferName(newName)
+        || !validRemotePath(newParent, true)) {
+        outcome.error = QStringLiteral("Choose a name without path separators.");
+        return outcome;
+    }
+    const QString target = remoteChild(newParent, newName);
+    if (target == entry.path) {
+        outcome.ok = true;
+        return outcome;
+    }
+    if (entry.directory && (target == entry.path || target.startsWith(entry.path + QLatin1Char('/')))) {
+        outcome.error = QStringLiteral("Cannot move a folder into itself.");
+        return outcome;
+    }
+    if (progress) progress({entry.name, 0, entry.directory ? 0 : 1, 0, entry.size, 0, entry.size});
+    if (!control.waitIfPaused()) {
+        outcome.canceled = true;
+        outcome.error = QStringLiteral("Canceled.");
+        return outcome;
+    }
+    if (location.protocol == QStringLiteral("smb")) {
+        const QString sourceFull = smbFullPath(location, entry.path);
+        const QString targetFull = smbFullPath(location, target);
+        if (QFileInfo::exists(targetFull)) {
+            outcome.error = QStringLiteral("Already exists: %1").arg(target);
+            return outcome;
+        }
+        const QFileInfo sourceInfo(sourceFull);
+        const bool ok = sourceInfo.isDir() ? QDir().rename(sourceFull, targetFull)
+                                            : QFile::rename(sourceFull, targetFull);
+        if (!ok) {
+            outcome.error = QStringLiteral("Could not move %1. Check permissions and the destination.").arg(entry.name);
+            return outcome;
+        }
+        if (progress) progress({newName, entry.directory ? 0 : 1, entry.directory ? 0 : 1,
+            entry.size, entry.size, entry.size, entry.size});
+        outcome.ok = true;
+        return outcome;
+    }
+    if (location.protocol != QStringLiteral("webdav")) {
+        outcome.error = QStringLiteral("Unsupported network protocol.");
+        return outcome;
+    }
+    QString destUrl = webDavUrl(location.address, target, entry.directory).toString(QUrl::FullyEncoded);
+    QString verbError;
+    const int status = webDavVerb(location, password, QStringLiteral("MOVE"), entry.path,
+        QStringLiteral("Destination: ") + destUrl + QStringLiteral("\r\nOverwrite: F\r\n"), &verbError);
+    if (status == 201 || status == 204) {
+        if (progress) progress({newName, entry.directory ? 0 : 1, entry.directory ? 0 : 1,
+            entry.size, entry.size, entry.size, entry.size});
+        outcome.ok = true;
+        return outcome;
+    }
+    if (status == 401 || status == 403) {
+        outcome.authRequired = true;
+        outcome.error = QStringLiteral("You do not have permission to move %1.").arg(entry.name);
+        return outcome;
+    }
+    if (status == 412 || status == 409) {
+        outcome.error = QStringLiteral("Already exists or the destination folder is missing: %1").arg(target);
+        return outcome;
+    }
+    // A server without MOVE: copy, verify, then remove the original.
+    if (status != 405 && status != 501 && status != 0) {
+        outcome.error = QStringLiteral("Could not move %1 (HTTP %2).").arg(entry.name).arg(status);
+        return outcome;
+    }
+    RemoteEntry renamed = entry;
+    renamed.name = newName;
+    QVector<RemoteEntry> one;
+    one.append(renamed);
+    const RemoteTransferOutcome copied = copyRemoteEntries(location, password, one,
+        location, password, newParent, control, progress, false);
+    if (!copied.ok) return copied;
+    bool auth = false;
+    QString error;
+    if (!deleteRemotePath(location, password, entry.path, entry.directory, false, control,
+            &auth, &error)) {
+        outcome.error = error.isEmpty()
+            ? QStringLiteral("Copied, but the original could not be removed.") : error;
+        outcome.authRequired = auth;
+        return outcome;
+    }
+    outcome.ok = true;
+    return outcome;
+}
+
+RemoteTransferOutcome deleteRemoteEntries(const NetworkLocation& location, const QString& password,
+    QVector<RemoteEntry> selected, const bool permanent,
+    const TransferControl& control, const TransferProgressFn& progress) {
+    return deleteSelectedRemote(location, password, selected, permanent, control, progress);
+}
+
+RemoteTransferOutcome saveRemoteFile(const NetworkLocation& location, const QString& password,
+    const RemoteEntry& entry, const QString& destination,
+    const TransferControl& control, const TransferProgressFn& progress) {
+    RemoteTransferOutcome outcome;
+    if (entry.directory || entry.path.isEmpty() || destination.isEmpty()) {
+        outcome.error = QStringLiteral("Invalid download.");
+        return outcome;
+    }
+    const QString parent = QFileInfo(destination).absolutePath();
+    if (!QDir().mkpath(parent)) {
+        outcome.error = QStringLiteral("Could not create %1.").arg(parent);
+        return outcome;
+    }
+    const QString temp = destination + QStringLiteral(".mvp-download");
+    QFile::remove(temp);
+    if (progress) progress({entry.name, 0, 1, 0, entry.size, 0, entry.size});
+    const auto onBytes = [&](qint64 done, qint64) {
+        if (progress) progress({entry.name, 0, 1, std::min(done, entry.size), entry.size,
+            std::min(done, entry.size), entry.size});
+    };
+    const RemoteTransfer downloaded = downloadRemoteFileEx(location, password, entry.path, temp,
+        nullptr, nullptr, &control, onBytes, entry.version, control.stop.get());
+    if (!downloaded.ok) {
+        QFile::remove(temp);
+        outcome.error = downloaded.error;
+        outcome.authRequired = downloaded.authRequired;
+        outcome.canceled = control.canceled();
+        return outcome;
+    }
+    const QFileInfo info(temp);
+    if (entry.size >= 0 && info.size() != entry.size) {
+        QFile::remove(temp);
+        outcome.error = QStringLiteral("The downloaded size did not match.");
+        return outcome;
+    }
+    QFile::remove(destination);
+    if (!QFile::rename(temp, destination)) {
+        QFile::remove(temp);
+        outcome.error = QStringLiteral("Could not save to %1.").arg(destination);
+        return outcome;
+    }
+    if (progress) progress({entry.name, 1, 1, entry.size, entry.size, entry.size, entry.size});
+    outcome.ok = true;
+    return outcome;
+}
+
+QFuture<RemoteTransferOutcome> saveRemoteFileAsync(NetworkLocation location, QString password,
+    RemoteEntry entry, QString destination, TransferControl control) {
+    return QtConcurrent::run([location = std::move(location), password = std::move(password),
+        entry = std::move(entry), destination = std::move(destination), control] {
+        return saveRemoteFile(location, password, entry, destination, control, {});
+    });
+}
+
+namespace {
+class SmbFileByteSource final : public ByteSource {
+public:
+    explicit SmbFileByteSource(const QString& path) : file_(path) {
+        opened_ = file_.open(QIODevice::ReadOnly);
+        length_ = opened_ ? file_.size() : -1;
+    }
+    bool opened() const { return opened_; }
+    int read(unsigned char* buffer, int size) override {
+        if (!buffer || size <= 0) return 0;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (cancelled_ || !opened_) return -1;
+        const qint64 got = file_.read(reinterpret_cast<char*>(buffer), size);
+        if (got < 0) return -1;
+        return static_cast<int>(got);
+    }
+    std::int64_t seek(std::int64_t offset, int whence) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!opened_) return -1;
+        if (whence == kSeekSize) return length_;
+        if (whence == SEEK_END && length_ < 0) return -1;
+        if (!file_.seek(whenceBase(whence) + offset)) return -1;
+        return file_.pos();
+    }
+    std::int64_t size() const override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return length_;
+    }
+    void cancel() override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        cancelled_ = true;
+    }
+    bool failed() const override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return !opened_;
+    }
+private:
+    qint64 whenceBase(int whence) const {
+        if (whence == SEEK_CUR) return file_.pos();
+        if (whence == SEEK_END) return length_;
+        return 0;
+    }
+    QFile file_;
+    bool opened_{false};
+    bool cancelled_{false};
+    qint64 length_{-1};
+    mutable std::mutex mutex_;
+};
+
+std::shared_ptr<ByteSource> makeCloudStream(const NetworkLocation& location,
+    const QString& password, const RemoteEntry& entry, qint64 bufferBytes, QString* error) {
+    if (location.protocol == QStringLiteral("smb")) {
+        auto file = std::make_shared<SmbFileByteSource>(smbFullPath(location, entry.path));
+        if (!file->opened()) {
+            if (error) *error = QStringLiteral("The shared file could not be opened.");
+            return {};
+        }
+        return file;
+    }
+    if (location.protocol != QStringLiteral("webdav")) {
+        if (error) *error = QStringLiteral("Unsupported network protocol.");
+        return {};
+    }
+    const QUrl url = webDavUrl(location.address, entry.path, false);
+    if (!url.isValid() || url.host().isEmpty()) {
+        if (error) *error = QStringLiteral("The WebDAV address is not valid.");
+        return {};
+    }
+    RemoteStreamSource::Limits limits;
+    limits.buffer_bytes = std::clamp<qint64>(bufferBytes, 256 * 1024, 128LL << 20);
+    limits.allowed_hosts = QStringList{url.host()};
+    limits.require_https = url.scheme() == QStringLiteral("https");
+    limits.allow_custom_port = true;
+    limits.authorization = basicAuthHeader(location.username, password);
+    limits.allow_self_signed = location.allowSelfSigned;
+    limits.expected_size = entry.size > 0 ? entry.size : -1;
+    limits.expected_validator = entry.version.startsWith('"') ? entry.version : QByteArray();
+    limits.stall_timeout_ms = 20000;
+    limits.max_retries = 3;
+    auto source = std::make_shared<RemoteStreamSource>(url, limits);
+    source->start();
+    return source;
+}
+} // namespace
+
+CloudStream openCloudStream(const NetworkLocation& location, const QString& password,
+    const RemoteEntry& entry, const qint64 bufferBytes) {
+    CloudStream result;
+    if (entry.directory || entry.path.isEmpty()) {
+        result.error = QStringLiteral("Not a file.");
+        return result;
+    }
+    result.source = makeCloudStream(location, password, entry, bufferBytes, &result.error);
+    return result;
 }
 
 } // namespace videovault::app

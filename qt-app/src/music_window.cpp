@@ -7,6 +7,7 @@
 #endif
 
 #include "videovault/app/music_window.hpp"
+#include "videovault/app/byte_source.hpp"
 
 #include "videovault/app/media_decoder.hpp"
 #include "videovault/app/local_audio_pipeline.hpp"
@@ -1669,6 +1670,8 @@ void MusicWindow::playQueue(
     const int index) {
     stopWorker();
     coverSerial_.fetch_add(1);
+    cloudMode_ = false;
+    cloudTracks_.clear();
     if (vault_ != vault) {
         art_.clear();
         tags_.clear();
@@ -1689,8 +1692,61 @@ void MusicWindow::playQueue(
     updateTray();
 }
 
+void MusicWindow::playCloudQueue(
+    const std::shared_ptr<videovault::core::Vault>& vault,
+    const NetworkLocation& location,
+    const QString& password,
+    const QVector<RemoteEntry>& entries,
+    int index) {
+    stopWorker();
+    coverSerial_.fetch_add(1);
+    if (vault_ != vault) {
+        art_.clear();
+        tags_.clear();
+        cover_ = QImage();
+        coverId_ = 0;
+        noteProbe_ = std::make_shared<NoteProbe>();
+    }
+    vault_ = vault;
+    cloudMode_ = true;
+    cloudTracks_.clear();
+    tracks_.clear();
+    cloudTracks_.reserve(static_cast<std::size_t>(entries.size()));
+    tracks_.reserve(static_cast<std::size_t>(entries.size()));
+    int start = 0;
+    for (int i = 0; i < entries.size(); ++i) {
+        const auto& entry = entries.at(i);
+        if (entry.directory) continue;
+        if (i == index) start = static_cast<int>(tracks_.size());
+        CloudTrack track;
+        track.location = location;
+        track.password = password;
+        track.path = entry.path;
+        track.name = entry.name;
+        track.version = entry.version;
+        track.size = entry.size;
+        cloudTracks_.push_back(track);
+        tracks_.push_back(MusicTrack{-static_cast<std::int64_t>(cloudTracks_.size()), entry.name});
+    }
+    if (tracks_.empty()) {
+        cloudMode_ = false;
+        return;
+    }
+    index_ = std::clamp(start, 0, static_cast<int>(tracks_.size()) - 1);
+    history_.clear();
+    refillBag();
+    showTrack();
+    startWorker();
+    if (tray_ != nullptr && QSystemTrayIcon::isSystemTrayAvailable()) tray_->show();
+    updateTray();
+    requestCloudMetadata();
+}
+
 void MusicWindow::enqueue(const std::vector<MusicTrack>& tracks, const bool playNext) {
     if (tracks.empty()) {
+        return;
+    }
+    if (cloudMode_) {
         return;
     }
     if (tracks_.empty()) {
@@ -1764,16 +1820,47 @@ void MusicWindow::startWorker() {
     // transitions below deliberately do neither, and keep this output alive.
     if (output_) { output_->stop(); output_->start(sink_); }
     prefetch_ = std::make_unique<LocalAudioPrefetch>();
+    ByteSource* cloudStream = nullptr;
+    if (cloudMode_) {
+        if (index_ < 0 || index_ >= static_cast<int>(cloudTracks_.size())
+            || index_ >= static_cast<int>(tracks_.size())) {
+            paused_.store(true);
+            syncTransport();
+            return;
+        }
+        const auto& track = cloudTracks_[static_cast<std::size_t>(index_)];
+        RemoteEntry entry;
+        entry.name = track.name;
+        entry.path = track.path;
+        entry.size = track.size;
+        entry.version = track.version;
+        const auto opened = openCloudStream(track.location, track.password, entry,
+            4LL * 1024 * 1024);
+        if (!opened.source) {
+            std::lock_guard<std::mutex> guard(errorMutex_);
+            error_ = (opened.error.isEmpty()
+                ? QStringLiteral("This cloud track could not be streamed.") : opened.error).toStdString();
+            workerFinished_.store(true);
+            paused_.store(true);
+            syncTransport();
+            return;
+        }
+        cloudSource_ = opened.source;
+        cloudStream = opened.source.get();
+    }
     prepareNextTrack();
     const auto vault = vault_;
     const auto generation = vault->lock_generation();
     const auto playbackSerial = playbackSerial_.load();
     const auto id = tracks_[static_cast<std::size_t>(index_)].id;
     const auto hint = QByteArray("audio.") + QFileInfo(tracks_[static_cast<std::size_t>(index_)].title).suffix().toLower().toUtf8();
-    worker_ = std::thread([this, vault, generation, id, hint, playbackSerial] {
+    worker_ = std::thread([this, vault, generation, id, hint, playbackSerial, cloudStream] {
         auto reader = std::make_unique<LocalAudioReader>();
         QString error;
-        if (!reader->open(vault, id, hint, &error)) {
+        const bool opened = cloudStream != nullptr
+            ? reader->open_source(cloudStream, hint, &error)
+            : reader->open(vault, id, hint, &error);
+        if (!opened) {
             std::lock_guard<std::mutex> guard(errorMutex_);
             error_ = error.isEmpty() ? "This file has no playable audio." : error.toStdString();
             workerFinished_.store(true);
@@ -1826,7 +1913,18 @@ void MusicWindow::startWorker() {
                 continue;
             }
             const double speed = std::max(0.5, speedMilli_.load() / 1000.0);
-            if (!eof) eof = !reader->read(&samples);
+            if (!eof) {
+                const bool decoded = reader->read(&samples);
+                if (!decoded && cloudStream != nullptr && cloudStream->failed()) {
+                    std::lock_guard<std::mutex> guard(errorMutex_);
+                    const QString message = cloudStream->errorString();
+                    error_ = (message.isEmpty()
+                        ? QStringLiteral("The cloud stream was interrupted.")
+                        : message).toStdString();
+                    break;
+                }
+                eof = !decoded;
+            }
             if (!eof) {
                 std::size_t consumed = 0;
                 auto shaped = stretch_->process(samples.data(), samples.size(), LocalAudioReader::channels, speed, &consumed);
@@ -1892,9 +1990,11 @@ void MusicWindow::startWorker() {
 void MusicWindow::stopWorker() {
     playbackSerial_.fetch_add(1);
     stop_.store(true);
+    if (cloudSource_) cloudSource_->cancel();
     // No processEvents here: re-entering playback while joining the same worker
     // used to mutate tracks_/vault_ beneath a newly started decode thread.
     if (worker_.joinable()) worker_.join();
+    cloudSource_.reset();
     prefetch_.reset(); // joins preparation before releasing plaintext/session
     {
         std::lock_guard<std::mutex> guard(chainMutex_);
@@ -1908,6 +2008,15 @@ void MusicWindow::stopWorker() {
 void MusicWindow::prepareNextTrack() {
     invalidateNextTrack();
     if (!adoptingTrack_) adoptPendingTrack(false);
+    if (cloudMode_) {
+        std::lock_guard<std::mutex> guard(chainMutex_);
+        nextTrack_ = {};
+        nextTrack_.index = -1;
+        nextTrack_.updating = false;
+        nextTrack_.ticket = ++nextTicket_;
+        if (prefetch_) prefetch_->cancel();
+        return;
+    }
     NextTrack next;
     next.ticket = ++nextTicket_;
     const int count = static_cast<int>(tracks_.size());
@@ -2154,6 +2263,7 @@ void MusicWindow::seekTo(const std::int64_t ms) {
 }
 
 void MusicWindow::requestCovers() {
+    if (cloudMode_) return;
     if (!vault_ || tracks_.empty() || !noteProbe_) {
         return;
     }
@@ -2224,6 +2334,55 @@ void MusicWindow::requestCovers() {
                 if (self->playlist_ != nullptr) {
                     self->playlist_->setArt(id, QPixmap::fromImage(image));
                 }
+            }, Qt::QueuedConnection);
+        }
+    });
+}
+
+void MusicWindow::requestCloudMetadata() {
+    if (!cloudMode_ || cloudTracks_.empty()) return;
+    const int serial = coverSerial_.fetch_add(1) + 1;
+    const auto tracks = cloudTracks_;
+    QPointer<MusicWindow> self(this);
+    QtConcurrent::run([self, serial, tracks] {
+        for (int i = 0; i < static_cast<int>(tracks.size()); ++i) {
+            if (self.isNull() || self->coverSerial_.load() != serial) return;
+            const auto& track = tracks[static_cast<std::size_t>(i)];
+            RemoteEntry entry;
+            entry.name = track.name;
+            entry.path = track.path;
+            entry.size = track.size;
+            entry.version = track.version;
+            const RemoteProbe probe = probeRemoteEntry(track.location, track.password, entry,
+                128, nullptr, false);
+            if (!probe.ok) continue;
+            QImage cover = probe.image;
+            if (!cover.isNull())
+                cover = cover.scaled(80, 80, Qt::KeepAspectRatioByExpanding, Qt::FastTransformation);
+            const std::int64_t id = -static_cast<std::int64_t>(i + 1);
+            QMetaObject::invokeMethod(self.data(), [self, serial, id, probe, cover] {
+                if (self.isNull() || self->coverSerial_.load() != serial) return;
+                if (!probe.title.isEmpty() || !probe.artist.isEmpty() || !probe.album.isEmpty()) {
+                    SongTags tags;
+                    tags.title = probe.title;
+                    tags.artist = probe.artist;
+                    tags.album = probe.album;
+                    self->tags_[id] = tags;
+                }
+                if (!cover.isNull()) {
+                    self->art_[id] = cover;
+                    if (!self->tracks_.empty()
+                        && self->tracks_[static_cast<std::size_t>(self->index_)].id == id) {
+                        self->cover_ = cover;
+                        self->coverId_ = id;
+                        self->updateTray();
+                    }
+                    if (self->playlist_ != nullptr)
+                        self->playlist_->setArt(id, QPixmap::fromImage(cover));
+                }
+                if (!self->tracks_.empty()
+                    && self->tracks_[static_cast<std::size_t>(self->index_)].id == id)
+                    self->applySong();
             }, Qt::QueuedConnection);
         }
     });
@@ -2329,6 +2488,8 @@ void MusicWindow::refreshClock() {
         if (output_) output_->stop();
         sink_->clear();
         tracks_.clear(); art_.clear(); tags_.clear();
+        cloudMode_ = false;
+        cloudTracks_.clear();
         cover_ = QImage(); coverId_ = 0;
         paused_.store(true); sampleRate_.store(0);
         durationMs_.store(0); consumedFrames_.store(0); originMs_.store(0);
@@ -2402,6 +2563,17 @@ void MusicWindow::refreshClock() {
 }
 
 void MusicWindow::onTrackEnded() {
+    // Cloud tracks stream without the local gapless prefetch, so advance the
+    // queue here when another track is available (repeat-off at the end still
+    // parks the player like the local queue).
+    if (cloudMode_) {
+        if (repeat_ == 1) {
+            showTrack();
+            startWorker();
+            return;
+        }
+        if (nextAvailable() && advance(1)) return;
+    }
     // The decode worker already chains successors before the sink drains.
     // This is a terminal EOF, not a timer-driven restart of the next track.
     terminalEnded_ = true;
@@ -3091,6 +3263,8 @@ void MusicWindow::closeEvent(QCloseEvent* event) {
     sink_->clear();
     paused_.store(true);
     tracks_.clear(); art_.clear(); tags_.clear();
+    cloudMode_ = false;
+    cloudTracks_.clear();
     vault_.reset(); cover_ = QImage(); coverId_ = 0;
     durationMs_.store(0); consumedFrames_.store(0); originMs_.store(0);
     applySong(); syncTransport();

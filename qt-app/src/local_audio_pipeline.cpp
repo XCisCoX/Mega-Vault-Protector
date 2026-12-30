@@ -23,8 +23,10 @@ struct LocalAudioReader::Impl {
     std::shared_ptr<core::Vault> vault;
     std::uint64_t generation{0};
     bool eof{false};
+    bool sourceMode{false};
     ~Impl() { swr_free(&resampler); }
     bool valid() const {
+        if (sourceMode) return true;
         return vault && vault->is_unlocked() && vault->lock_generation() == generation;
     }
 };
@@ -41,6 +43,27 @@ bool LocalAudioReader::open(const std::shared_ptr<core::Vault>& vault, std::int6
     p.decoder.set_stream_cache_bytes(1U << 20);
     if (!p.decoder.open(vault, id, error, hint.isEmpty() ? nullptr : hint.constData())
         || !p.decoder.has_audio() || !p.valid()) return false;
+    const int status = core::ffmpeg_compat::make_stereo_rate_resampler(
+        &p.resampler, rate, p.decoder.audio_sample_rate());
+    if (status < 0 || !p.resampler || swr_init(p.resampler) < 0) {
+        if (error) *error = QStringLiteral("Could not prepare the audio resampler.");
+        return false;
+    }
+    return true;
+}
+
+bool LocalAudioReader::open_source(ByteSource* source, const QByteArray& hint, QString* error) {
+    impl_ = std::make_unique<Impl>();
+    auto& p = *impl_;
+    if (source == nullptr) {
+        if (error) *error = QStringLiteral("No audio stream was supplied.");
+        return false;
+    }
+    p.sourceMode = true;
+    p.decoder.prepare_for_audio();
+    p.decoder.set_stream_cache_bytes(1U << 20);
+    if (!p.decoder.open_source(source, error, hint.isEmpty() ? nullptr : hint.constData())
+        || !p.decoder.has_audio()) return false;
     const int status = core::ffmpeg_compat::make_stereo_rate_resampler(
         &p.resampler, rate, p.decoder.audio_sample_rate());
     if (status < 0 || !p.resampler || swr_init(p.resampler) < 0) {

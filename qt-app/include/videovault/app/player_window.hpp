@@ -19,6 +19,7 @@
 class QVariantAnimation;
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -34,6 +35,10 @@ class QEvent;
 class QKeyEvent;
 class QMouseEvent;
 class QShowEvent;
+
+namespace videovault::app {
+class ByteSource;
+}
 
 namespace videovault::app {
 
@@ -261,6 +266,14 @@ public:
         setCursor(Qt::PointingHandCursor);
     }
 
+    // Buffered-ahead fraction for progressive network playback (0..1).
+    void setBuffered(const double fraction) {
+        const double clamped = std::clamp(fraction, 0.0, 1.0);
+        if (std::abs(buffered_ - clamped) < 0.0005) return;
+        buffered_ = clamped;
+        update();
+    }
+
 protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
@@ -274,10 +287,15 @@ protected:
             : 0.0;
         const int fill_w = static_cast<int>(width() * fraction);
 
-        // Base track and played portion.
+        // Base track, buffered-ahead band, and played portion.
         painter.setPen(Qt::NoPen);
         painter.setBrush(QColor(255, 255, 255, 46));
         painter.drawRoundedRect(QRect(0, track_y, width(), track_h), track_h / 2, track_h / 2);
+        const int buffered_w = static_cast<int>(width() * buffered_);
+        if (buffered_w > fill_w) {
+            painter.setBrush(QColor(255, 255, 255, 88));
+            painter.drawRoundedRect(QRect(0, track_y, buffered_w, track_h), track_h / 2, track_h / 2);
+        }
         if (fill_w > 0) {
             painter.setBrush(QColor(255, 255, 255, 230));
             painter.drawRoundedRect(QRect(0, track_y, fill_w, track_h), track_h / 2, track_h / 2);
@@ -338,6 +356,7 @@ private:
         return minimum() + int(fraction * (double(maximum()) - minimum()));
     }
     bool hovered_{false};
+    double buffered_{0.0};
 };
 
 // PotPlayer-style window with a worker-thread decode pipeline: the worker
@@ -353,14 +372,21 @@ public:
         std::int64_t video_id,
         const QString& title,
         QWidget* parent = nullptr,
-        bool stillImage = false);
+        bool stillImage = false,
+        bool deferred = false);
     ~PlayerWindow() override;
     void playVideo(std::shared_ptr<videovault::core::Vault> vault, std::int64_t video_id);
+    // Progressive playback from any ByteSource (authenticated cloud range
+    // stream). The source is cancelled before the decode worker is joined.
+    void playSource(std::shared_ptr<ByteSource> source, const QString& title,
+        const QString& hintName = {});
     // Same file, from the start, without opening it again.
     void restartFromStart();
     // A still picture. Decrypts the package in chunks, like the video stream,
     // then shows it in the image viewer instead of the playback clock.
     void playStill(std::shared_ptr<videovault::core::Vault> vault, std::int64_t video_id);
+    // A fully decoded remote image (already fetched off the UI thread).
+    void playStillImage(const QImage& image, const QString& title);
     void presentClip(const QString& title, int index, int count, bool hasPrevious, bool hasNext);
     std::int64_t videoId() const { return video_id_; }
     // 0 off, 1 repeat the library, 2 repeat this file.
@@ -389,6 +415,12 @@ signals:
     void previousRequested();
     void nextRequested();
     void playbackFinished();
+    // A remote stream could not be opened; the shell may retry with an
+    // encrypted temporary download.
+    void sourceOpenFailed(const QString& error);
+    // Emitted before the dialog closes so the shell can switch away from the
+    // dying widget while it is still alive.
+    void windowClosed();
 
 protected:
     void resizeEvent(QResizeEvent* event) override;
@@ -402,7 +434,8 @@ protected:
 
 private:
     friend struct PlayerWindowTestAccess;
-    void resetPlayback(std::shared_ptr<videovault::core::Vault> vault, std::int64_t video_id, bool startVideo);
+    void resetPlayback(std::shared_ptr<videovault::core::Vault> vault, std::int64_t video_id, bool startVideo,
+        std::shared_ptr<ByteSource> remote = {}, QString remoteHint = {});
     void workerLoop();
     void publishFrame(const QImage& image, std::int64_t pts_ms);
     void presentLatestFrame();
@@ -454,6 +487,11 @@ private:
     std::shared_ptr<videovault::core::Vault> vault_;
     std::int64_t video_id_{0};
     MediaDecoder decoder_;
+    std::shared_ptr<ByteSource> remoteSource_;
+    QString remoteHint_;
+    bool remoteMode_{false};
+    bool bufferingOverlayShown_{false};
+    bool remoteFailureShown_{false};
 
     VideoSurface* surface_{nullptr};
     // Overlay chrome drawn on top of the video (direct children of the

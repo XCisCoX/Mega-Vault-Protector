@@ -3,10 +3,14 @@
 #include <QDateTime>
 #include <QDialog>
 #include <QFuture>
+#include <QImage>
 #include <QTemporaryDir>
 #include <atomic>
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <QString>
+#include <QStringList>
 #include <QVector>
 #include <QWidget>
 
@@ -16,6 +20,7 @@ class QListWidget;
 class QListWidgetItem;
 
 namespace videovault::core { class Vault; }
+namespace videovault::app { class ByteSource; class RemoteStreamSource; }
 
 namespace videovault::app {
 
@@ -50,6 +55,7 @@ struct RemoteEntry {
     bool directory{false};
     qint64 size{0};
     QDateTime modified;
+    QByteArray version;    // ETag when the server supplies one; never a password
 };
 
 // One opened file. The temporary vault owns an encrypted copy and never
@@ -64,17 +70,138 @@ struct CloudDocument {
     qint64 id{0};
     QString load(const std::atomic_bool& canceled, const QByteArray* initial = nullptr);
     QString save(const QByteArray& bytes);
+    // Notes and text files do not need an encrypted temporary vault: read the
+    // bytes through authenticated ranges and save them with If-Match.
+    struct Text {
+        QString body;
+        bool truncated{false};
+        bool authRequired{false};
+        QString error;
+    };
+    Text loadText(const std::atomic_bool& canceled, std::uint64_t cap = 2U * 1024U * 1024U);
 };
 
 struct RemoteListing {
     QString path;
     QVector<RemoteEntry> entries;
     bool canManage{false};
+    // The server advertises a thumbnail endpoint (for example Mega Vault
+    // Network with FFmpeg installed). Absent servers use client-side probes.
+    bool thumbnails{false};
     qint64 used{-1};
     qint64 available{-1};
     QString error;
     bool authRequired{false};
 };
+
+// Transfer progress reported from a worker thread. The UI marshals it to the
+// main thread; no Qt widgets are touched here.
+struct TransferProgress {
+    QString currentFile;
+    int filesDone{0};
+    int filesTotal{0};
+    qint64 bytesDone{0};
+    qint64 bytesTotal{0};
+    qint64 currentDone{0};
+    qint64 currentTotal{0};
+};
+
+// Cooperative cancel/pause shared with long transfers and cloud playback.
+struct TransferControl {
+    std::shared_ptr<std::atomic_bool> stop;
+    std::shared_ptr<std::atomic_bool> paused;
+    bool canceled() const { return stop && stop->load(); }
+    // Returns false when canceled. Sleeps while paused.
+    bool waitIfPaused() const;
+};
+
+struct RemoteTransferOutcome {
+    bool ok{false};
+    bool canceled{false};
+    bool authRequired{false};
+    QString error;
+};
+
+// Result of probing one remote file for listing metadata/thumbnail. The UI
+// classifies `head` with the same sniffing used by the local gallery.
+struct RemoteProbe {
+    bool ok{false};
+    bool authRequired{false};
+    bool rangeSupported{false};
+    QString error;
+    QByteArray head;
+    QImage image;
+    bool imageIsCover{false};
+    bool hasMedia{false};
+    QString title;
+    QString artist;
+    QString album;
+    qint64 durationMs{0};
+    int width{0};
+    int height{0};
+    QString codec;
+};
+
+using TransferProgressFn = std::function<void(const TransferProgress&)>;
+
+RemoteProbe probeRemoteEntry(const NetworkLocation& location, const QString& password,
+    const RemoteEntry& entry, int maxEdge, const std::atomic_bool* cancel = nullptr,
+    bool fullMetadata = true);
+// Cheap range probe: true when the server answers byte ranges with 206.
+bool remoteSupportsRanges(const NetworkLocation& location, const QString& password,
+    const RemoteEntry& entry, QString* error = nullptr, bool* authRequired = nullptr);
+// First bytes through an authenticated range GET (used for sniffing).
+QByteArray fetchRemoteRange(const NetworkLocation& location, const QString& password,
+    const QString& path, qint64 offset, qint64 length, QString* error = nullptr,
+    bool* authRequired = nullptr, bool* rangeHonoured = nullptr);
+// One authenticated thumbnail by path, only for servers advertising the
+// endpoint. Returns a null image when unsupported.
+QImage fetchRemoteThumbnail(const NetworkLocation& location, const QString& password,
+    const QString& path, int maxEdge, QString* error = nullptr);
+
+// Unified transfers. Every operation reports bounded progress, honours cancel
+// and never deletes a source until the destination has been verified.
+RemoteTransferOutcome uploadRemotePaths(const NetworkLocation& location, const QString& password,
+    const QString& parent, const QStringList& paths, const QString& newFolder,
+    const TransferControl& control, const TransferProgressFn& progress);
+RemoteTransferOutcome uploadRemoteVault(const NetworkLocation& location, const QString& password,
+    const QString& parent, std::shared_ptr<core::Vault> vault, QVector<qint64> ids,
+    const TransferControl& control, const TransferProgressFn& progress, bool move = false);
+RemoteTransferOutcome downloadRemoteToFolder(const NetworkLocation& location, const QString& password,
+    QVector<RemoteEntry> selected, const QString& destinationFolder,
+    const TransferControl& control, const TransferProgressFn& progress, bool move = false);
+RemoteTransferOutcome importRemoteToVault(const NetworkLocation& location, const QString& password,
+    QVector<RemoteEntry> selected, std::shared_ptr<core::Vault> vault, qint64 folderId,
+    const TransferControl& control, const TransferProgressFn& progress, bool move = false);
+RemoteTransferOutcome copyRemoteEntries(const NetworkLocation& sourceLocation, const QString& sourcePassword,
+    QVector<RemoteEntry> selected, const NetworkLocation& targetLocation, const QString& targetPassword,
+    const QString& targetParent, const TransferControl& control, const TransferProgressFn& progress,
+    bool move = false);
+RemoteTransferOutcome moveRemoteEntry(const NetworkLocation& location, const QString& password,
+    const RemoteEntry& entry, const QString& newParent, const QString& newName,
+    const TransferControl& control, const TransferProgressFn& progress);
+RemoteTransferOutcome deleteRemoteEntries(const NetworkLocation& location, const QString& password,
+    QVector<RemoteEntry> selected, bool permanent,
+    const TransferControl& control, const TransferProgressFn& progress);
+RemoteTransferOutcome saveRemoteFile(const NetworkLocation& location, const QString& password,
+    const RemoteEntry& entry, const QString& destination,
+    const TransferControl& control, const TransferProgressFn& progress);
+QFuture<RemoteTransferOutcome> saveRemoteFileAsync(NetworkLocation location, QString password,
+    RemoteEntry entry, QString destination, TransferControl control);
+// Persistent mapping/cache directories for network vaults.
+QString networkCacheDirectory(const QString& locationId);
+
+// Starts a progressive playback source for one cloud file. Must be called on
+// the UI thread (RemoteStreamSource owns its event-loop pump there). WebDAV
+// uses authenticated range requests; SMB uses a direct random-access reader.
+// The returned source is null when the file cannot be streamed.
+struct CloudStream {
+    std::shared_ptr<ByteSource> source;
+    bool authRequired{false};
+    QString error;
+};
+CloudStream openCloudStream(const NetworkLocation& location, const QString& password,
+    const RemoteEntry& entry, qint64 bufferBytes = 16LL * 1024 * 1024);
 
 struct RemoteTransfer {
     bool ok{false};
@@ -164,6 +291,9 @@ public:
     qint64 usedBytes() const { return used_; }
     qint64 availableBytes() const { return available_; }
     bool canManage() const { return canManage_; }
+    bool canDelete() const { return canManage_ || location_.protocol == QStringLiteral("smb"); }
+    bool hasServerThumbnails() const { return thumbnails_; }
+    QByteArray serverVersion(const QString& path) const;
     QFuture<NetworkImport> trash(QVector<RemoteEntry> selected, std::shared_ptr<std::atomic_bool> canceled) const;
     bool loading() const { return listing_; }
     QString error() const { return error_; }
@@ -183,6 +313,7 @@ private:
     qint64 used_{-1};
     qint64 available_{-1};
     bool canManage_{false};
+    bool thumbnails_{false};
     bool listing_{false};
     bool transferring_{false};
     int listGeneration_{0};

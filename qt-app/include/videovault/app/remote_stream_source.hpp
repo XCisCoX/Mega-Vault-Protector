@@ -29,6 +29,17 @@ public:
         // HTTP only for explicitly enabled loopback test fixtures.
         bool require_https = true;
         bool require_flac = false;
+        // Authenticated WebDAV shares: Basic header sent on every request.
+        QByteArray authorization;
+        bool allow_self_signed = false;
+        // WebDAV servers commonly listen on a non-default HTTPS port. The
+        // host must still be in allowed_hosts; redirects stay on the origin.
+        bool allow_custom_port = false;
+        // When the listing supplied a size/ETag, refuse a response for a
+        // different version so ranges can never be mixed across edits.
+        qint64 expected_size = -1;
+        QByteArray expected_validator;
+        int max_retries = 3;
     };
     using Progress = std::function<void(qint64, qint64)>;
     using Failure = std::function<void(const QString&)>;
@@ -48,9 +59,14 @@ public:
     QString contentType() const;
     QUrl finalUrl() const;
     bool honours_ranges() const;
-    bool failed() const;
+    bool failed() const override;
     bool complete() const;
-    QString errorString() const;
+    QString errorString() const override;
+    bool buffering() const override;
+    bool retrying() const override;
+    std::int64_t buffered_until() const override;
+    QString content_type() const override { return contentType(); }
+    QByteArray validator() const;
     qint64 received_bytes() const;
     qint64 buffered_bytes() const;
     qint64 bytes_served() const;
@@ -73,6 +89,8 @@ private:
     void accept_bytes(const char*, qint64);
     void finish_response(const QString&);
     void fail(const QString&);
+    void schedule_retry(const QString&);
+    bool same_origin(const QUrl&) const;
     void abort_request_now();
     bool host_allowed(const QUrl&) const;
     int take_locked(unsigned char*, int);
@@ -90,7 +108,11 @@ private:
     std::int64_t response_end_ = -1, eof_offset_ = -1;
     bool started_ = false, cancelled_ = false, complete_ = false, failed_ = false;
     bool range_ignored_ = false, headers_done_ = false, reader_waiting_ = false;
+    bool retrying_ = false;
+    qint64 retry_at_ms_ = 0;
+    int failures_ = 0;
     int redirects_ = 0;
+    QUrl origin_;
     qint64 last_activity_ms_ = 0;
     QString error_, content_type_;
     QUrl final_url_;

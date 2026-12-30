@@ -4,6 +4,7 @@
 // Copyright Telegram Desktop contributors; GPL-3.0-or-later.
 // See qt-app/third_party/telegram-player/{NOTICE,LICENSE,LEGAL} for attribution.
 // The vault decoder/worker and photo transform implementation remain local.
+#include "videovault/app/byte_source.hpp"
 #include "videovault/app/icons.hpp"
 #include "videovault/app/player_window.hpp"
 #include "videovault/app/telegram_video_chrome.hpp"
@@ -495,7 +496,8 @@ PlayerWindow::PlayerWindow(
     const std::int64_t video_id,
     const QString& title,
     QWidget* parent,
-    const bool stillImage)
+    const bool stillImage,
+    const bool deferred)
     : QDialog(parent), vault_(vault), video_id_(video_id), title_(title) {
     setWindowTitle(title);
     resize(960, 620);
@@ -1006,7 +1008,9 @@ PlayerWindow::PlayerWindow(
     timer_.setInterval(16);
     timer_.setTimerType(Qt::PreciseTimer);
     connect(&timer_, &QTimer::timeout, this, [this] { tick(); });
-    if (stillImage) {
+    if (deferred) {
+        // The cloud shell supplies the source after construction.
+    } else if (stillImage) {
         playStill(vault, video_id);
     } else {
         timer_.start();
@@ -1020,10 +1024,12 @@ PlayerWindow::~PlayerWindow() {
     qApp->removeEventFilter(this);
     timer_.stop();
     quit_.store(true);
+    if (remoteSource_) remoteSource_->cancel();
     if (worker_.joinable()) {
         worker_.join();
     }
     decoder_.close();
+    remoteSource_.reset();
     if (audioOutput_ != nullptr) {
         audioOutput_->stop();
     }
@@ -1034,8 +1040,43 @@ void PlayerWindow::playVideo(std::shared_ptr<videovault::core::Vault> vault, std
     resetPlayback(std::move(vault), video_id, true);
 }
 
+void PlayerWindow::playSource(std::shared_ptr<ByteSource> source, const QString& title,
+    const QString& hintName)
+{
+    if (!source) return;
+    resetPlayback({}, 0, true, std::move(source), hintName);
+    if (!title.isEmpty()) {
+        title_ = title;
+        setWindowTitle(title_);
+    }
+}
+
+void PlayerWindow::playStillImage(const QImage& image, const QString& title)
+{
+    resetPlayback({}, 0, false);
+    playing_.store(false);
+    ended_.store(false);
+    imageModeFlag_.store(true);
+    {
+        std::lock_guard<std::mutex> guard(frameMutex_);
+        latestFrame_ = image;
+    }
+    ++stillEpoch_;
+    surface_->setText({});
+    surface_->setFrame(image);
+    enterImageMode();
+    resetImageFit();
+    updateZoomLabel();
+    updateImageInfo();
+    if (!title.isEmpty()) {
+        title_ = title;
+        setWindowTitle(title_);
+    }
+}
+
 void PlayerWindow::resetPlayback(std::shared_ptr<videovault::core::Vault> vault,
-    const std::int64_t video_id, const bool startVideo)
+    const std::int64_t video_id, const bool startVideo,
+    std::shared_ptr<ByteSource> remote, QString remoteHint)
 {
     static_cast<PlayerGlass*>(controlsOverlay_)->reveal();
     static_cast<PlayerGlass*>(topOverlay_)->reveal();
@@ -1045,12 +1086,17 @@ void PlayerWindow::resetPlayback(std::shared_ptr<videovault::core::Vault> vault,
     // afterwards or the new worker would exit on its first loop check.
     quit_.store(true);
     timer_.stop();
+    if (remoteSource_) remoteSource_->cancel();
     if (worker_.joinable()) {
         worker_.join();
     }
     quit_.store(false);
 
     decoder_.close();
+    remoteSource_.reset();
+    remoteMode_ = false;
+    remoteFailureShown_ = false;
+    bufferingOverlayShown_ = false;
     if (audioOutput_ != nullptr) {
         audioOutput_->stop();
         audioOutput_->deleteLater();
@@ -1133,6 +1179,7 @@ void PlayerWindow::resetPlayback(std::shared_ptr<videovault::core::Vault> vault,
     positionSlider_->setRange(0, 1);
     positionSlider_->setValue(0);
     positionSlider_->setEnabled(true);
+    if (auto* slider = static_cast<SeekSlider*>(positionSlider_)) slider->setBuffered(0.0);
     playButton_->setEnabled(true);
     positionLabel_->setText(QStringLiteral("0:00"));
     timeLeftLabel_->setText(QString(QChar(0x2212)) + QStringLiteral("0:00"));
@@ -1148,6 +1195,9 @@ void PlayerWindow::resetPlayback(std::shared_ptr<videovault::core::Vault> vault,
     // constructor — connecting again here would run tick() twice per tick.
     vault_ = std::move(vault);
     video_id_ = video_id;
+    remoteSource_ = std::move(remote);
+    remoteHint_ = std::move(remoteHint);
+    remoteMode_ = bool(remoteSource_);
     ++stillEpoch_;
     if (startVideo) {
         timer_.setInterval(16);
@@ -1229,6 +1279,8 @@ void PlayerWindow::resizeEvent(QResizeEvent* event) {
 
 void PlayerWindow::closeEvent(QCloseEvent* event) {
     timer_.stop();
+    if (remoteSource_) remoteSource_->cancel();
+    emit windowClosed();
     QDialog::closeEvent(event);
 }
 
@@ -1796,13 +1848,24 @@ bool PlayerWindow::eventFilter(QObject* watched, QEvent* event) {
 // the UI thread to consume.
 void PlayerWindow::workerLoop() {
     QString open_error;
-    if (!decoder_.open(vault_, video_id_, &open_error)) {
+    const QByteArray hint = remoteHint_.toUtf8();
+    const bool opened = remoteMode_ && remoteSource_
+        ? decoder_.open_source(remoteSource_.get(), &open_error,
+            hint.isEmpty() ? nullptr : hint.constData())
+        : decoder_.open(vault_, video_id_, &open_error);
+    if (!opened) {
         {
             std::lock_guard<std::mutex> guard(errorMutex_);
             openError_ = open_error;
         }
         openFailed_.store(true);
         playing_.store(false);
+        if (remoteMode_) {
+            const QString failure = open_error;
+            QMetaObject::invokeMethod(this, [this, failure] {
+                emit sourceOpenFailed(failure);
+            }, Qt::QueuedConnection);
+        }
         return;
     }
 
@@ -2775,6 +2838,41 @@ void PlayerWindow::tick() {
         positionSlider_->setEnabled(false);
     }
 
+    // Progressive network state: buffering/reconnecting overlay and the
+    // buffered-ahead band on the seek bar.
+    if (remoteSource_ && !imageMode_ && !imageModeFlag_.load()) {
+        if (remoteSource_->failed()) {
+            if (!remoteFailureShown_) {
+                remoteFailureShown_ = true;
+                bufferingOverlayShown_ = true;
+                const QString message = remoteSource_->errorString();
+                surface_->setOverlay(message.isEmpty()
+                    ? QStringLiteral("Playback stopped: the connection was lost.")
+                    : QStringLiteral("Playback stopped: %1").arg(message));
+            }
+        } else {
+            const bool retrying = remoteSource_->retrying();
+            const bool buffering = !retrying && remoteSource_->buffering();
+            const bool show = playing_.load() && !ended_.load() && (retrying || buffering);
+            if (show) {
+                surface_->setOverlay(retrying ? QStringLiteral("Reconnecting…") : QStringLiteral("Buffering…"));
+                bufferingOverlayShown_ = true;
+            } else if (bufferingOverlayShown_) {
+                surface_->clearOverlay();
+                bufferingOverlayShown_ = false;
+            }
+        }
+        if (auto* slider = static_cast<SeekSlider*>(positionSlider_)) {
+            const auto duration = durationMs_.load();
+            double fraction = 0.0;
+            if (duration > 0) {
+                const auto until = remoteSource_->buffered_until();
+                if (until >= 0) fraction = std::clamp(
+                    static_cast<double>(until) / static_cast<double>(duration), 0.0, 1.0);
+            }
+            slider->setBuffered(fraction);
+        }
+    }
     // Transient overlay for a failed seek (the worker logged the reason).
     if (seekErrorPending_.exchange(false)) {
         QString message;

@@ -238,9 +238,18 @@ jobs:
                     "$env:RUNNER_TEMP\openssl11\libcrypto-1_1-x64.dll" $staging
           # Gather Qt platform plugins, styles, ICU, etc.
           & "$env:QT_ROOT_DIR\bin\windeployqt.exe" --release --no-translations "$staging\MegaVaultProtect.exe"
-          # Defensive: the crypto stack and the five FFmpeg DLLs must be in the
-          # package (throw with a clear message if any are missing).
-          foreach ($dll in @("argon2.dll","libsodium.dll","sqlcipher.dll","libcrypto-3-x64.dll","libssl-1_1-x64.dll","libcrypto-1_1-x64.dll","zlib1.dll","avcodec-61.dll","avformat-61.dll","avutil-59.dll","swscale-8.dll","swresample-5.dll")) {
+          # windeployqt 5.12 misses Qt5OpenGL.dll (imported by
+          # Qt5MultimediaWidgets.dll) and never deploys the MSVC runtime. Walk
+          # every PE import and fill in missing DLLs from Qt, vcpkg, OpenSSL,
+          # and the MSVC redistributable directory.
+          & "$env:GITHUB_WORKSPACE\scripts\collect-windows-runtime.ps1" `
+            -StagingDir $staging `
+            -QtBin "$env:QT_ROOT_DIR\bin" `
+            -VcpkgBin "$env:RUNNER_TEMP\vcpkg_installed\x64-windows-release\bin" `
+            -ExtraDirs "$env:RUNNER_TEMP\openssl11"
+          # Defensive: the crypto stack, Qt OpenGL module, MSVC runtime, and
+          # FFmpeg DLLs must all be present in the portable package.
+          foreach ($dll in @("argon2.dll","libsodium.dll","sqlcipher.dll","libcrypto-3-x64.dll","libssl-1_1-x64.dll","libcrypto-1_1-x64.dll","zlib1.dll","avfilter-10.dll","avcodec-61.dll","avformat-61.dll","avutil-59.dll","swscale-8.dll","swresample-5.dll","Qt5OpenGL.dll","msvcp140.dll","vcruntime140.dll","vcruntime140_1.dll")) {
             if (-not (Test-Path "$staging\$dll")) { throw "Missing runtime DLL in package: $dll" }
           }
           Compress-Archive -Path "$staging\*" -DestinationPath "$env:RUNNER_TEMP\MegaVaultProtect-windows-x64.zip" -Force

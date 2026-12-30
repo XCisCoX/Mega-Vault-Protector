@@ -21,6 +21,7 @@
 #include "videovault/app/record_window.hpp"
 #include "videovault/app/music_library.hpp"
 #include "videovault/app/network_directories.hpp"
+#include "videovault/app/proxy_settings.hpp"
 #include "videovault/app/settings_dialog.hpp"
 #include "videovault/app/plugin_host.hpp"
 #include "videovault/app/plugin_tools.hpp"
@@ -55,6 +56,7 @@
 #include <QDragEnterEvent>
 #include <QDragMoveEvent>
 #include <QComboBox>
+#include <QCryptographicHash>
 #include <QCursor>
 #include <QCheckBox>
 #include <QDialog>
@@ -170,6 +172,7 @@ struct MainWindow::GalleryCache {
     QVector<qint64> copiedLocal;
     QVector<RemoteEntry> copiedRemote;
     NetworkLocation copySource;
+    bool copiedRemoteCut{false};
     QHash<QString, QPair<qint64, qint64>> space;
     std::unordered_map<std::int64_t, QPixmap> thumbs;
     std::deque<std::int64_t> thumbOrder;
@@ -179,6 +182,35 @@ struct MainWindow::GalleryCache {
     std::unordered_map<std::int64_t, FileIdentity> kinds;
     // PDFs whose first page was already read or saved this session.
     std::unordered_set<std::int64_t> pdfThumbs;
+};
+
+struct MainWindow::CloudState {
+    struct PathState {
+        QString key;
+        QPixmap pixmap;
+        RemoteProbe probe;
+        FileIdentity identity;
+        bool identityReady{false};
+        bool requested{false};
+        bool finished{false};
+    };
+    QHash<QString, PathState> rows;
+    QStringList queue;
+    QSet<QString> queued;
+    QSet<QString> inFlight;
+    int active{0};
+    std::uint64_t generation{0};
+    std::shared_ptr<std::atomic_bool> cancel;
+    QHash<QString, QPixmap> memory;
+    std::deque<QString> memoryOrder;
+    QStringList loadedOrder;
+    QThreadPool* pool{nullptr};
+    int diskWrites{0};
+    CloudState() {
+        // Concurrency is bounded by CloudState::active; borrowing the global
+        // pool avoids waiting on a network read during app shutdown.
+        pool = QThreadPool::globalInstance();
+    }
 };
 
 namespace {
@@ -197,6 +229,83 @@ constexpr int kShareUsageRole = Qt::UserRole + 25;
 
 bool isSharedLibrary(int kind) {
     return kind == kKindPhone || kind == kKindNetwork || kind == kKindRemoteFolder || kind == kKindRemoteFile;
+}
+
+bool isImageFileName(const QString& name) {
+    const QString suffix = QFileInfo(name).suffix().toLower();
+    static const QStringList kImages = {
+        QStringLiteral("jpg"), QStringLiteral("jpeg"), QStringLiteral("png"),
+        QStringLiteral("webp"), QStringLiteral("bmp"), QStringLiteral("gif"),
+        QStringLiteral("heic"), QStringLiteral("heif"), QStringLiteral("tif"),
+        QStringLiteral("tiff"),
+    };
+    return kImages.contains(suffix);
+}
+
+QString cloudEntryKey(const QString& locationId, const RemoteEntry& entry) {
+    return locationId + QLatin1Char('\n') + entry.path + QLatin1Char('\n')
+        + QString::number(entry.size) + QLatin1Char('\n')
+        + QString::fromLatin1(entry.version) + QLatin1Char('\n')
+        + QString::number(entry.modified.toMSecsSinceEpoch());
+}
+
+#ifdef Q_OS_WIN
+QString cloudDiskCacheFile(const QString& locationId, const QString& key) {
+    const QString dir = QDir(networkCacheDirectory(locationId)).filePath(QStringLiteral("thumbs"));
+    QDir().mkpath(dir);
+    const QString name = QString::fromLatin1(
+        QCryptographicHash::hash(key.toUtf8(), QCryptographicHash::Sha256).toHex());
+    return QDir(dir).filePath(name + QStringLiteral(".bin"));
+}
+
+QImage loadCloudDiskThumbnail(const QString& locationId, const QString& key) {
+    if (!QSettings().value(QStringLiteral("network/thumbnailCache"), true).toBool()) return {};
+    const QString path = cloudDiskCacheFile(locationId, key);
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) return {};
+    const QByteArray sealed = file.readAll();
+    if (sealed.isEmpty() || sealed.size() > 4 * 1024 * 1024) return {};
+    bool ok = false;
+    QByteArray plain = unsealNetworkCredentialStore(sealed, &ok);
+    if (!ok || plain.isEmpty()) return {};
+    QImage image;
+    image.loadFromData(plain, "PNG");
+    return image;
+}
+
+void storeCloudDiskThumbnail(const QString& locationId, const QString& key, const QImage& image) {
+    if (image.isNull() || !QSettings().value(QStringLiteral("network/thumbnailCache"), true).toBool()) return;
+    QByteArray encoded;
+    QBuffer buffer(&encoded);
+    buffer.open(QIODevice::WriteOnly);
+    if (!image.save(&buffer, "PNG") || encoded.isEmpty()) return;
+    buffer.close();
+    bool ok = false;
+    const QByteArray sealed = sealNetworkCredentialStore(encoded, &ok);
+    if (!ok || sealed.isEmpty()) return;
+    QFile file(cloudDiskCacheFile(locationId, key));
+    if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) file.write(sealed);
+}
+#endif
+
+QImage loadCloudDiskThumbnailSafe(const QString& locationId, const QString& key) {
+#ifdef Q_OS_WIN
+    return loadCloudDiskThumbnail(locationId, key);
+#else
+    Q_UNUSED(locationId)
+    Q_UNUSED(key)
+    return {};
+#endif
+}
+
+void storeCloudDiskThumbnailSafe(const QString& locationId, const QString& key, const QImage& image) {
+#ifdef Q_OS_WIN
+    storeCloudDiskThumbnail(locationId, key, image);
+#else
+    Q_UNUSED(locationId)
+    Q_UNUSED(key)
+    Q_UNUSED(image)
+#endif
 }
 // The library's search offers "Search <provider> for ..." as an entry that
 // opens the music provider with those results.
@@ -621,6 +730,7 @@ QString noteFileName(QString name) {
 struct LoadedText {
     QString body;
     bool truncated{false};
+    QString error;
 };
 
 struct TextSaveOutcome {
@@ -795,6 +905,18 @@ FileIdentity identityFromName(const QString& name) {
     };
     identity.route = kPlayable.contains(suffix) ? 1 : 0;
     return identity;
+}
+
+bool isStillImageIdentity(const FileIdentity& identity) {
+    return identity.route == 1
+        && (identity.label.compare(QStringLiteral("Jpeg"), Qt::CaseInsensitive) == 0
+            || identity.label.compare(QStringLiteral("Jpg"), Qt::CaseInsensitive) == 0
+            || identity.label.compare(QStringLiteral("Png"), Qt::CaseInsensitive) == 0
+            || identity.label.compare(QStringLiteral("Gif"), Qt::CaseInsensitive) == 0
+            || identity.label.compare(QStringLiteral("Bmp"), Qt::CaseInsensitive) == 0
+            || identity.label.compare(QStringLiteral("Webp"), Qt::CaseInsensitive) == 0
+            || identity.label.compare(QStringLiteral("Tif"), Qt::CaseInsensitive) == 0
+            || identity.label.compare(QStringLiteral("Tiff"), Qt::CaseInsensitive) == 0);
 }
 
 // Gallery items are recreated from scratch on every refreshGallery() (search
@@ -2102,9 +2224,14 @@ struct VaultOperationResult {
 };
 
 MainWindow::MainWindow(QWidget* parent)
-    : QMainWindow(parent), autoLockTimer_(new QTimer(this)), galleryCache_(std::make_unique<GalleryCache>()) {
+    : QMainWindow(parent), autoLockTimer_(new QTimer(this)),
+      cloudState_(std::make_unique<CloudState>()), galleryCache_(std::make_unique<GalleryCache>()) {
     galleryPool_ = new QThreadPool(this);
     galleryPool_->setMaxThreadCount(2);
+    transferRefreshTimer_ = new QTimer(this);
+    transferRefreshTimer_->setSingleShot(true);
+    transferRefreshTimer_->setInterval(120);
+    connect(transferRefreshTimer_, &QTimer::timeout, this, [this] { refreshTransfers(); });
     setWindowTitle(QStringLiteral("Mega Vault Protect"));
 #if defined(Q_OS_WIN) || (defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID))
     setWindowFlags(Qt::Window | Qt::FramelessWindowHint
@@ -2149,18 +2276,30 @@ MainWindow::MainWindow(QWidget* parent)
             }
             if (peerCopyActive_ && total > 0) {
                 for (auto& job : transfers_) {
-                    if (job.state == PeerTransfer::Running) {
+                    if (job.state == TransferJob::Running && job.kind == TransferJob::Kind::Peer) {
+                        job.bytesDone = done;
+                        job.bytesTotal = total;
                         job.percent = static_cast<int>((done * 100) / total);
                         break;
                     }
                 }
-                refreshTransfers();
+                scheduleTransfersRefresh();
             }
         });
     connect(batchWorker_, &BatchWorker::fileFinished, this,
         [this](const int done, const int total) {
             showStatus(QStringLiteral("%1 %2 / %3…")
                 .arg(batchLabel_, QString::number(done), QString::number(total)), false);
+            if (peerCopyActive_) {
+                for (auto& job : transfers_) {
+                    if (job.state == TransferJob::Running && job.kind == TransferJob::Kind::Peer) {
+                        job.filesDone = done;
+                        job.filesTotal = total;
+                        break;
+                    }
+                }
+                scheduleTransfersRefresh();
+            }
         });
     connect(batchWorker_, &BatchWorker::videoArrived, this,
         [this](const qlonglong id, const QString& name, const qlonglong size,
@@ -2216,6 +2355,13 @@ MainWindow::MainWindow(QWidget* parent)
 }
 
 MainWindow::~MainWindow() {
+    if (cloudState_) {
+        if (cloudState_->cancel) cloudState_->cancel->store(true);
+    }
+    for (auto& job : transfers_) {
+        if (job.stop) job.stop->store(true);
+        if (job.paused) job.paused->store(false);
+    }
     if (pluginMusic_) pluginMusic_->setVault({});
     if (extensionTools_) extensionTools_->stopAndClear();
     closeSync();
@@ -2369,6 +2515,22 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
         }
         if (galleryHasFocus()
             && key->key() == Qt::Key_F2 && key->modifiers() == Qt::NoModifier) {
+            if (networkMode_) {
+                QString path;
+                if (galleryStack_->currentWidget() == detailsTree_) {
+                    auto* item = detailsTree_->currentItem();
+                    if (item != nullptr) path = item->data(0, kRemotePathRole).toString();
+                } else if (iconList_ != nullptr) {
+                    auto* item = iconList_->currentItem();
+                    if (item != nullptr) path = item->data(kRemotePathRole).toString();
+                }
+                if (!path.isEmpty()) {
+                    for (const auto& entry : networkBrowser_->entries()) {
+                        if (entry.path == path) { beginCloudRename(entry); break; }
+                    }
+                }
+                return true;
+            }
             const int kind = selectedGalleryKind();
             if (kind == 1) {
                 const qlonglong role = galleryStack_->currentWidget() == detailsTree_
@@ -4509,10 +4671,15 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
         const auto generation = galleryGeneration_;
         const bool folder = kind == kKindRemoteFolder;
         const bool file = kind == kKindRemoteFile;
-        if (folder || file) menu.quick(tr("Copy"), 9, QStringLiteral("arke/copy"), tr("Ctrl+C"));
-        if (!galleryCache_->copiedLocal.isEmpty())
+        if (folder || file) {
+            menu.quick(tr("Copy"), 9, QStringLiteral("arke/copy"), tr("Ctrl+C"));
+            menu.quick(tr("Cut"), 18, QStringLiteral("arke/cut"), tr("Ctrl+X"));
+            menu.quick(tr("Rename"), 19, QStringLiteral("arke/rename"), tr("F2"));
+        }
+        if (!galleryCache_->copiedLocal.isEmpty() || !galleryCache_->copiedRemote.isEmpty()
+            || !cutItems_.empty())
             menu.quick(folder ? tr("Paste into folder") : tr("Paste"), 10, QStringLiteral("arke/paste"), tr("Ctrl+V"));
-        if ((folder || file) && networkBrowser_->canManage())
+        if ((folder || file) && networkBrowser_->canDelete())
             menu.quick(tr("Delete"), 11, QStringLiteral("arke/trash"), tr("Del"), true);
         if (networkBrowser_->canManage())
             menu.row(tr("Server settings and Trash…"), 12, QStringLiteral("arke/settings"));
@@ -4541,7 +4708,7 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
         if (choice >= 13 && choice <= 15) {
             for (const auto& entry : networkBrowser_->entries()) {
                 if (entry.path != remotePath) continue;
-                if (choice == 15) networkBrowser_->startTransfer(NetworkBrowser::TransferKind::Open, entry);
+                if (choice == 15) beginCloudSystemOpen(entry);
                 else {
                     if (choice == 13 && explorer_ && !galleryPreview_->isVisible()) explorer_->showPreview();
                     prepareCloudFile(entry, choice == 14);
@@ -4557,10 +4724,18 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
         if (choice == 3) {
             for (const auto& entry : networkBrowser_->entries()) {
                 if (entry.path != remotePath) continue;
-                networkBrowser_->startTransfer(NetworkBrowser::TransferKind::Save, entry);
+                beginCloudSaveAs(entry);
                 break;
             }
         }
+        if (choice == 19) {
+            for (const auto& entry : networkBrowser_->entries()) {
+                if (entry.path != remotePath) continue;
+                beginCloudRename(entry);
+                break;
+            }
+        }
+        if (choice == 18) cutSelection();
         if (choice == 4) refreshGallery();
         if (choice == 11) networkTransfer(11, {remotePath});
         else if (choice == 9) copySelection(0, remotePath);
@@ -5007,13 +5182,15 @@ void MainWindow::networkMenu(QWidget* anchor) {
 
 void MainWindow::networkTransfer(int command, QStringList sources) {
     if (!networkMode_ || !vault_ || !vault_->is_unlocked()) return;
-    if (batchBusy_ || networkBrowser_->loading() || !networkBrowser_->error().isEmpty()) {
-        showStatus(tr("Wait for the connected folder to be ready."), true);
-        return;
-    }
-    const auto generation = galleryGeneration_;
+    const auto location = networkBrowser_->location();
+    const QString password = activeNetworkPassword_;
+    const QString remoteLabel = activeNetworkPath_.isEmpty()
+        ? activeNetworkName_ : activeNetworkName_ + QStringLiteral(" / ") + activeNetworkPath_;
+    const QString currentPath = activeNetworkPath_;
+    const auto localVault = vault_;
     QString destination, folder;
     QVector<RemoteEntry> selected;
+    bool permanentDelete = false;
     switch (command) {
     case 5:
         selected = networkSelection();
@@ -5040,8 +5217,8 @@ void MainWindow::networkTransfer(int command, QStringList sources) {
         return;
     }
     case 11: {
-        if (!networkBrowser_->canManage()) {
-            showStatus(tr("This connection does not offer recoverable deletion."), true);
+        if (!networkBrowser_->canDelete()) {
+            showStatus(tr("This connection does not allow deleting."), true);
             return;
         }
         bool all = false;
@@ -5057,13 +5234,18 @@ void MainWindow::networkTransfer(int command, QStringList sources) {
             showStatus(tr("Select the files or folders to delete."), false);
             return;
         }
+        permanentDelete = location.protocol != QStringLiteral("webdav");
         InWindowSheet confirm(this);
-        confirm.setTitle(tr("Move to server Trash?"));
+        confirm.setTitle(permanentDelete ? tr("Delete permanently?") : tr("Move to server Trash?"));
         confirm.setMessage(selected.size() == 1
-            ? tr("Move “%1” to Trash on %2? Restore it from Server settings.").arg(selected.first().name, activeNetworkName_)
-            : tr("Move %1 items and their contents to Trash on %2?").arg(selected.size()).arg(activeNetworkName_));
+            ? (permanentDelete
+                ? tr("Delete “%1” from %2? This cannot be undone.").arg(selected.first().name, activeNetworkName_)
+                : tr("Move “%1” to Trash on %2? Restore it from Server settings.").arg(selected.first().name, activeNetworkName_))
+            : (permanentDelete
+                ? tr("Delete %1 items and their contents from %2? This cannot be undone.").arg(selected.size()).arg(activeNetworkName_)
+                : tr("Move %1 items and their contents to Trash on %2?").arg(selected.size()).arg(activeNetworkName_)));
         auto* cancel = confirm.addButton(tr("Cancel"), 0, false);
-        confirm.addButton(tr("Move to Trash"), 1, true, QStringLiteral("arke/trash"));
+        confirm.addButton(permanentDelete ? tr("Delete") : tr("Move to Trash"), 1, true, QStringLiteral("arke/trash"));
         confirm.setDefaultAction(cancel);
         if (confirm.run() != 1) return;
         break;
@@ -5071,56 +5253,76 @@ void MainWindow::networkTransfer(int command, QStringList sources) {
     case 9:
         if (galleryCache_->copiedLocal.isEmpty() || sources.size() != 1) return;
         break;
-    case 8:
-        folder = QInputDialog::getText(this, tr("New folder"), tr("Folder name")).trimmed();
+    case 8: {
+        InWindowSheet prompt(this);
+        prompt.setTitle(tr("New folder"));
+        prompt.setMessage(tr("Name"));
+        prompt.addTextEntry(QLineEdit::Normal, QString(), tr("Folder name"));
+        prompt.addButton(tr("Cancel"), 0, false, QStringLiteral("x"));
+        prompt.addButton(tr("Create"), 1, true, QStringLiteral("plus"));
+        if (prompt.run() != 1) return;
+        folder = prompt.text().trimmed();
         if (folder.isEmpty()) return;
         break;
+    }
     default: return;
     }
-    if (!networkMode_ || generation != galleryGeneration_ || batchBusy_ || !vault_ || !vault_->is_unlocked()) return;
-    batchBusy_ = true;
-    batchLabel_ = command == 11 ? tr("Moving to Trash") : command == 5 ? tr("Downloading") : command == 8 ? tr("Creating folder") : tr("Uploading");
-    progressBar_->setRange(0, 0);
-    progressBar_->show();
-    importButton_->setEnabled(false);
-    settingsButton_->setEnabled(false);
-    showStatus(batchLabel_ + QStringLiteral("…"), false);
-    networkImportStop_ = std::make_shared<std::atomic_bool>(false);
-    auto* watcher = new QFutureWatcher<NetworkImport>(this);
-    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, command,
-            stop = networkImportStop_, source = activeNetworkId_] {
-        const auto result = watcher->result();
-        watcher->deleteLater();
-        networkImportStop_.reset();
-        const bool ok = !stop->load() && result.error.isEmpty();
-        const auto message = command == 11 ? tr("Moved to server Trash.") : command == 5 ? tr("Download complete.") :
-            command == 8 ? tr("Folder created.") : tr("Upload complete.");
-        finishBatch(ok, ok ? message : stop->load() ? tr("Transfer canceled.") : result.error, 0);
-        if (!ok && networkMode_ && source == activeNetworkId_) {
-            if (result.authRequired) emit networkBrowser_->signInRequested();
-            else if (command != 5) {
-                refreshGallery();
-                if (!result.error.isEmpty()) showStatus(result.error, true);
-            }
-        }
-    });
     if (command == 11) {
-        watcher->setFuture(networkBrowser_->trash(selected, networkImportStop_));
+        const QString title = selected.size() == 1 ? selected.first().name
+            : tr("%1 items").arg(selected.size());
+        enqueueCloudTransfer(title, permanentDelete ? tr("Delete") : tr("Trash"), remoteLabel,
+            permanentDelete ? tr("Deleted") : tr("Server Trash"),
+            [location, password, selected, permanentDelete](const TransferControl& control,
+                    const TransferProgressFn& progress) {
+                return deleteRemoteEntries(location, password, selected, permanentDelete, control, progress);
+            });
+        return;
+    }
+    if (command == 8) {
+        enqueueCloudTransfer(folder, tr("Create folder"), remoteLabel,
+            remoteLabel + QStringLiteral(" / ") + folder,
+            [location, password, parent = currentPath, folder](const TransferControl& control,
+                    const TransferProgressFn& progress) {
+                return uploadRemotePaths(location, password, parent, {}, folder, control, progress);
+            });
         return;
     }
     if (command == 9) {
-        watcher->setFuture(networkBrowser_->uploadVault(sources.first(), vault_, galleryCache_->copiedLocal,
-                                                        networkImportStop_));
+        const QVector<qint64> copied = galleryCache_->copiedLocal;
+        const bool moving = !cutItems_.empty();
+        enqueueCloudTransfer(copied.size() == 1 ? tr("Local item") : tr("%1 local items").arg(copied.size()),
+            moving ? tr("Move") : tr("Upload"), tr("Local vault"), remoteLabel,
+            [location, password, parent = sources.value(0, currentPath), vault = localVault, copied, moving](
+                    const TransferControl& control, const TransferProgressFn& progress) {
+                return uploadRemoteVault(location, password, parent, vault, copied, control, progress, moving);
+            });
+        if (moving) clearCut();
         return;
     }
-    watcher->setFuture(command == 5
-        ? networkBrowser_->prepareImport(selected, networkImportStop_, destination)
-        : networkBrowser_->upload(activeNetworkPath_, sources, folder, networkImportStop_));
+    if (command == 5) {
+        const QString title = selected.size() == 1 ? selected.first().name
+            : tr("%1 items").arg(selected.size());
+        enqueueCloudTransfer(title, tr("Download"), remoteLabel, destination,
+            [location, password, selected, destination](const TransferControl& control,
+                    const TransferProgressFn& progress) {
+                return downloadRemoteToFolder(location, password, selected, destination, control, progress, false);
+            });
+        return;
+    }
+    const QString title = sources.size() == 1 ? QFileInfo(sources.first()).fileName()
+        : tr("%1 items").arg(sources.size());
+    const QString source = sources.size() == 1 ? sources.first()
+        : tr("%1 local items").arg(sources.size());
+    enqueueCloudTransfer(title, tr("Upload"), source, remoteLabel,
+        [location, password, parent = currentPath, sources](const TransferControl& control,
+                const TransferProgressFn& progress) {
+            return uploadRemotePaths(location, password, parent, sources, {}, control, progress);
+        });
 }
 
 void MainWindow::beginNetworkImport() {
     if (!networkMode_ || !vault_ || !vault_->is_unlocked()) return;
-    if (batchBusy_ || networkBrowser_->loading()) {
+    if (networkBrowser_->loading()) {
         showStatus(tr("Wait for the current operation to finish first."), true);
         return;
     }
@@ -5146,49 +5348,21 @@ void MainWindow::beginNetworkImport() {
                                tr("Import %1 selected items").arg(selected.size());
     if (!chooseFolder(title, {}, &destination, tr("Import"))) return;
     if (!networkMode_ || galleryGeneration_ != generation || vault_ != vault || !vault->is_unlocked()) return;
-    if (batchBusy_) {
-        showStatus(tr("Another import is in progress. Try again when it finishes."), true);
-        return;
-    }
-
     importFromShare(std::move(selected), destination, networkBrowser_->location(), activeNetworkPassword_);
 }
 
 void MainWindow::importFromShare(QVector<RemoteEntry> selected, std::int64_t destination,
-                                 const NetworkLocation& location, const QString& password) {
+                                 const NetworkLocation& location, const QString& password, const bool move) {
     const auto vault = vault_;
-    // Keep this batch independent of gallery refreshes and navigation.
-    batchBusy_ = true;
-    networkImportTarget_ = destination;
-    networkImportStop_ = std::make_shared<std::atomic_bool>(false);
-    batchLabel_ = tr("Downloading");
-    progressBar_->setRange(0, 0);
-    progressBar_->show();
-    importButton_->setEnabled(false);
-    importFolderButton_->setEnabled(false);
-    settingsButton_->setEnabled(false);
-    showStatus(tr("Downloading from %1…").arg(location.name), false);
-    auto* watcher = new QFutureWatcher<NetworkImport>(this);
-    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, vault, destination,
-            stop = networkImportStop_, source = location.id] {
-        const auto result = watcher->result();
-        watcher->deleteLater();
-        if (stop->load() || vault != vault_ || !vault->is_unlocked()) {
-            finishBatch(false, tr("Import canceled."), 0);
-            return;
-        }
-        if (!result.error.isEmpty() || result.sources.isEmpty()) {
-            finishBatch(false, result.error.isEmpty() ? tr("No files were downloaded.") : result.error, 0);
-            if (result.authRequired && networkMode_ && activeNetworkId_ == source)
-                emit networkBrowser_->signInRequested();
-            return;
-        }
-        std::vector<std::filesystem::path> sources;
-        for (const auto& path : result.sources) sources.push_back(pathFromText(path));
-        batchBusy_ = false;
-        beginImportTree(std::move(sources), destination, result.staging);
-    });
-    watcher->setFuture(NetworkBrowser::downloadSelection(location, password, std::move(selected), networkImportStop_));
+    const QString title = selected.size() == 1 ? selected.first().name
+        : tr("%1 items").arg(selected.size());
+    const QString source = location.name + (activeNetworkPath_.isEmpty()
+        ? QString() : QStringLiteral(" / ") + activeNetworkPath_);
+    enqueueCloudTransfer(title, move ? tr("Move") : tr("Import"), source, tr("Local vault"),
+        [location, password, selected, vault, destination, move](const TransferControl& control,
+                const TransferProgressFn& progress) {
+            return importRemoteToVault(location, password, selected, vault, destination, control, progress, move);
+        });
 }
 
 void MainWindow::beginImport() {
@@ -7087,6 +7261,22 @@ std::vector<MainWindow::GalleryRow> MainWindow::selectedRows() const {
 
 void MainWindow::captureDragPayload(const bool from_details) {
     dragPayload_.clear();
+    cloudDragPaths_.clear();
+    if (networkMode_) {
+        if (from_details && detailsTree_ != nullptr) {
+            for (auto* item : detailsTree_->selectedItems()) {
+                const QString path = item->data(0, kRemotePathRole).toString();
+                if (!path.isEmpty()) cloudDragPaths_.append(path);
+            }
+        } else if (iconList_ != nullptr) {
+            for (auto* item : iconList_->selectedItems()) {
+                const QString path = item->data(kRemotePathRole).toString();
+                if (!path.isEmpty()) cloudDragPaths_.append(path);
+            }
+        }
+        dragPayloadValid_ = !cloudDragPaths_.isEmpty();
+        return;
+    }
     const auto take = [this](const int kind, const qlonglong role) {
         if (kind == 0 && role > 0) {
             dragPayload_.emplace_back(0, role);
@@ -7112,6 +7302,7 @@ void MainWindow::captureDragPayload(const bool from_details) {
 
 void MainWindow::clearDragPayload() {
     dragPayload_.clear();
+    cloudDragPaths_.clear();
     dragPayloadValid_ = false;
 }
 
@@ -7316,7 +7507,8 @@ void MainWindow::copySelection(qlonglong clickedId, const QString& clickedPath) 
         clearCut();
         galleryCache_->copiedRemote = std::move(selected);
         galleryCache_->copySource = networkBrowser_->location();
-        showStatus(tr("Ready to copy. Open a local folder and press Ctrl+V."), false);
+        galleryCache_->copiedRemoteCut = false;
+        showStatus(tr("Ready to copy. Paste into a local or cloud folder."), false);
     } else {
         auto rows = selectedRows();
         if (clickedId && std::none_of(rows.begin(), rows.end(),
@@ -7333,13 +7525,72 @@ void MainWindow::copySelection(qlonglong clickedId, const QString& clickedPath) 
 }
 
 void MainWindow::pasteCopy(std::int64_t destination, const QString& remotePath) {
-    if (!vault_ || !vault_->is_unlocked() || batchBusy_) return;
+    if (!vault_ || !vault_->is_unlocked()) return;
     if (networkMode_) {
-        if (galleryCache_->copiedLocal.isEmpty()) {
-            showStatus(tr("Copy files or folders from your local vault first."), false);
+        const auto targetLocation = networkBrowser_->location();
+        const QString targetPassword = activeNetworkPassword_;
+        const QString targetParent = remotePath.isEmpty() ? activeNetworkPath_ : remotePath;
+        const QString destinationLabel = activeNetworkName_ + (targetParent.isEmpty()
+            ? QString() : QStringLiteral(" / ") + targetParent);
+        if (!galleryCache_->copiedRemote.isEmpty()) {
+            const auto source = galleryCache_->copySource;
+            NetworkLocation resolved;
+            bool found = false;
+            for (const auto& location : loadNetworkLocations()) {
+                if (location.id != source.id || location.address != source.address
+                    || location.username != source.username || location.protocol != source.protocol) continue;
+                resolved = location;
+                found = true;
+                break;
+            }
+            if (!found) {
+                showStatus(tr("The source connection changed. Copy the items again."), true);
+                return;
+            }
+            QString sourcePassword;
+            if (source.id == activeNetworkId_) {
+                sourcePassword = activeNetworkPassword_;
+            } else if (!lookupNetworkPassword(resolved, &sourcePassword)
+                       && !promptNetworkSignIn(resolved, &sourcePassword)) {
+                return;
+            }
+            const bool moving = galleryCache_->copiedRemoteCut;
+            const auto copied = galleryCache_->copiedRemote;
+            const QString title = copied.size() == 1 ? copied.first().name
+                : tr("%1 items").arg(copied.size());
+            enqueueCloudTransfer(title, moving ? tr("Move") : tr("Copy"), resolved.name,
+                destinationLabel,
+                [resolved, sourcePassword, copied, targetLocation, targetPassword, targetParent, moving](
+                        const TransferControl& control, const TransferProgressFn& progress) {
+                    return copyRemoteEntries(resolved, sourcePassword, copied, targetLocation,
+                        targetPassword, targetParent, control, progress, moving);
+                });
+            if (moving) clearCut();
             return;
         }
-        networkTransfer(9, {remotePath});
+        if (!galleryCache_->copiedLocal.isEmpty() || !cutItems_.empty()) {
+            QVector<qint64> ids;
+            bool moving = false;
+            if (!cutItems_.empty()) {
+                moving = true;
+                for (const auto& row : cutItems_) ids.append(row.second);
+            } else {
+                ids = galleryCache_->copiedLocal;
+            }
+            const auto vault = vault_;
+            const QString title = ids.size() == 1 ? tr("Local item")
+                : tr("%1 local items").arg(ids.size());
+            enqueueCloudTransfer(title, moving ? tr("Move") : tr("Upload"), tr("Local vault"),
+                destinationLabel,
+                [targetLocation, targetPassword, targetParent, vault, ids, moving](
+                        const TransferControl& control, const TransferProgressFn& progress) {
+                    return uploadRemoteVault(targetLocation, targetPassword, targetParent, vault,
+                        ids, control, progress, moving);
+                });
+            if (moving) clearCut();
+            return;
+        }
+        showStatus(tr("Copy files or folders first."), false);
         return;
     }
     if (galleryCache_->copiedRemote.isEmpty()) {
@@ -7353,14 +7604,33 @@ void MainWindow::pasteCopy(std::int64_t destination, const QString& remotePath) 
         QString password;
         const auto vault = vault_;
         if (!lookupNetworkPassword(location, &password) && !promptNetworkSignIn(location, &password)) return;
-        if (vault != vault_ || !vault->is_unlocked() || batchBusy_ || galleryCache_->copiedRemote.isEmpty()) return;
-        importFromShare(galleryCache_->copiedRemote, destination, location, password);
+        if (vault != vault_ || !vault->is_unlocked() || galleryCache_->copiedRemote.isEmpty()) return;
+        const bool moving = galleryCache_->copiedRemoteCut;
+        const auto copied = galleryCache_->copiedRemote;
+        importFromShare(copied, destination, location, password, moving);
+        if (moving) clearCut();
         return;
     }
     showStatus(tr("The source connection changed. Copy the items again."), true);
 }
 
 void MainWindow::cutSelection() {
+    if (networkMode_) {
+        bool all = false;
+        auto selected = networkSelection(&all);
+        if (all || selected.isEmpty()) {
+            showStatus(QStringLiteral("Select files or folders, then press Ctrl+X."), false);
+            return;
+        }
+        clearCut();
+        galleryCache_->copiedRemote = std::move(selected);
+        galleryCache_->copySource = networkBrowser_->location();
+        galleryCache_->copiedRemoteCut = true;
+        applyCutDimming();
+        showStatus(tr("Cut %1 item(s). Ctrl+V moves them; Escape cancels.")
+            .arg(galleryCache_->copiedRemote.size()), false);
+        return;
+    }
     const auto rows = selectedRows();
     if (rows.empty()) {
         showStatus(QStringLiteral("Select files or folders, then press Ctrl+X."), false);
@@ -7397,6 +7667,7 @@ void MainWindow::clearCut() {
     galleryCache_->copiedLocal.clear();
     galleryCache_->copiedRemote.clear();
     galleryCache_->copySource = {};
+    galleryCache_->copiedRemoteCut = false;
     cutItems_.clear();
     cutFolderId_ = 0;
     applyCutDimming();
@@ -7412,11 +7683,18 @@ void MainWindow::applyCutDimming() {
         return false;
     };
     const QBrush dim(QColor(142, 142, 147));
+    const auto cloudCut = [this](const QString& path) {
+        if (!networkMode_ || !galleryCache_->copiedRemoteCut || path.isEmpty()) return false;
+        for (const auto& entry : galleryCache_->copiedRemote)
+            if (entry.path == path) return true;
+        return false;
+    };
     if (detailsTree_ != nullptr) {
         for (int index = 0; index < detailsTree_->topLevelItemCount(); ++index) {
             auto* item = detailsTree_->topLevelItem(index);
             const bool cut = isCut(item->data(0, Qt::UserRole + 12).toInt(),
-                item->data(0, Qt::UserRole).toLongLong());
+                item->data(0, Qt::UserRole).toLongLong())
+                || cloudCut(item->data(0, kRemotePathRole).toString());
             for (int column = 0; column < detailsTree_->columnCount(); ++column) {
                 item->setForeground(column, cut ? dim : QBrush());
             }
@@ -7426,7 +7704,8 @@ void MainWindow::applyCutDimming() {
         for (int index = 0; index < iconList_->count(); ++index) {
             auto* item = iconList_->item(index);
             const bool cut = isCut(item->data(Qt::UserRole + 12).toInt(),
-                item->data(Qt::UserRole).toLongLong());
+                item->data(Qt::UserRole).toLongLong())
+                || cloudCut(item->data(kRemotePathRole).toString());
             item->setData(kCutDimRole, cut);
         }
     }
@@ -7599,13 +7878,69 @@ bool MainWindow::handleExplorerDrag(QObject* watched, QEvent* event) {
     }
     auto* drop = static_cast<QDropEvent*>(event);
     if (networkMode_) {
-        if (on_icons || on_details) {
-            if (event->type() == QEvent::Drop) dropEvent(drop);
-            else if (drop->mimeData()->hasUrls() && !batchBusy_) {
-                drop->setDropAction(Qt::CopyAction);
+        if (!on_icons && !on_details) {
+            drop->ignore();
+            return true;
+        }
+        const bool internal = drop->source() == detailsTree_ || drop->source() == iconList_;
+        const bool external = drop->mimeData()->hasUrls();
+        if (event->type() == QEvent::Drop) {
+            if (external) {
+                dropEvent(drop);
+                return true;
+            }
+            if (internal && !cloudDragPaths_.isEmpty()) {
+                QAbstractItemView* view = on_details
+                    ? static_cast<QAbstractItemView*>(detailsTree_)
+                    : static_cast<QAbstractItemView*>(iconList_);
+                const QModelIndex target = view->indexAt(view->viewport()->mapFromGlobal(QCursor::pos()));
+                QString destination = activeNetworkPath_;
+                if (target.isValid() && target.data(Qt::UserRole + 12).toInt() == kKindRemoteFolder)
+                    destination = target.data(kRemotePathRole).toString();
+                const QStringList dragged = cloudDragPaths_;
+                cloudDragPaths_.clear();
+                // Rebuild from the captured paths only (the selection may have moved).
+                QVector<RemoteEntry> selected;
+                for (const auto& entry : networkBrowser_->entries())
+                    if (dragged.contains(entry.path)) selected.append(entry);
+                const bool copyOnly = (QApplication::keyboardModifiers() & Qt::ControlModifier) != 0;
+                const bool moving = !copyOnly;
+                if (!selected.isEmpty() && moving && destination == activeNetworkPath_) {
+                    drop->setDropAction(Qt::IgnoreAction);
+                    drop->ignore();
+                    return true;
+                }
+                if (!selected.isEmpty()) {
+                    const auto location = networkBrowser_->location();
+                    const QString password = activeNetworkPassword_;
+                    const QString title = selected.size() == 1 ? selected.first().name
+                        : tr("%1 items").arg(selected.size());
+                    const QString destinationLabel = activeNetworkName_ + (destination.isEmpty()
+                        ? QString() : QStringLiteral(" / ") + destination);
+                    enqueueCloudTransfer(title, moving ? tr("Move") : tr("Copy"),
+                        activeNetworkName_, destinationLabel,
+                        [location, password, selected, destination, moving](
+                                const TransferControl& control, const TransferProgressFn& progress) {
+                            return copyRemoteEntries(location, password, selected, location, password,
+                                destination, control, progress, moving);
+                        });
+                }
+                drop->setDropAction(Qt::TargetMoveAction);
                 drop->accept();
-            } else drop->ignore();
-        } else drop->ignore();
+                return true;
+            }
+            drop->ignore();
+            return true;
+        }
+        if (internal && !cloudDragPaths_.isEmpty()) {
+            drop->setDropAction(Qt::MoveAction);
+            drop->accept();
+        } else if (external && !batchBusy_) {
+            drop->setDropAction(Qt::CopyAction);
+            drop->accept();
+        } else {
+            drop->ignore();
+        }
         return true;
     }
     const bool internal = drop->source() == detailsTree_ || drop->source() == iconList_;
@@ -7921,7 +8256,7 @@ void MainWindow::activateRemoteEntry(const QString& path, bool folder) {
     for (const auto& entry : networkBrowser_->entries()) {
         if (entry.path == path) {
             if (QSettings().value("network/internalViewer", true).toBool()) prepareCloudFile(entry, true);
-            else networkBrowser_->startTransfer(NetworkBrowser::TransferKind::Open, entry);
+            else beginCloudSystemOpen(entry);
             return;
         }
     }
@@ -7937,30 +8272,293 @@ std::shared_ptr<CloudDocument> MainWindow::cloudDestination(const QString& name)
 }
 
 void MainWindow::scheduleCloudPreview() {
-    const auto revision = ++galleryCache_->selectionRevision;
     if (!networkMode_ || !galleryPreview_ || !galleryPreview_->isVisible()
         || !QSettings().value("network/internalViewer", true).toBool()
         || !QSettings().value("network/automaticPreviews", true).toBool()) return;
-    QTimer::singleShot(350, this, [this, revision] {
+    const auto revision = ++galleryCache_->selectionRevision;
+    QTimer::singleShot(200, this, [this, revision] {
         if (revision != galleryCache_->selectionRevision || !networkMode_ || !galleryPreview_->isVisible()
-            || galleryCache_->openAfterPreview || contentStack_->currentWidget() != pages_) return;
+            || contentStack_->currentWidget() != pages_) return;
         bool all = false;
         const auto entries = networkSelection(&all);
-        if (all || entries.size() != 1 || entries.first().directory || entries.first().size > 32LL*1024*1024) return;
-        prepareCloudFile(entries.first(), false);
+        if (all || entries.size() != 1 || entries.first().directory) return;
+        ensureCloudThumbnail(entries.first(), true);
     });
 }
 
-void MainWindow::prepareCloudFile(const RemoteEntry& entry, bool open, QByteArray initial) {
+PlayerWindow* MainWindow::ensureCloudPlayerWindow() {
+    auto attachFallback = [this](PlayerWindow* window) {
+        if (window->property("cloudFallbackConnected").toBool()) return;
+        window->setProperty("cloudFallbackConnected", true);
+        connect(window, &PlayerWindow::sourceOpenFailed, this,
+            [this, window](const QString& error) {
+                if (!window->property("cloudPlayback").toBool()) return;
+                const QString path = window->property("cloudEntryPath").toString();
+                if (path.isEmpty()) return;
+                window->setProperty("cloudEntryPath", QString());
+                showStatus(tr("Streaming failed (%1). Downloading a temporary encrypted copy…")
+                    .arg(error), false);
+                for (const auto& entry : networkBrowser_->entries()) {
+                    if (entry.directory || entry.path != path) continue;
+                    prepareCloudFile(entry, true, {}, true);
+                    break;
+                }
+            });
+    };
+    if (playerWindow_ != nullptr) {
+        attachFallback(playerWindow_);
+        return playerWindow_;
+    }
+    auto* window = new PlayerWindow(vault_, 0, QString(), contentStack_, false, true);
+    window->setAttribute(Qt::WA_DeleteOnClose);
+    connect(window, &PlayerWindow::windowClosed, this, [this, window] {
+        if (contentStack_ != nullptr && contentStack_->currentWidget() == window && pages_ != nullptr) {
+            fadeStack(contentStack_, pages_);
+        }
+    });
+    connect(window, &QDialog::destroyed, this, [this, window] {
+        if (playerWindow_ == window) playerWindow_ = nullptr;
+        if (contentStack_ != nullptr
+            && ((pdfWindow_ != nullptr && contentStack_->currentWidget() == pdfWindow_)
+                || (textPage_ != nullptr && contentStack_->currentWidget() == textPage_)
+                || (peerBrowser_ != nullptr && contentStack_->currentWidget() == peerBrowser_))) {
+            return;
+        }
+        QTimer::singleShot(0, this, [this] { restoreGalleryFocus(); });
+    });
+    connect(window, &PlayerWindow::detachRequested, this, [this] { popPlayer(); });
+    connect(window, &PlayerWindow::dockRequested, this, [this] { embedPlayer(); });
+    connect(window, &PlayerWindow::previousRequested, this, [this] { stepPlayback(-1); });
+    connect(window, &PlayerWindow::nextRequested, this, [this] { stepPlayback(1); });
+    connect(window, &PlayerWindow::playbackFinished, this, [this] { stepPlayback(1); });
+    attachFallback(window);
+    playerWindow_ = window;
+    return window;
+}
+
+void MainWindow::beginCloudFallback(const RemoteEntry& entry, QByteArray initial) {
+    prepareCloudFile(entry, true, std::move(initial), true);
+}
+
+void MainWindow::beginCloudPlayback(const RemoteEntry& entry) {
+    if (!networkMode_ || entry.directory) return;
+    const auto location = networkBrowser_->location();
+    const QString password = activeNetworkPassword_;
+    const CloudStream stream = openCloudStream(location, password, entry, 16LL * 1024 * 1024);
+    if (!stream.source) {
+        if (stream.authRequired) emit networkBrowser_->signInRequested();
+        beginCloudFallback(entry);
+        return;
+    }
+    if (!closeText()) return;
+    closePdf();
+    if (musicWindow_ != nullptr) musicWindow_->pauseForVideo();
+    QVector<RemoteEntry> clips;
+    int found = 0;
+    for (const auto& candidate : networkBrowser_->entries()) {
+        if (candidate.directory) continue;
+        const FileIdentity identity = identityFromName(candidate.name);
+        if (identity.route != 1 && identity.route != 3) continue;
+        if (candidate.path == entry.path) found = clips.size();
+        clips.append(candidate);
+    }
+    if (clips.isEmpty()) clips.append(entry);
+    const int index = found + 1;
+    const int count = clips.size();
+    auto applyClip = [this, &entry, index, count](PlayerWindow* window) {
+        window->setProperty("cloudPlayback", true);
+        window->setProperty("cloudEntryPath", entry.path);
+        window->presentClip(entry.name, index, count, index > 1, index < count);
+    };
+    auto* window = ensureCloudPlayerWindow();
+    window->playSource(stream.source, entry.name, entry.name);
+    applyClip(window);
+    if (window->isDetached()) window->presentViewer(this);
+    else embedPlayer();
+}
+
+void MainWindow::beginCloudImage(const RemoteEntry& entry) {
+    if (!networkMode_ || entry.directory) return;
+    const qint64 cap = 128LL * 1024 * 1024;
+    if (entry.size > cap) {
+        beginCloudFallback(entry);
+        return;
+    }
+    const auto location = networkBrowser_->location();
+    const QString password = activeNetworkPassword_;
+    const auto generation = galleryGeneration_;
+    showStatus(tr("Loading %1…").arg(entry.name), false);
+    auto* watcher = new QFutureWatcher<QImage>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, entry, generation] {
+        const QImage image = watcher->result();
+        watcher->deleteLater();
+        if (!networkMode_ || generation != galleryGeneration_) return;
+        showStatus({}, false);
+        if (image.isNull()) {
+            beginCloudFallback(entry);
+            return;
+        }
+        if (!closeText()) return;
+        closePdf();
+        if (musicWindow_ != nullptr) musicWindow_->pauseForVideo();
+        QVector<RemoteEntry> clips;
+        int found = 0;
+        for (const auto& candidate : networkBrowser_->entries()) {
+            if (candidate.directory) continue;
+            const FileIdentity identity = identityFromName(candidate.name);
+            if (identity.route != 1 && identity.route != 3) continue;
+            if (candidate.path == entry.path) found = clips.size();
+            clips.append(candidate);
+        }
+        if (clips.isEmpty()) clips.append(entry);
+        const int index = found + 1;
+        const int count = clips.size();
+        auto* window = ensureCloudPlayerWindow();
+        window->playStillImage(image, entry.name);
+        window->setProperty("cloudPlayback", true);
+        window->setProperty("cloudEntryPath", entry.path);
+        window->presentClip(entry.name, index, count, index > 1, index < count);
+        if (window->isDetached()) window->presentViewer(this);
+        else embedPlayer();
+    });
+    watcher->setFuture(QtConcurrent::run([location, password, entry] {
+        QString error;
+        bool auth = false;
+        bool ranged = false;
+        const qint64 length = entry.size > 0 ? entry.size : 128LL * 1024 * 1024;
+        const QByteArray bytes = fetchRemoteRange(location, password, entry.path, 0, length,
+            &error, &auth, &ranged);
+        QImage image;
+        if (!bytes.isEmpty()) image.loadFromData(bytes);
+        return image;
+    }));
+}
+
+void MainWindow::stepCloudPlayback(const int delta) {
+    if (!networkMode_ || delta == 0) return;
+    QString currentPath;
+    if (playerWindow_ != nullptr && playerWindow_->property("cloudPlayback").toBool())
+        currentPath = playerWindow_->property("cloudEntryPath").toString();
+    else if (pdfWindow_ != nullptr && pdfWindow_->property("cloudPlayback").toBool())
+        currentPath = pdfWindow_->property("cloudEntryPath").toString();
+    if (currentPath.isEmpty()) return;
+    QVector<RemoteEntry> clips;
+    int found = -1;
+    for (const auto& candidate : networkBrowser_->entries()) {
+        if (candidate.directory) continue;
+        const FileIdentity identity = identityFromName(candidate.name);
+        if (identity.route != 1 && identity.route != 3) continue;
+        if (candidate.path == currentPath) found = clips.size();
+        clips.append(candidate);
+    }
+    if (clips.isEmpty() || found < 0) return;
+    const bool shuffle = playerWindow_ != nullptr && playerWindow_->shuffleOn();
+    const bool repeatAll = playerWindow_ != nullptr && playerWindow_->repeatMode() == 1;
+    int target = found;
+    if (shuffle && clips.size() > 1) {
+        int pick = QRandomGenerator::global()->bounded(clips.size() - 1);
+        if (pick >= found) ++pick;
+        target = pick;
+    } else {
+        target = found + (delta > 0 ? 1 : -1);
+        if (target < 0 || target >= clips.size()) {
+            if (!repeatAll) return;
+            target = delta > 0 ? 0 : clips.size() - 1;
+        }
+    }
+    if (target == found && playerWindow_ != nullptr) {
+        playerWindow_->restartFromStart();
+        return;
+    }
+    prepareCloudFile(clips.at(target), true);
+}
+
+void MainWindow::prepareCloudFile(const RemoteEntry& entry, bool open, QByteArray initial, bool forceDownload) {
     if (!networkMode_ || !vault_ || !vault_->is_unlocked() || entry.directory) return;
+    auto doc = cloudDestination(entry.name);
+    doc->entry = entry;
+    if (!initial.isNull()) {
+        // New record/note bytes: keep the encrypted temporary vault path that
+        // the record editor and versioned save use.
+        forceDownload = true;
+    }
+    if (!forceDownload && initial.isNull()) {
+        if (!open) {
+            ensureCloudThumbnail(entry, true);
+            return;
+        }
+        if (!QSettings().value("network/internalViewer", true).toBool()) {
+            beginCloudSystemOpen(entry);
+            return;
+        }
+        const FileIdentity named = identityFromName(entry.name);
+        if (named.route == 2) { beginCloudMusic(entry); return; }
+        if (named.route == 3) { prepareCloudFile(entry, true, {}, true); return; }
+        if (named.route == 1) {
+            if (isImageFileName(entry.name) || isStillImageIdentity(named)) beginCloudImage(entry);
+            else beginCloudPlayback(entry);
+            return;
+        }
+        if (named.route == 0 && named.label != QStringLiteral("File")) {
+            showNotice(tr("No internal viewer for this format. Right-click and choose Open with system app."));
+            return;
+        }
+        // Text and unknown extensions: sniff the first bytes through an
+        // authenticated range so cloud records still open in the record editor.
+        const auto location = networkBrowser_->location();
+        const QString password = activeNetworkPassword_;
+        const auto generation = galleryGeneration_;
+        showStatus(tr("Checking %1…").arg(entry.name), false);
+        auto* prober = new QFutureWatcher<RemoteProbe>(this);
+        connect(prober, &QFutureWatcherBase::finished, this,
+            [this, prober, entry, generation] {
+                const RemoteProbe probe = prober->result();
+                prober->deleteLater();
+                if (!networkMode_ || generation != galleryGeneration_) return;
+                showStatus({}, false);
+                if (!probe.ok) {
+                    if (probe.authRequired) emit networkBrowser_->signInRequested();
+                    showStatus(probe.error, true);
+                    return;
+                }
+                FileIdentity identity = identityFromName(entry.name);
+                if (!probe.head.isEmpty()) {
+                    const FileIdentity sniff = identityFromBytes(
+                        reinterpret_cast<const unsigned char*>(probe.head.constData()),
+                        static_cast<std::size_t>(probe.head.size()));
+                    if (sniff.label != QStringLiteral("File")) identity = sniff;
+                }
+                auto resolved = cloudDestination(entry.name);
+                resolved->entry = entry;
+                if (identity.route == 4 && isTextFileName(entry.name)) {
+                    beginText(0, entry.name, resolved);
+                    return;
+                }
+                if (identity.route == 5) { prepareCloudFile(entry, true, {}, true); return; }
+                if (identity.route == 4) { beginText(0, entry.name, resolved); return; }
+                if (identity.route == 2) { beginCloudMusic(entry); return; }
+                if (identity.route == 3) { prepareCloudFile(entry, true, {}, true); return; }
+                if (identity.route == 1) {
+                    if (isStillImageIdentity(identity)) beginCloudImage(entry);
+                    else beginCloudPlayback(entry);
+                    return;
+                }
+                showNotice(tr("No internal viewer for this format. Right-click and choose Open with system app."));
+            });
+        prober->setFuture(QtConcurrent::run([location, password, entry] {
+            return probeRemoteEntry(location, password, entry, 0, nullptr, false);
+        }));
+        return;
+    }
     auto& cache = *galleryCache_;
     if (cache.pendingPreview == entry.path && initial.isNull()) {
         cache.openAfterPreview |= open;
         return;
     }
-    if (cache.previewDocument && cache.previewDocument->entry.path == entry.path && initial.isNull()) {
-        const auto doc = cache.previewDocument;
-        if (open) beginPlayback(doc->id, entry.name, doc);
+    if (cache.previewDocument && cache.previewDocument->entry.path == entry.path && initial.isNull()
+        && cache.previewDocument->vault && cache.previewDocument->id > 0) {
+        const auto existing = cache.previewDocument;
+        if (open) beginPlayback(existing->id, entry.name, existing);
         return;
     }
     if (cache.previewStop) cache.previewStop->store(true);
@@ -7968,8 +8566,6 @@ void MainWindow::prepareCloudFile(const RemoteEntry& entry, bool open, QByteArra
     cache.previewStop = std::make_shared<std::atomic_bool>(false);
     cache.pendingPreview = entry.path;
     cache.openAfterPreview = open;
-    auto doc = cloudDestination(entry.name);
-    doc->entry = entry;
     const auto stop = cache.previewStop;
     const auto generation = galleryGeneration_;
     auto* watcher = new QFutureWatcher<CloudPreview>(this);
@@ -7985,15 +8581,15 @@ void MainWindow::prepareCloudFile(const RemoteEntry& entry, bool open, QByteArra
         cache.openAfterPreview = false;
         if (!result.error.isEmpty()) { showStatus(result.error, true); return; }
         showStatus({}, false);
-        const auto doc = result.document;
-        cache.previewDocument = doc;
+        const auto loaded = result.document;
+        cache.previewDocument = loaded;
         const auto& media = result.media;
         QPixmap thumbnail = QPixmap::fromImage(result.thumbnail);
         if (result.identity.route == 4) thumbnail = textDocumentPixmap(result.identity.label, 320);
-        if (result.identity.route == 5) thumbnail = recordBadge(result.identity.label, doc->entry.name, compactSize(doc->entry.size), 320);
+        if (result.identity.route == 5) thumbnail = recordBadge(result.identity.label, loaded->entry.name, compactSize(loaded->entry.size), 320);
         for (int i = 0; i < iconList_->count(); ++i) {
             auto* tile = iconList_->item(i);
-            if (tile->data(kRemotePathRole).toString() != doc->entry.path) continue;
+            if (tile->data(kRemotePathRole).toString() != loaded->entry.path) continue;
             tile->setData(Qt::UserRole + 26, result.identity.label);
             tile->setData(Qt::UserRole + 13, QString::fromStdString(media.artist));
             tile->setData(Qt::UserRole + 14, QString::fromStdString(media.title));
@@ -8006,7 +8602,7 @@ void MainWindow::prepareCloudFile(const RemoteEntry& entry, bool open, QByteArra
         }
         for (int i = 0; i < detailsTree_->topLevelItemCount(); ++i) {
             auto* row = detailsTree_->topLevelItem(i);
-            if (row->data(0, kRemotePathRole).toString() != doc->entry.path) continue;
+            if (row->data(0, kRemotePathRole).toString() != loaded->entry.path) continue;
             if (!thumbnail.isNull()) row->setIcon(0, QIcon(thumbnail));
             if (media.duration_ms) row->setText(2, QStringLiteral("%1:%2")
                 .arg(media.duration_ms / 60000).arg(media.duration_ms / 1000 % 60, 2, 10, QLatin1Char('0')));
@@ -8015,7 +8611,7 @@ void MainWindow::prepareCloudFile(const RemoteEntry& entry, bool open, QByteArra
             break;
         }
         if (!initial.isNull()) refreshGallery();
-        if (open) beginPlayback(doc->id, doc->entry.name, doc);
+        if (open) beginPlayback(loaded->id, loaded->entry.name, loaded);
     });
     watcher->setFuture(QtConcurrent::run([doc, initial, stop] {
         CloudPreview result;
@@ -8032,6 +8628,30 @@ void MainWindow::prepareCloudFile(const RemoteEntry& entry, bool open, QByteArra
         }
         return result;
     }));
+}
+
+void MainWindow::beginCloudMusic(const RemoteEntry& entry) {
+    if (!networkMode_ || !vault_ || !vault_->is_unlocked() || entry.directory) return;
+    if (!closeText()) return;
+    closePdf();
+    if (playerWindow_ != nullptr) {
+        auto* dying = playerWindow_;
+        playerWindow_ = nullptr;
+        dying->close();
+    }
+    QVector<RemoteEntry> queue;
+    int start = 0;
+    for (const auto& candidate : networkBrowser_->entries()) {
+        if (candidate.directory || !isAudioFileName(candidate.name)) continue;
+        if (candidate.path == entry.path) start = queue.size();
+        queue.append(candidate);
+    }
+    if (queue.isEmpty()) queue.append(entry);
+    auto* const window = ensureMusicPlayer();
+    const bool arriving = !window->isVisible();
+    window->playCloudQueue(vault_, networkBrowser_->location(), activeNetworkPassword_, queue, start);
+    window->show();
+    if (arriving) slideInBar(window);
 }
 
 void MainWindow::updateShareSpace(const QString& id, qint64 used, qint64 available) {
@@ -8059,11 +8679,349 @@ void MainWindow::updateShareSpace(const QString& id, qint64 used, qint64 availab
     }
 }
 
+namespace {
+struct CloudThumbTask {
+    QString path;
+    QString key;
+    QImage image;
+    RemoteProbe probe;
+};
+}
+
+void MainWindow::applyCloudProbeResult(const RemoteEntry& entry, const QString& key,
+    const RemoteProbe& probe, const QPixmap& pixmap) {
+    if (!cloudState_ || entry.directory) return;
+    auto known = cloudState_->rows.find(entry.path);
+    if (known == cloudState_->rows.end() || known->key != key) return;
+    FileIdentity identity = known->identity;
+    if (!probe.head.isEmpty()) {
+        const unsigned char* data = reinterpret_cast<const unsigned char*>(probe.head.constData());
+        const FileIdentity sniff = identityFromBytes(data, static_cast<std::size_t>(probe.head.size()));
+        if (isAudioFileName(entry.name)) identity = identityFromName(entry.name);
+        else if (sniff.label != QStringLiteral("File")) identity = sniff;
+        else identity = identityFromName(entry.name);
+    } else if (identity.label.isEmpty()) {
+        identity = identityFromName(entry.name);
+    }
+    known->identity = identity;
+    known->identityReady = true;
+    known->probe = probe;
+    QPixmap thumb = pixmap;
+    if (thumb.isNull()) {
+        if (identity.route == 4) thumb = textDocumentPixmap(identity.label, 320);
+        else if (identity.route == 5) thumb = recordBadge(identity.label, entry.name,
+            compactSize(static_cast<std::uint64_t>(std::max<qint64>(0, entry.size))), 320);
+        else if (identity.route == 3) thumb = pdfDocumentPixmap(320);
+        else if (identity.route == 2) thumb = musicPlaceholder(96);
+        else if (identity.route == 0) thumb = kindBadge(identity.label,
+            compactSize(static_cast<std::uint64_t>(std::max<qint64>(0, entry.size))), 320);
+    }
+    if (!thumb.isNull() && (thumb.width() > 320 || thumb.height() > 320))
+        thumb = thumb.scaled(320, 320, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    const QPixmap tiny = thumb.isNull() ? QPixmap()
+        : thumb.scaled(32, 32, Qt::KeepAspectRatio, Qt::FastTransformation);
+    QString durationText;
+    if (probe.durationMs > 0) {
+        durationText = QStringLiteral("%1:%2")
+            .arg(probe.durationMs / 60000)
+            .arg((probe.durationMs / 1000) % 60, 2, 10, QLatin1Char('0'));
+    }
+    for (int i = 0; i < iconList_->count(); ++i) {
+        auto* tile = iconList_->item(i);
+        if (tile->data(kRemotePathRole).toString() != entry.path) continue;
+        tile->setData(Qt::UserRole + 26, identity.label);
+        tile->setData(Qt::UserRole + 16, identity.route);
+        tile->setData(Qt::UserRole + 15, identity.label);
+        if (!probe.title.isEmpty()) tile->setData(Qt::UserRole + 14, probe.title);
+        if (!probe.artist.isEmpty()) tile->setData(Qt::UserRole + 13, probe.artist);
+        if (!probe.album.isEmpty()) tile->setData(Qt::UserRole + 27, probe.album);
+        if (probe.durationMs > 0) {
+            tile->setData(Qt::UserRole + 3, durationText);
+            tile->setData(Qt::UserRole + 7, probe.durationMs);
+        }
+        if (probe.width > 0 && probe.height > 0) {
+            tile->setData(Qt::UserRole + 8, static_cast<qlonglong>(probe.width) * probe.height);
+        }
+        if (!probe.codec.isEmpty()) tile->setData(Qt::UserRole + 11, probe.codec);
+        if (!thumb.isNull()) {
+            tile->setData(Qt::UserRole + 4, thumb);
+            tile->setIcon(QIcon(tiny));
+        }
+        break;
+    }
+    if (!thumb.isNull()) {
+        auto& state = *cloudState_;
+        state.loadedOrder.removeAll(entry.path);
+        state.loadedOrder.append(entry.path);
+        while (state.loadedOrder.size() > 320) {
+            const QString evict = state.loadedOrder.takeFirst();
+            if (evict == entry.path) {
+                state.loadedOrder.append(evict);
+                break;
+            }
+            auto old = state.rows.find(evict);
+            if (old == state.rows.end()) continue;
+            old->requested = false;
+            old->finished = false;
+            const QPixmap placeholder(old->identity.route == 2
+                ? QStringLiteral(":/arke/place-music.png")
+                : QStringLiteral(":/arke/place-documents.png"));
+            for (int i = 0; i < iconList_->count(); ++i) {
+                auto* tile = iconList_->item(i);
+                if (tile->data(kRemotePathRole).toString() != evict) continue;
+                tile->setData(Qt::UserRole + 4, placeholder);
+                tile->setIcon(QIcon(placeholder));
+                break;
+            }
+            for (int i = 0; i < detailsTree_->topLevelItemCount(); ++i) {
+                auto* row = detailsTree_->topLevelItem(i);
+                if (row->data(0, kRemotePathRole).toString() != evict) continue;
+                row->setIcon(0, QIcon(placeholder));
+                break;
+            }
+        }
+    }
+    for (int i = 0; i < detailsTree_->topLevelItemCount(); ++i) {
+        auto* row = detailsTree_->topLevelItem(i);
+        if (row->data(0, kRemotePathRole).toString() != entry.path) continue;
+        if (probe.durationMs > 0) row->setText(2, durationText);
+        if (probe.width > 0 && probe.height > 0)
+            row->setText(3, tr("%1 × %2").arg(probe.width).arg(probe.height));
+        row->setText(4, !probe.codec.isEmpty() ? probe.codec : identity.label);
+        if (!thumb.isNull()) row->setIcon(0, QIcon(tiny));
+        break;
+    }
+}
+
+void MainWindow::ensureCloudThumbnail(const RemoteEntry& entry, const bool priority) {
+    if (!networkMode_ || !cloudState_ || entry.directory) return;
+    auto& cs = *cloudState_;
+    const auto known = cs.rows.find(entry.path);
+    if (known == cs.rows.end() || known->requested) return;
+    if (cs.queued.contains(entry.path) || cs.inFlight.contains(entry.path)) return;
+    cs.queued.insert(entry.path);
+    if (priority) cs.queue.prepend(entry.path);
+    else cs.queue.append(entry.path);
+    pumpCloudThumbnails();
+}
+
+void MainWindow::decorateCloudVisible() {
+    if (!networkMode_ || !cloudState_ || !networkBrowser_ || !iconList_ || !detailsTree_) return;
+    auto& cs = *cloudState_;
+    const bool details = galleryStack_ != nullptr && galleryStack_->currentWidget() == detailsTree_;
+    QAbstractItemView* view = details ? static_cast<QAbstractItemView*>(detailsTree_)
+                                      : static_cast<QAbstractItemView*>(iconList_);
+    if (view == nullptr || view->viewport() == nullptr) return;
+    const int count = details ? detailsTree_->topLevelItemCount() : iconList_->count();
+    QStringList order;
+    order.reserve(count);
+    for (int i = 0; i < count; ++i) {
+        const QString path = details
+            ? detailsTree_->topLevelItem(i)->data(0, kRemotePathRole).toString()
+            : iconList_->item(i)->data(kRemotePathRole).toString();
+        if (!path.isEmpty()) order.append(path);
+    }
+    if (order.isEmpty()) return;
+    int columns = 1;
+    if (!details && iconList_->viewMode() == QListView::IconMode) {
+        const int gridWidth = std::max(1, iconList_->gridSize().width());
+        columns = std::max(1, view->viewport()->width() / gridWidth);
+    }
+    const QModelIndex top = view->indexAt(QPoint(4, 4));
+    const QModelIndex bottom = view->indexAt(
+        QPoint(4, std::max(0, view->viewport()->height() - 4)));
+    int first = top.isValid() ? top.row() : 0;
+    int last = bottom.isValid() ? bottom.row() : first;
+    if (!top.isValid()) {
+        const int rowHeight = details
+            ? std::max(1, detailsTree_->sizeHintForRow(0))
+            : std::max(1, iconList_->gridSize().height());
+        const int rows = std::max(1, view->viewport()->height() / rowHeight);
+        last = std::min(count - 1, rows * columns + columns);
+    } else {
+        if (last < first) last = first;
+        if (!bottom.isValid()) {
+            const int rowHeight = details
+                ? std::max(1, detailsTree_->sizeHintForRow(0))
+                : std::max(1, iconList_->gridSize().height());
+            const int rows = std::max(1, view->viewport()->height() / rowHeight);
+            last = std::min(count - 1, first + rows * columns);
+        }
+        first = std::max(0, first - columns);
+        last = std::min(count - 1, last + columns * 2);
+    }
+    // Only the viewport (plus a short look-ahead) is queued; queued work for
+    // rows that scrolled away is canceled so a fast scroll never builds a
+    // folder-sized backlog. In-flight requests finish and are cached.
+    cs.queue.clear();
+    cs.queued.clear();
+    for (int index = last; index >= first; --index) {
+        if (index < 0 || index >= order.size()) continue;
+        const QString path = order.at(index);
+        auto known = cs.rows.find(path);
+        if (known == cs.rows.end() || known->requested) continue;
+        if (cs.inFlight.contains(path) || cs.queued.contains(path)) continue;
+        cs.queue.prepend(path);
+        cs.queued.insert(path);
+    }
+    for (int index = last + 1; index < std::min(count, last + 13); ++index) {
+        if (index < 0 || index >= order.size()) continue;
+        const QString path = order.at(index);
+        auto known = cs.rows.find(path);
+        if (known == cs.rows.end() || known->requested || known->finished) continue;
+        if (cs.queued.contains(path) || cs.inFlight.contains(path)) continue;
+        cs.queued.insert(path);
+        cs.queue.append(path);
+    }
+    pumpCloudThumbnails();
+}
+
+void MainWindow::pumpCloudThumbnails() {
+    if (!networkMode_ || !cloudState_ || !networkBrowser_) return;
+    auto& cs = *cloudState_;
+    const QString locationId = activeNetworkId_;
+    while (cs.active < 4 && !cs.queue.isEmpty()) {
+        const QString path = cs.queue.takeFirst();
+        cs.queued.remove(path);
+        auto known = cs.rows.find(path);
+        if (known == cs.rows.end() || known->requested || known->finished) continue;
+        if (cs.inFlight.contains(path)) continue;
+        const RemoteEntry* found = nullptr;
+        for (const auto& entry : networkBrowser_->entries()) {
+            if (!entry.directory && entry.path == path) {
+                found = &entry;
+                break;
+            }
+        }
+        if (found == nullptr) continue;
+        const RemoteEntry entry = *found;
+        const QString key = known->key;
+        const auto cached = cs.memory.find(key);
+        if (cached != cs.memory.end() && !cached.value().isNull()) {
+            const RemoteProbe previous = known->probe;
+            known->requested = true;
+            known->finished = true;
+            applyCloudProbeResult(entry, key, previous, cached.value());
+            continue;
+        }
+        const auto location = networkBrowser_->location();
+        const QString password = activeNetworkPassword_;
+        const bool serverThumbnails = networkBrowser_->hasServerThumbnails();
+        const auto generation = cs.generation;
+        const auto cancel = cs.cancel;
+        cs.inFlight.insert(path);
+        ++cs.active;
+        auto* watcher = new QFutureWatcher<CloudThumbTask>(this);
+        connect(watcher, &QFutureWatcherBase::finished, this,
+            [this, watcher, path, key, entry, generation] {
+                const CloudThumbTask result = watcher->result();
+                watcher->deleteLater();
+                if (!cloudState_) return;
+                auto& state = *cloudState_;
+                state.active = std::max(0, state.active - 1);
+                if (generation != state.generation) {
+                    pumpCloudThumbnails();
+                    return;
+                }
+                state.inFlight.remove(path);
+                if (!networkMode_) {
+                    pumpCloudThumbnails();
+                    return;
+                }
+                auto row = state.rows.find(path);
+                if (row == state.rows.end() || row->key != key) {
+                    pumpCloudThumbnails();
+                    return;
+                }
+                row->requested = true;
+                row->finished = true;
+                row->probe = result.probe;
+                QPixmap pixmap;
+                if (!result.image.isNull()) {
+                    pixmap = QPixmap::fromImage(result.image);
+                    if (pixmap.width() > 320 || pixmap.height() > 320)
+                        pixmap = pixmap.scaled(320, 320, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                    state.memory.insert(key, pixmap);
+                    state.memoryOrder.push_back(key);
+                    while (state.memoryOrder.size() > 256) {
+                        const QString evict = state.memoryOrder.front();
+                        state.memoryOrder.pop_front();
+                        state.memory.remove(evict);
+                    }
+                }
+                applyCloudProbeResult(entry, key, result.probe, pixmap);
+                pumpCloudThumbnails();
+            });
+        watcher->setFuture(QtConcurrent::run(cs.pool,
+            [location, password, entry, key, locationId, cancel, serverThumbnails] {
+                CloudThumbTask result;
+                result.path = entry.path;
+                result.key = key;
+                if (cancel && cancel->load()) return result;
+                const QString suffix = QFileInfo(entry.name).suffix().toLower();
+                const bool imageOrPdf = isImageFileName(entry.name) || suffix == QStringLiteral("pdf");
+                if (imageOrPdf && !serverThumbnails) {
+                    const QImage cached = loadCloudDiskThumbnailSafe(locationId, key);
+                    if (!cached.isNull() && !(cancel && cancel->load())) {
+                        result.image = cached;
+                        result.probe.ok = true;
+                        result.probe.image = cached;
+                        return result;
+                    }
+                }
+                QImage serverImage;
+                if (serverThumbnails && !(cancel && cancel->load())) {
+                    QString error;
+                    const QImage fetched = fetchRemoteThumbnail(location, password,
+                        entry.path, 320, &error);
+                    if (!fetched.isNull()) serverImage = fetched;
+                }
+                if (cancel && cancel->load()) return result;
+                if (!serverImage.isNull() && imageOrPdf) {
+                    result.probe.ok = true;
+                    result.probe.image = serverImage;
+                    result.image = serverImage;
+                    if (!(cancel && cancel->load()))
+                        storeCloudDiskThumbnailSafe(locationId, key, serverImage);
+                    return result;
+                }
+                RemoteProbe probe = probeRemoteEntry(location, password, entry, 320,
+                    cancel.get(), serverImage.isNull());
+                if (!serverImage.isNull() && probe.image.isNull()) {
+                    probe.image = serverImage;
+                    probe.ok = true;
+                }
+                result.probe = probe;
+                if (!probe.image.isNull()) {
+                    QImage image = probe.image;
+                    if (image.width() > 320 || image.height() > 320)
+                        image = image.scaled(320, 320, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                    result.image = image;
+                    if (!(cancel && cancel->load()))
+                        storeCloudDiskThumbnailSafe(locationId, key, image);
+                } else if (!serverImage.isNull()) {
+                    result.image = serverImage;
+                }
+                return result;
+            }));
+    }
+}
+
 void MainWindow::renderNetworkGallery() {
     if (!networkMode_ || !vault_ || !vault_->is_unlocked()) return;
     galleryListing_ = networkBrowser_->loading();
     detailsTree_->clear();
     iconList_->clear();
+    if (cloudState_) {
+        if (cloudState_->cancel) cloudState_->cancel->store(true);
+        cloudState_->cancel = std::make_shared<std::atomic_bool>(false);
+        ++cloudState_->generation;
+        cloudState_->rows.clear();
+        cloudState_->queue.clear();
+        cloudState_->queued.clear();
+        cloudState_->inFlight.clear();
+        cloudState_->loadedOrder.clear();
+    }
     const QString error = networkBrowser_->error();
     emptyState_->setTextFormat(Qt::PlainText);
     static const QPixmap document(QStringLiteral(":/arke/place-documents.png"));
@@ -8079,6 +9037,19 @@ void MainWindow::renderNetworkGallery() {
         auto* row = detailsTree_->topLevelItem(count);
         tile->setData(Qt::UserRole + 6, entry.size);
         row->setData(1, Qt::UserRole, entry.size);
+        if (!entry.directory) {
+            const FileIdentity identity = identityFromName(entry.name);
+            tile->setData(Qt::UserRole + 26, identity.label);
+            tile->setData(Qt::UserRole + 16, identity.route);
+            row->setText(4, identity.label);
+            if (cloudState_) {
+                CloudState::PathState state;
+                state.key = cloudEntryKey(activeNetworkId_, entry);
+                state.identity = identity;
+                state.identityReady = identity.route != 0 || identity.label != QStringLiteral("File");
+                cloudState_->rows.insert(entry.path, state);
+            }
+        }
         if (entry.modified.isValid()) {
             row->setText(6, QLocale().toString(entry.modified.toLocalTime(), QLocale::ShortFormat));
             row->setData(6, Qt::UserRole, entry.modified.toSecsSinceEpoch());
@@ -8110,10 +9081,20 @@ void MainWindow::renderNetworkGallery() {
     iconList_->doItemsLayout();
     detailsTree_->doItemsLayout();
     layoutLibraryChrome();
+    if (!galleryListing_ && count > 0) decorateCloudVisible();
 }
 
 void MainWindow::leaveNetworkMode() {
     if (!networkMode_) return;
+    if (cloudState_) {
+        if (cloudState_->cancel) cloudState_->cancel->store(true);
+        ++cloudState_->generation;
+        cloudState_->rows.clear();
+        cloudState_->queue.clear();
+        cloudState_->queued.clear();
+        cloudState_->inFlight.clear();
+        cloudState_->loadedOrder.clear();
+    }
     networkMode_ = false;
     searchEdit_->clear();
     searchTimer_->stop();
@@ -8277,7 +9258,10 @@ void MainWindow::rebuildBreadcrumb() {
 }
 
 void MainWindow::beginNewFolder() {
-    if (networkMode_) return;
+    if (networkMode_) {
+        networkTransfer(8);
+        return;
+    }
     if (!vault_ || !vault_->is_unlocked() || batchBusy_) {
         return;
     }
@@ -9475,6 +10459,10 @@ void MainWindow::decorateVisible() {
     if (iconList_ == nullptr || detailsTree_ == nullptr || galleryStack_ == nullptr) {
         return;
     }
+    if (networkMode_) {
+        decorateCloudVisible();
+        return;
+    }
     // Bound queued work too; completions pump the next visible rows.
     if (galleryTasksInFlight_ >= 4 || !vault_ || !vault_->is_unlocked()) return;
     if (contentStack_ && pages_ && contentStack_->currentWidget() != pages_) return;
@@ -9595,6 +10583,15 @@ void MainWindow::decorateVisible() {
 }
 
 void MainWindow::refreshGallery() {
+    if (cloudState_) {
+        if (cloudState_->cancel) cloudState_->cancel->store(true);
+        ++cloudState_->generation;
+        cloudState_->rows.clear();
+        cloudState_->queue.clear();
+        cloudState_->queued.clear();
+        cloudState_->inFlight.clear();
+        cloudState_->loadedOrder.clear();
+    }
     if (galleryCache_->previewStop) galleryCache_->previewStop->store(true);
     galleryCache_->pendingPreview.clear();
     galleryCache_->openAfterPreview = false;
@@ -10098,6 +11095,7 @@ void MainWindow::beginPlayback(const std::int64_t video_id, const QString& fallb
         closePdf();
         auto applyClip = [&](PlayerWindow* window) {
             window->setProperty("cloudPlayback", bool(cloud));
+            window->setProperty("cloudEntryPath", cloud ? cloud->entry.path : QString());
             window->presentClip(title, index, count, hasPrevious, hasNext);
         };
         if (playerWindow_ != nullptr) {
@@ -10113,19 +11111,15 @@ void MainWindow::beginPlayback(const std::int64_t video_id, const QString& fallb
         }
         auto* window = new PlayerWindow(sourceVault, video_id, title, contentStack_, true);
         window->setAttribute(Qt::WA_DeleteOnClose);
+        connect(window, &PlayerWindow::windowClosed, this, [this, window] {
+            if (contentStack_ != nullptr && contentStack_->currentWidget() == window && pages_ != nullptr) {
+                fadeStack(contentStack_, pages_);
+            }
+        });
         connect(window, &QDialog::destroyed, this,
             [this, window] {
                 if (playerWindow_ == window) {
                     playerWindow_ = nullptr;
-                }
-                if (contentStack_ != nullptr
-                    && ((pdfWindow_ != nullptr && contentStack_->currentWidget() == pdfWindow_)
-                        || (textPage_ != nullptr && contentStack_->currentWidget() == textPage_)
-                        || (peerBrowser_ != nullptr && contentStack_->currentWidget() == peerBrowser_))) {
-                    return;
-                }
-                if (contentStack_ != nullptr && pages_ != nullptr) {
-                    fadeStack(contentStack_, pages_);
                 }
                 QTimer::singleShot(0, this, [this] { restoreGalleryFocus(); });
             });
@@ -10160,7 +11154,8 @@ void MainWindow::beginPlayback(const std::int64_t video_id, const QString& fallb
 
     auto applyClip = [&](PlayerWindow* window) {
         window->setProperty("cloudPlayback", bool(cloud));
-            window->presentClip(title, index, count, hasPrevious, hasNext);
+        window->setProperty("cloudEntryPath", cloud ? cloud->entry.path : QString());
+        window->presentClip(title, index, count, hasPrevious, hasNext);
     };
     if (playerWindow_ != nullptr) {
         playerWindow_->playVideo(sourceVault, video_id);
@@ -10171,19 +11166,15 @@ void MainWindow::beginPlayback(const std::int64_t video_id, const QString& fallb
     }
     auto* window = new PlayerWindow(sourceVault, video_id, title, contentStack_);
     window->setAttribute(Qt::WA_DeleteOnClose);
+    connect(window, &PlayerWindow::windowClosed, this, [this, window] {
+        if (contentStack_ != nullptr && contentStack_->currentWidget() == window && pages_ != nullptr) {
+            fadeStack(contentStack_, pages_);
+        }
+    });
     connect(window, &QDialog::destroyed, this,
         [this, window] {
             if (playerWindow_ == window) {
                 playerWindow_ = nullptr;
-            }
-            if (contentStack_ != nullptr
-                && ((pdfWindow_ != nullptr && contentStack_->currentWidget() == pdfWindow_)
-                    || (textPage_ != nullptr && contentStack_->currentWidget() == textPage_)
-                    || (peerBrowser_ != nullptr && contentStack_->currentWidget() == peerBrowser_))) {
-                return;
-            }
-            if (contentStack_ != nullptr && pages_ != nullptr) {
-                fadeStack(contentStack_, pages_);
             }
             // The gallery was hidden while the player had the stack, so Qt
             // cannot hand focus back to it. Put it back on the selected item.
@@ -10249,6 +11240,7 @@ void MainWindow::beginPdf(
         pdfWindow_ = window;
     }
     pdfWindow_->setProperty("cloudPlayback", bool(cloud));
+    pdfWindow_->setProperty("cloudEntryPath", cloud ? cloud->entry.path : QString());
     pdfWindow_->openDocument(cloud ? cloud->vault : vault_, video_id, title);
     pdfWindow_->setNeighbors(previous, next);
     if (pdfWindow_->isDetached()) {
@@ -10341,7 +11333,10 @@ void MainWindow::beginMusic(const std::int64_t video_id, std::shared_ptr<CloudDo
 
 void MainWindow::stepPlayback(const int delta) {
     if ((playerWindow_ && playerWindow_->property("cloudPlayback").toBool())
-        || (pdfWindow_ && pdfWindow_->property("cloudPlayback").toBool())) return;
+        || (pdfWindow_ && pdfWindow_->property("cloudPlayback").toBool())) {
+        stepCloudPlayback(delta);
+        return;
+    }
     const std::int64_t current = playerWindow_ != nullptr
         ? playerWindow_->videoId()
         : (pdfWindow_ != nullptr ? pdfWindow_->documentId() : -1);
@@ -10835,6 +11830,165 @@ void MainWindow::dismissPeerBrowser() {
     closing->close();
 }
 
+void MainWindow::enqueueCloudTransfer(const QString& title, const QString& direction,
+    const QString& source, const QString& destination,
+    std::function<RemoteTransferOutcome(const TransferControl&, const TransferProgressFn&)> run,
+    std::function<void()> onDone) {
+    TransferJob job;
+    job.id = transferSerial_++;
+    job.kind = TransferJob::Kind::Cloud;
+    job.title = title.isEmpty() ? tr("Cloud transfer") : title;
+    job.direction = direction;
+    job.source = source;
+    job.destination = destination;
+    job.stop = std::make_shared<std::atomic_bool>(false);
+    job.paused = std::make_shared<std::atomic_bool>(false);
+    job.run = std::move(run);
+    job.onDone = std::move(onDone);
+    job.retryable = true;
+    job.state = TransferJob::Waiting;
+    transfers_.push_back(std::move(job));
+    if (transfersButton_ != nullptr) transfersButton_->show();
+    showTransfers();
+    pumpPeerCopies();
+}
+
+void MainWindow::scheduleTransfersRefresh() {
+    if (transferRefreshTimer_ != nullptr && !transferRefreshTimer_->isActive())
+        transferRefreshTimer_->start();
+}
+
+void MainWindow::applyTransferProgress(const quint64 id, const TransferProgress& progress) {
+    for (auto& job : transfers_) {
+        if (job.id != id) continue;
+        if (job.state != TransferJob::Running && job.state != TransferJob::Paused) break;
+        job.currentFile = progress.currentFile;
+        job.filesDone = progress.filesDone;
+        job.filesTotal = progress.filesTotal;
+        job.bytesDone = progress.bytesDone;
+        job.bytesTotal = progress.bytesTotal;
+        if (job.bytesTotal > 0) {
+            job.percent = static_cast<int>(std::clamp<qint64>(
+                (job.bytesDone * 100) / job.bytesTotal, 0, 99));
+        } else if (job.filesTotal > 0) {
+            job.percent = static_cast<int>(std::clamp<qint64>(
+                (static_cast<qint64>(job.filesDone) * 100) / job.filesTotal, 0, 99));
+        }
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        if (job.startedAt == 0) {
+            job.startedAt = now;
+            job.lastAt = now;
+            job.lastBytes = job.bytesDone;
+        } else if (now - job.lastAt >= 200) {
+            const qint64 elapsed = std::max<qint64>(1, now - job.lastAt);
+            const qint64 delta = std::max<qint64>(0, job.bytesDone - job.lastBytes);
+            job.speedBps = (delta * 1000) / elapsed;
+            job.lastAt = now;
+            job.lastBytes = job.bytesDone;
+        }
+        scheduleTransfersRefresh();
+        break;
+    }
+}
+
+void MainWindow::finishCloudTransfer(const quint64 id, const RemoteTransferOutcome& outcome) {
+    for (auto& job : transfers_) {
+        if (job.id != id) continue;
+        const bool canceled = (job.stop && job.stop->load()) || outcome.canceled;
+        if (canceled) {
+            job.state = TransferJob::Canceled;
+        } else if (!outcome.ok) {
+            job.state = TransferJob::Failed;
+            job.error = outcome.error.isEmpty() ? tr("The transfer failed.") : outcome.error;
+        } else {
+            job.state = TransferJob::Done;
+            job.percent = 100;
+            if (job.bytesTotal > 0) job.bytesDone = job.bytesTotal;
+            if (job.filesTotal > 0) job.filesDone = job.filesTotal;
+            job.speedBps = 0;
+        }
+        job.currentFile.clear();
+        if (outcome.authRequired && networkMode_) emit networkBrowser_->signInRequested();
+        if (job.state == TransferJob::Done) {
+            showStatus(tr("%1 complete: %2").arg(job.direction, job.title), false);
+            if (job.onDone) job.onDone();
+        } else if (job.state == TransferJob::Failed) {
+            showStatus(job.error, true);
+        }
+        if (job.state == TransferJob::Done || (job.state == TransferJob::Failed && networkMode_))
+            refreshGallery();
+        break;
+    }
+    scheduleTransfersRefresh();
+    pumpPeerCopies();
+}
+
+void MainWindow::beginCloudRename(const RemoteEntry& entry) {
+    if (!networkMode_ || entry.path.isEmpty()) return;
+    InWindowSheet prompt(this);
+    prompt.setTitle(tr("Rename"));
+    prompt.setMessage(tr("Name"));
+    prompt.addTextEntry(QLineEdit::Normal, entry.name, QStringLiteral("Name"));
+    prompt.addButton(tr("Cancel"), 0, false, QStringLiteral("x"));
+    prompt.addButton(tr("Rename"), 1, true, QStringLiteral("pencil"));
+    if (prompt.run() != 1) return;
+    const QString newName = prompt.text().trimmed();
+    if (newName.isEmpty() || newName == entry.name) return;
+    if (newName.contains('/') || newName.contains('\\') || newName.contains(':')
+        || newName == QStringLiteral(".") || newName == QStringLiteral("..")
+        || newName.endsWith('.') || newName.endsWith(' ')) {
+        showStatus(tr("Choose a name without path separators."), true);
+        return;
+    }
+    const auto location = networkBrowser_->location();
+    const QString password = activeNetworkPassword_;
+    const QString parent = entry.path.contains('/')
+        ? entry.path.left(entry.path.lastIndexOf('/')) : QString();
+    const QString target = parent.isEmpty() ? newName : parent + QLatin1Char('/') + newName;
+    enqueueCloudTransfer(entry.name, tr("Rename"), activeNetworkName_ + QStringLiteral(" / ") + entry.path,
+        activeNetworkName_ + QStringLiteral(" / ") + target,
+        [location, password, entry, parent, newName](const TransferControl& control,
+                const TransferProgressFn& progress) {
+            return moveRemoteEntry(location, password, entry, parent, newName, control, progress);
+        });
+}
+
+void MainWindow::beginCloudSaveAs(const RemoteEntry& entry) {
+    if (!networkMode_ || entry.directory) return;
+    const QString destination = QFileDialog::getSaveFileName(this, tr("Save file"), entry.name);
+    if (destination.isEmpty()) return;
+    const auto location = networkBrowser_->location();
+    const QString password = activeNetworkPassword_;
+    const QString remoteLabel = activeNetworkName_ + (activeNetworkPath_.isEmpty()
+        ? QString() : QStringLiteral(" / ") + activeNetworkPath_);
+    enqueueCloudTransfer(entry.name, tr("Download"), remoteLabel, destination,
+        [location, password, entry, destination](const TransferControl& control,
+                const TransferProgressFn& progress) {
+            return saveRemoteFile(location, password, entry, destination, control, progress);
+        });
+}
+
+void MainWindow::beginCloudSystemOpen(const RemoteEntry& entry) {
+    if (!networkMode_ || entry.directory) return;
+    const auto location = networkBrowser_->location();
+    const QString password = activeNetworkPassword_;
+    const QString dir = networkCacheDirectory(location.id);
+    QString name = QFileInfo(entry.name).fileName();
+    if (name.isEmpty() || name == QStringLiteral(".") || name == QStringLiteral(".."))
+        name = QStringLiteral("download");
+    const QString destination = QDir(dir).filePath(name);
+    const QString remoteLabel = activeNetworkName_ + (activeNetworkPath_.isEmpty()
+        ? QString() : QStringLiteral(" / ") + activeNetworkPath_);
+    enqueueCloudTransfer(entry.name, tr("Download"), remoteLabel, destination,
+        [location, password, entry, destination](const TransferControl& control,
+                const TransferProgressFn& progress) {
+            return saveRemoteFile(location, password, entry, destination, control, progress);
+        },
+        [destination] {
+            QDesktopServices::openUrl(QUrl::fromLocalFile(destination));
+        });
+}
+
 void MainWindow::beginCopyFromPeer(std::shared_ptr<PeerCopyPlan> plan) {
     if (!vault_ || !vault_->is_unlocked() || !peerLinked() || !plan) {
         return;
@@ -10848,79 +12002,142 @@ void MainWindow::beginCopyFromPeer(std::shared_ptr<PeerCopyPlan> plan) {
     }
     plan->destination = destination;
     plan->stop = std::make_shared<std::atomic_bool>(false);
-    PeerTransfer job;
+    TransferJob job;
     job.id = transferSerial_++;
+    job.kind = TransferJob::Kind::Peer;
+    job.direction = tr("Copy");
+    job.source = plan->phone;
+    job.destination = tr("Local vault");
     job.plan = std::move(plan);
     job.stop = job.plan->stop;
-    const int files = static_cast<int>(job.plan->files.size());
+    job.filesTotal = static_cast<int>(job.plan->files.size());
+    job.bytesTotal = static_cast<qint64>(job.plan->total_bytes);
+    const int files = job.filesTotal;
     job.title = files == 1 && !job.plan->files.empty()
         ? job.plan->files.front().name
         : QStringLiteral("%1 from %2").arg(files).arg(job.plan->phone);
-    job.state = PeerTransfer::Waiting;
+    job.state = TransferJob::Waiting;
     transfers_.push_back(std::move(job));
-    if (transfersButton_ != nullptr) {
-        transfersButton_->show();
-    }
+    if (transfersButton_ != nullptr) transfersButton_->show();
     showTransfers();
     pumpPeerCopies();
 }
 
 void MainWindow::pumpPeerCopies() {
-    if (batchBusy_ || peerCopyActive_ || !vault_ || !peerLinked()) {
-        refreshTransfers();
+    if (!vault_ || !vault_->is_unlocked()) {
+        scheduleTransfersRefresh();
         return;
     }
-    auto next = std::find_if(transfers_.begin(), transfers_.end(), [](const PeerTransfer& job) {
-        return job.state == PeerTransfer::Waiting && job.plan;
+    const auto active = [](const TransferJob& job) {
+        return job.state == TransferJob::Running || job.state == TransferJob::Paused;
+    };
+    if (std::any_of(transfers_.begin(), transfers_.end(), active)) {
+        scheduleTransfersRefresh();
+        return;
+    }
+    auto next = std::find_if(transfers_.begin(), transfers_.end(), [](const TransferJob& job) {
+        return job.state == TransferJob::Waiting;
     });
     if (next == transfers_.end()) {
-        if (std::none_of(transfers_.begin(), transfers_.end(), [](const PeerTransfer& job) {
-                return job.state == PeerTransfer::Running;
-            })) {
-            progressBar_->hide();
-        }
-        refreshTransfers();
+        if (progressBar_ != nullptr && !batchBusy_) progressBar_->hide();
+        scheduleTransfersRefresh();
         return;
     }
     if (next->stop && next->stop->load()) {
-        next->state = PeerTransfer::Canceled;
+        next->state = TransferJob::Canceled;
         next->plan.reset();
-        refreshTransfers();
+        scheduleTransfersRefresh();
         pumpPeerCopies();
         return;
     }
-    next->state = PeerTransfer::Running;
+    if (next->kind == TransferJob::Kind::Peer) {
+        if (batchBusy_ || peerCopyActive_ || !peerLinked() || !next->plan || !shareServer_) {
+            scheduleTransfersRefresh();
+            return;
+        }
+        next->state = TransferJob::Running;
+        next->percent = 0;
+        next->currentFile.clear();
+        next->startedAt = QDateTime::currentMSecsSinceEpoch();
+        next->lastAt = next->startedAt;
+        next->lastBytes = 0;
+        batchBusy_ = true;
+        peerCopyActive_ = true;
+        batchLabel_ = QStringLiteral("Copying");
+        importButton_->setEnabled(false);
+        importFolderButton_->setEnabled(false);
+        showStatus(QStringLiteral("Copying %1…").arg(next->title), false);
+        progressBar_->setRange(0, 1000);
+        progressBar_->setValue(0);
+        progressBar_->show();
+        const auto vault = vault_;
+        const auto peer = shareServer_->peer();
+        const auto plan = next->plan;
+        QMetaObject::invokeMethod(batchWorker_,
+            [worker = batchWorker_, plan, peer, vault] {
+                worker->copyFromPeer(plan, peer, vault);
+            },
+            Qt::QueuedConnection);
+        scheduleTransfersRefresh();
+        return;
+    }
+    if (batchBusy_) {
+        scheduleTransfersRefresh();
+        return;
+    }
+    next->state = TransferJob::Running;
     next->percent = 0;
-    batchBusy_ = true;
-    peerCopyActive_ = true;
-    batchLabel_ = QStringLiteral("Copying");
-    importButton_->setEnabled(false);
-    importFolderButton_->setEnabled(false);
-    showStatus(QStringLiteral("Copying %1…").arg(next->title), false);
-    progressBar_->setRange(0, 1000);
-    progressBar_->setValue(0);
-    progressBar_->show();
-    const auto vault = vault_;
-    const auto peer = shareServer_->peer();
-    const auto plan = next->plan;
-    QMetaObject::invokeMethod(batchWorker_,
-        [worker = batchWorker_, plan, peer, vault] {
-            worker->copyFromPeer(plan, peer, vault);
-        },
-        Qt::QueuedConnection);
-    refreshTransfers();
+    next->currentFile.clear();
+    next->speedBps = 0;
+    next->startedAt = QDateTime::currentMSecsSinceEpoch();
+    next->lastAt = next->startedAt;
+    next->lastBytes = next->bytesDone;
+    const quint64 id = next->id;
+    const TransferControl control{next->stop, next->paused};
+    const auto run = next->run;
+    if (!run) {
+        next->state = TransferJob::Failed;
+        next->error = tr("This transfer cannot be restarted.");
+        scheduleTransfersRefresh();
+        pumpPeerCopies();
+        return;
+    }
+    QPointer<MainWindow> self(this);
+    auto progress = [self, id](const TransferProgress& progress) {
+        if (!self) return;
+        QMetaObject::invokeMethod(self.data(), [self, id, progress] {
+            if (self) self->applyTransferProgress(id, progress);
+        }, Qt::QueuedConnection);
+    };
+    auto* watcher = new QFutureWatcher<RemoteTransferOutcome>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, id] {
+        const RemoteTransferOutcome outcome = watcher->result();
+        watcher->deleteLater();
+        finishCloudTransfer(id, outcome);
+    });
+    watcher->setFuture(QtConcurrent::run([run, control, progress] {
+        return run(control, progress);
+    }));
+    scheduleTransfersRefresh();
 }
 
 void MainWindow::notePeerCopyFinished(const bool ok, const QString& message) {
     for (auto& job : transfers_) {
-        if (job.state != PeerTransfer::Running) continue;
+        if (job.kind != TransferJob::Kind::Peer) continue;
+        if (job.state != TransferJob::Running && job.state != TransferJob::Paused) continue;
         const bool canceled = message == QStringLiteral("Canceled.");
-        job.state = canceled ? PeerTransfer::Canceled : (ok ? PeerTransfer::Done : PeerTransfer::Failed);
+        job.state = canceled ? TransferJob::Canceled : (ok ? TransferJob::Done : TransferJob::Failed);
         job.percent = ok && !canceled ? 100 : job.percent;
+        if (ok && !canceled) {
+            job.bytesDone = job.bytesTotal;
+            job.filesDone = job.filesTotal;
+        } else if (!canceled) {
+            job.error = message;
+        }
         job.plan.reset();
         break;
     }
-    refreshTransfers();
+    scheduleTransfersRefresh();
 }
 
 void MainWindow::showTransfers() {
@@ -10928,12 +12145,13 @@ void MainWindow::showTransfers() {
         auto* panel = new QFrame(this);
         panel->setObjectName(QStringLiteral("transferPanel"));
         panel->setStyleSheet(QStringLiteral(
-            "QFrame#transferPanel { background: palette(base); border: 1px solid rgba(135,135,145,54); border-radius: 9px; }"
+            "QFrame#transferPanel { background: palette(base); border: 1px solid rgba(135,135,145,54); border-radius: 10px; }"
             "QFrame#transferPanel QLabel { color: palette(text); background: transparent; }"
-            "QFrame#transferPanel QPushButton { color: #ff6b6b; background: transparent; border: none; }"
+            "QFrame#transferPanel QPushButton { color: #ff6b6b; background: transparent; border: none; font-weight: 600; }"
             "QFrame#transferPanel QPushButton#clearDone, QFrame#transferPanel QPushButton#transferClose { color: #2672c8; }"));
         auto* layout = new QVBoxLayout(panel);
         layout->setContentsMargins(16, 14, 16, 14);
+        layout->setSpacing(8);
         auto* titleRow = new QHBoxLayout();
         auto* heading = new QLabel(QStringLiteral("Transfers"), panel);
         heading->setStyleSheet(QStringLiteral("font: 600 16px \"Segoe UI\";"));
@@ -10946,7 +12164,7 @@ void MainWindow::showTransfers() {
         titleRow->addWidget(close);
         layout->addLayout(titleRow);
         auto* hint = new QLabel(QStringLiteral(
-            "Copies keep going while you use the library. Another one waits its turn."), panel);
+            "Uploads and downloads keep going while you use the library. One runs at a time; the rest wait their turn."), panel);
         hint->setWordWrap(true);
         hint->setStyleSheet(QStringLiteral("color: #8e8e93;"));
         layout->addWidget(hint);
@@ -10960,8 +12178,9 @@ void MainWindow::showTransfers() {
         clear->setObjectName(QStringLiteral("clearDone"));
         clear->setCursor(Qt::PointingHandCursor);
         connect(clear, &QPushButton::clicked, this, [this] {
-            transfers_.erase(std::remove_if(transfers_.begin(), transfers_.end(), [](const PeerTransfer& job) {
-                return job.state != PeerTransfer::Waiting && job.state != PeerTransfer::Running;
+            transfers_.erase(std::remove_if(transfers_.begin(), transfers_.end(), [](const TransferJob& job) {
+                return job.state != TransferJob::Waiting && job.state != TransferJob::Running
+                    && job.state != TransferJob::Paused;
             }), transfers_.end());
             if (transfers_.empty() && transfersButton_ != nullptr) {
                 transfersButton_->hide();
@@ -11146,7 +12365,8 @@ void MainWindow::beginNewNote() {
 }
 
 void MainWindow::beginText(const std::int64_t video_id, const QString& title, std::shared_ptr<CloudDocument> cloud) {
-    if (!vault_ || !vault_->is_unlocked() || video_id <= 0 || contentStack_ == nullptr) {
+    if (!vault_ || !vault_->is_unlocked() || contentStack_ == nullptr
+        || (!cloud && video_id <= 0)) {
         return;
     }
     auto* page = static_cast<TextPage*>(textPage_);
@@ -11196,17 +12416,32 @@ void MainWindow::beginText(const std::int64_t video_id, const QString& title, st
         openTextId_ = video_id;
         openTextFolderId_ = folderId;
         openTextTitle_ = title;
-        openTextTruncated_ = loaded.truncated;
+        openTextTruncated_ = loaded.truncated || !loaded.error.isEmpty();
         openTextBusy_ = false;
         QString body = loaded.body;
-        if (loaded.truncated) {
+        if (!loaded.error.isEmpty()) {
+            body = loaded.error;
+            showNotice(loaded.error);
+        } else if (loaded.truncated) {
             body += QStringLiteral("\n\n— This file is longer than the editor can change. —");
         }
-        page->showDocument(title, body, !loaded.truncated);
+        page->showDocument(title, body, loaded.error.isEmpty() && !loaded.truncated);
     });
-    watcher->setFuture(QtConcurrent::run([vault, video_id] {
+    watcher->setFuture(QtConcurrent::run([vault, video_id, cloud] {
         constexpr std::uint64_t cap = 2U * 1024U * 1024U;
         LoadedText loaded;
+        if (cloud && (!vault || video_id <= 0)) {
+            const std::atomic_bool neverCanceled{false};
+            auto text = cloud->loadText(neverCanceled, cap);
+            loaded.body = text.body;
+            loaded.truncated = text.truncated;
+            loaded.error = text.error;
+            return loaded;
+        }
+        if (!vault || video_id <= 0) {
+            loaded.error = QStringLiteral("This note has no readable storage.");
+            return loaded;
+        }
         QByteArray data;
         std::uint64_t offset = 0U;
         bool read_failed = false;
@@ -11431,7 +12666,7 @@ void MainWindow::refreshTransfers() {
         delete child;
     }
     if (transfers_.empty()) {
-        auto* empty = new QLabel(QStringLiteral("No transfers yet. Files you send or receive will appear here."), transferHost_);
+        auto* empty = new QLabel(QStringLiteral("No transfers yet. Uploads and downloads will appear here."), transferHost_);
         empty->setWordWrap(true);
         empty->setAlignment(Qt::AlignCenter);
         empty->setStyleSheet(QStringLiteral("color: #aeaeb2; padding: 18px;"));
@@ -11439,63 +12674,166 @@ void MainWindow::refreshTransfers() {
         layout->addStretch(1);
         return;
     }
+    const auto sizeText = [](const qint64 bytes) {
+        return QLocale().formattedDataSize(std::max<qint64>(0, bytes), 1, QLocale::DataSizeSIFormat);
+    };
     for (int index = static_cast<int>(transfers_.size()) - 1; index >= 0; --index) {
-        const auto& job = transfers_[static_cast<std::size_t>(index)];
+        const TransferJob job = transfers_[static_cast<std::size_t>(index)];
         auto* row = new QWidget(transferHost_);
         row->setObjectName(QStringLiteral("transferEntry"));
         row->setAttribute(Qt::WA_StyledBackground);
-        row->setStyleSheet(QStringLiteral("QWidget#transferEntry { background: palette(button); border-radius: 7px;"
-            " border:1px solid rgba(135,135,145,35); }"));
+        row->setStyleSheet(QStringLiteral("QWidget#transferEntry { background: palette(button); border-radius: 8px;"
+            " border: 1px solid rgba(135,135,145,40); }"));
         auto* box = new QVBoxLayout(row);
+        box->setContentsMargins(11, 9, 11, 9);
+        box->setSpacing(5);
+
         auto* line = new QHBoxLayout();
+        line->setSpacing(6);
+        auto* direction = new QLabel(job.direction, row);
+        direction->setStyleSheet(QStringLiteral(
+            "background: palette(highlight); color: palette(highlighted-text); border-radius: 5px;"
+            " padding: 1px 6px; font-size: 11px; font-weight: 600;"));
+        line->addWidget(direction, 0, Qt::AlignTop);
         auto* title = new QLabel(job.title, row);
         title->setTextFormat(Qt::PlainText);
         title->setWordWrap(true);
         title->setStyleSheet(QStringLiteral("font-weight: 600;"));
         line->addWidget(title, 1);
-        const bool alive = job.state == PeerTransfer::Waiting || job.state == PeerTransfer::Running;
+        const QString stateWord = job.state == TransferJob::Waiting ? tr("Waiting")
+            : job.state == TransferJob::Running ? tr("Transferring")
+            : job.state == TransferJob::Paused ? tr("Paused")
+            : job.state == TransferJob::Done ? tr("Done")
+            : job.state == TransferJob::Failed ? tr("Failed") : tr("Canceled");
+        auto* state = new QLabel(stateWord, row);
+        state->setStyleSheet(QStringLiteral("color: #8e8e93; font-size: 11px;"));
+        line->addWidget(state, 0, Qt::AlignTop);
+        box->addLayout(line);
+
+        if (!job.source.isEmpty() || !job.destination.isEmpty()) {
+            auto* route = new QLabel(QStringLiteral("%1  →  %2").arg(job.source, job.destination), row);
+            route->setTextFormat(Qt::PlainText);
+            route->setWordWrap(true);
+            route->setStyleSheet(QStringLiteral("color: #8e8e93; font-size: 11px;"));
+            box->addWidget(route);
+        }
+        const bool alive = job.state == TransferJob::Waiting || job.state == TransferJob::Running
+            || job.state == TransferJob::Paused;
+        if (!job.currentFile.isEmpty() && (job.state == TransferJob::Running || job.state == TransferJob::Paused)) {
+            auto* current = new QLabel(tr("Current: %1").arg(job.currentFile), row);
+            current->setTextFormat(Qt::PlainText);
+            current->setWordWrap(true);
+            current->setStyleSheet(QStringLiteral("color: #8e8e93; font-size: 11px;"));
+            box->addWidget(current);
+        }
+        const bool showProgress = job.state == TransferJob::Running || job.state == TransferJob::Paused
+            || job.state == TransferJob::Done || job.state == TransferJob::Failed
+            || (job.state == TransferJob::Canceled && (job.bytesDone > 0 || job.filesDone > 0));
+        if (showProgress) {
+            auto* bar = new QProgressBar(row);
+            bar->setRange(0, 100);
+            bar->setValue(std::clamp(job.percent, 0, 100));
+            bar->setTextVisible(false);
+            bar->setFixedHeight(7);
+            box->addWidget(bar);
+            QStringList parts;
+            if (job.filesTotal > 0)
+                parts << tr("%1 of %2 files").arg(job.filesDone).arg(job.filesTotal);
+            if (job.bytesTotal > 0)
+                parts << tr("%1 of %2").arg(sizeText(job.bytesDone), sizeText(job.bytesTotal));
+            else if (job.bytesDone > 0)
+                parts << sizeText(job.bytesDone);
+            parts << QStringLiteral("%1%").arg(std::clamp(job.percent, 0, 100));
+            if ((job.state == TransferJob::Running || job.state == TransferJob::Paused)
+                && job.speedBps > 0) {
+                parts << tr("%1/s").arg(sizeText(job.speedBps));
+                if (job.bytesTotal > job.bytesDone && job.state == TransferJob::Running) {
+                    const qint64 remaining = (job.bytesTotal - job.bytesDone) * 1000 / job.speedBps;
+                    parts << tr("%1 left").arg(remaining >= 3600
+                        ? QStringLiteral("%1:%2:%3").arg(remaining / 3600000)
+                            .arg((remaining / 60000) % 60, 2, 10, QLatin1Char('0'))
+                            .arg((remaining / 1000) % 60, 2, 10, QLatin1Char('0'))
+                        : QStringLiteral("%1:%2").arg(remaining / 60000)
+                            .arg((remaining / 1000) % 60, 2, 10, QLatin1Char('0')));
+                }
+            }
+            auto* stats = new QLabel(parts.join(QStringLiteral(" · ")), row);
+            stats->setTextFormat(Qt::PlainText);
+            stats->setWordWrap(true);
+            stats->setStyleSheet(QStringLiteral("color: #8e8e93; font-size: 11px;"));
+            box->addWidget(stats);
+        }
+        if (!job.error.isEmpty() && job.state == TransferJob::Failed) {
+            auto* error = new QLabel(job.error, row);
+            error->setTextFormat(Qt::PlainText);
+            error->setWordWrap(true);
+            error->setStyleSheet(QStringLiteral("color: #ff6b6b; font-size: 11px;"));
+            box->addWidget(error);
+        }
+        auto* actions = new QHBoxLayout();
+        actions->addStretch(1);
+        const quint64 id = job.id;
+        if (job.kind == TransferJob::Kind::Cloud
+            && (job.state == TransferJob::Running || job.state == TransferJob::Paused)) {
+            auto* pause = new QPushButton(job.state == TransferJob::Paused ? tr("Resume") : tr("Pause"), row);
+            connect(pause, &QPushButton::clicked, this, [this, id] {
+                for (auto& item : transfers_) {
+                    if (item.id != id) continue;
+                    if (!item.paused) break;
+                    const bool pauseNow = !item.paused->load();
+                    item.paused->store(pauseNow);
+                    item.state = pauseNow ? TransferJob::Paused : TransferJob::Running;
+                    break;
+                }
+                scheduleTransfersRefresh();
+            });
+            actions->addWidget(pause);
+        }
+        if ((job.kind == TransferJob::Kind::Cloud || job.kind == TransferJob::Kind::Peer)
+            && (job.state == TransferJob::Failed || job.state == TransferJob::Canceled)
+            && job.kind == TransferJob::Kind::Cloud && job.run) {
+            auto* retry = new QPushButton(tr("Retry"), row);
+            connect(retry, &QPushButton::clicked, this, [this, id] {
+                for (auto& item : transfers_) {
+                    if (item.id != id) continue;
+                    item.stop = std::make_shared<std::atomic_bool>(false);
+                    item.paused = std::make_shared<std::atomic_bool>(false);
+                    item.state = TransferJob::Waiting;
+                    item.percent = 0;
+                    item.filesDone = 0;
+                    item.bytesDone = 0;
+                    item.currentFile.clear();
+                    item.error.clear();
+                    item.speedBps = 0;
+                    item.startedAt = 0;
+                    item.lastAt = 0;
+                    break;
+                }
+                scheduleTransfersRefresh();
+                pumpPeerCopies();
+            });
+            actions->addWidget(retry);
+        }
         if (alive) {
-            auto* cancel = new QPushButton(QStringLiteral("Cancel"), row);
+            auto* cancel = new QPushButton(tr("Cancel"), row);
             icons::withText(cancel, QStringLiteral("x"));
-            const auto id = job.id;
             connect(cancel, &QPushButton::clicked, this, [this, id] {
                 for (auto& item : transfers_) {
                     if (item.id != id) continue;
                     if (item.stop) item.stop->store(true);
-                    if (item.state == PeerTransfer::Waiting) {
-                        item.state = PeerTransfer::Canceled;
+                    if (item.paused) item.paused->store(false);
+                    if (item.state == TransferJob::Waiting) {
+                        item.state = TransferJob::Canceled;
                         item.plan.reset();
                     }
                     break;
                 }
-                refreshTransfers();
+                scheduleTransfersRefresh();
                 pumpPeerCopies();
             });
-            line->addWidget(cancel);
-        } else {
-            const QString word = job.state == PeerTransfer::Done ? QStringLiteral("Done")
-                : job.state == PeerTransfer::Canceled ? QStringLiteral("Canceled")
-                : QStringLiteral("Stopped");
-            auto* mark = new QLabel(word, row);
-            mark->setStyleSheet(QStringLiteral("color: #8e8e93;"));
-            line->addWidget(mark);
+            actions->addWidget(cancel);
         }
-        box->addLayout(line);
-        if (job.state == PeerTransfer::Running) {
-            auto* bar = new QProgressBar(row);
-            bar->setRange(0, 100);
-            bar->setValue(job.percent);
-            bar->setTextVisible(false);
-            bar->setFixedHeight(6);
-            box->addWidget(bar);
-            auto* pct = new QLabel(QStringLiteral("%1%").arg(job.percent), row);
-            pct->setStyleSheet(QStringLiteral("color: #8e8e93;"));
-            box->addWidget(pct);
-        } else if (job.state == PeerTransfer::Waiting) {
-            auto* wait = new QLabel(QStringLiteral("Waiting"), row);
-            wait->setStyleSheet(QStringLiteral("color: #8e8e93;"));
-            box->addWidget(wait);
-        }
+        box->addLayout(actions);
         layout->addWidget(row);
     }
     layout->addStretch(1);
@@ -11568,6 +12906,11 @@ void MainWindow::lockVault() {
     }
     closeSync(); // A hidden-but-shared vault must not keep desktop sync running.
     if (networkImportStop_) networkImportStop_->store(true);
+    for (auto& job : transfers_) {
+        if (job.kind != TransferJob::Kind::Cloud) continue;
+        if (job.stop) job.stop->store(true);
+        if (job.paused) job.paused->store(false);
+    }
     if (galleryCache_->previewStop) galleryCache_->previewStop->store(true);
     galleryCache_->previewDocument.reset();
     galleryCache_->textDocument.reset();

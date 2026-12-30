@@ -10,11 +10,16 @@ for "Network" locations in the left pane.
 
 ## What it supports
 
-- `OPTIONS`, `HEAD`, `GET`, `PROPFIND` (Depth 0/1)
+- `OPTIONS`, `HEAD`, `GET`, `PROPFIND` (Depth 0/1), byte ranges (`Range` / `If-Range` / `206`)
 - Basic authentication with scrypt password hashes (`hash-password`)
 - TLS required; plaintext is refused on non-loopback addresses
 - Path traversal / symlink escape protection inside the configured root
-- Directory listing, file metadata and streaming downloads
+- Directory listing, ETags, quotas, file metadata and streaming downloads
+- Progressive media: authenticated range requests let the desktop player start,
+  seek and read ahead without downloading the whole file first
+- Optional server-side thumbnails (`X-MVP-Thumbnail: 320` on `GET`) when
+  `ffmpeg` is installed on the server. The capability is advertised in
+  `PROPFIND`; without FFmpeg the desktop generates thumbnails from ranges
 
 ### Enable uploads
 
@@ -23,16 +28,38 @@ to let every authenticated account create files (PUT) and folders (MKCOL).
 With systemd, update the installed service's ExecStart command, then run
 `sudo systemctl daemon-reload` and `sudo systemctl restart mvp-network-server`.
 Use a dedicated share with write permissions and hard link support.
-Anonymous uploads, unconditional overwrites and moves are disabled. Only the
-configured admin can delete files or edit existing notes and records. GET and
-PUT return an ETag. To replace a file, send its current ETag in If-Match.
-A stale edit returns HTTP 412 and leaves the newer file untouched.
+Anonymous uploads and unconditional overwrites are disabled. Only the
+configured admin can delete files, move files or edit existing notes and
+records. GET and PUT return an ETag. To replace a file, send its current ETag
+in If-Match. A stale edit returns HTTP 412 and leaves the newer file untouched.
+
+When the server runs with `--admin-user` and `--writable`, that owner can also
+`MOVE` files and folders (rename or move) without overwriting an existing
+destination. Regular writable users can still copy, but cannot move or delete.
+`DELETE` and `MVPTRASH` require the admin account. Deletion is refused while an
+upload is in progress.
 
 In **Settings → Network**, internal viewing and automatic previews are on by
-default. With the preview pane open, selecting a file up to 32 MiB downloads
-it into encrypted temporary storage. Use Preview or Open for larger files.
-Playback starts after download. Opening a copy in a system app does not sync
-edits back to the share.
+default. Cloud folders render their listing immediately and load thumbnails
+in the background, prioritizing visible rows with bounded concurrency. The
+desktop caches thumbnails in memory and (when enabled) as OS-protected files
+keyed by the file version, so a remote change invalidates the cached preview.
+Videos stream in the built-in player through authenticated byte ranges with
+seeking, read-ahead, buffering indicators and reconnect retries. Cloud music
+uses the shared music player with queue, shuffle, repeat, artwork and metadata.
+Images, PDFs, text, notes and records open in the built-in viewers; notes and
+text save with `If-Match` conflict detection. When a server does not support
+ranges or a format cannot stream, the desktop falls back to an encrypted
+temporary download. Opening a copy in a system app does not sync edits back to
+the share.
+
+The transfer panel shows cloud uploads, downloads, copies, moves, imports and
+deletes next to phone copies: current file, file counts, bytes, real
+percentage, speed, ETA, pause/resume, cancel and retry. Vault-to-cloud and
+cloud-to-vault transfers stream without plaintext staging. Moves verify the
+destination before removing the source. Ctrl+C/Ctrl+V/Ctrl+X, drag and drop,
+and the context menu work between Windows files, the local vault and cloud
+folders.
 
 Cloud notes, records and other files are stored
 as ordinary files on the server. Use TLS and keep sensitive files in an encrypted

@@ -74,7 +74,8 @@ if [[ -z "$plugindir" || ! -d "$plugindir" ]]; then
   plugindir=/usr/lib/x86_64-linux-gnu/qt5/plugins
 fi
 
-for sub in platforms platforminputcontexts imageformats mediaservice audio iconengines xcbglintegrations; do
+for sub in platforms platforminputcontexts platformthemes styles imageformats iconengines \
+           mediaservice audio playlistformats bearer generic accessible xcbglintegrations; do
   if [[ -d "$plugindir/$sub" ]]; then
     mkdir -p "$root/plugins/$sub"
     cp -a "$plugindir/$sub/." "$root/plugins/$sub/"

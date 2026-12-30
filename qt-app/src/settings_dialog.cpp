@@ -917,20 +917,29 @@ SettingsDialog::SettingsDialog(const std::shared_ptr<core::Vault>& vault, QWidge
     internal->setAccessibleName(tr("Open cloud files in Mega Vault"));
     internal->setChecked(QSettings().value("network/internalViewer", true).toBool());
     row(cloudCard, tr("Open cloud files in Mega Vault"),
-        tr("Download to encrypted temporary storage for viewing. Turn off to open a downloaded copy in the system app."), internal);
+        tr("Stream videos and music directly with encrypted range requests, and open images, text, PDFs, notes and records in the built-in viewers. Turn off to open a downloaded copy in the system app."), internal);
     auto* previews = new PillSwitch(this);
     previews->setObjectName("cloudPreviews");
     previews->setAccessibleName(tr("Automatic cloud previews"));
     previews->setChecked(QSettings().value("network/automaticPreviews", true).toBool());
     previews->setEnabled(internal->isChecked());
     row(cloudCard, tr("Automatic cloud previews"),
-        tr("When the preview pane is open, download the selected file up to 32 MiB. Use Preview for larger files."), previews);
+        tr("Load thumbnails and metadata for cloud items in the background, starting with visible rows. No full download is needed."), previews);
+    auto* cloudCache = new PillSwitch(this);
+    cloudCache->setObjectName("cloudThumbnailCache");
+    cloudCache->setAccessibleName(tr("Cache cloud thumbnails"));
+    cloudCache->setChecked(QSettings().value("network/thumbnailCache", true).toBool());
+    row(cloudCard, tr("Cache cloud thumbnails"),
+        tr("Keep encrypted thumbnails on this PC so revisited folders open instantly. Cached entries are invalidated when a remote file changes."), cloudCache);
     connect(internal, &QCheckBox::toggled, this, [previews](bool enabled) {
         QSettings().setValue("network/internalViewer", enabled);
         previews->setEnabled(enabled);
     });
     connect(previews, &QCheckBox::toggled, this, [](bool enabled) {
         QSettings().setValue("network/automaticPreviews", enabled);
+    });
+    connect(cloudCache, &QCheckBox::toggled, this, [](bool enabled) {
+        QSettings().setValue("network/thumbnailCache", enabled);
     });
     auto* proxyCard = card(proxies);
     QString proxyError;
