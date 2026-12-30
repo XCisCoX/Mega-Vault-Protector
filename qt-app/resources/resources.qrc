@@ -26,6 +26,7 @@
         <file alias="kf-home.png">arke/kf-home.png</file>
         <file alias="lock.png">arke/lock.png</file>
         <file alias="open.png">arke/open.png</file>
+        <file alias="paste.png">arke/paste.png</file>
         <file alias="place-cloud.png">arke/place-cloud.png</file>
         <file alias="place-documents.png">arke/place-documents.png</file>
         <file alias="place-download.png">arke/place-download.png</file>

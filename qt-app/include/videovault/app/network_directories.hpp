@@ -15,6 +15,8 @@ class QLineEdit;
 class QListWidget;
 class QListWidgetItem;
 
+namespace videovault::core { class Vault; }
+
 namespace videovault::app {
 
 // A saved network location (WebDAV over HTTPS, or an SMB shared folder on
@@ -108,6 +110,7 @@ class NetworkPanel final : public QWidget {
 public:
     explicit NetworkPanel(QWidget* parent = nullptr);
     void reload();
+    void setSpace(const QString& id, qint64 used, qint64 available);
     void editLocation(const NetworkLocation& location);
     void removeLocation(const NetworkLocation& location);
 
@@ -135,6 +138,11 @@ public:
         std::shared_ptr<std::atomic_bool> canceled, QString downloadFolder = {}) const;
     QFuture<NetworkImport> upload(QString parent, QStringList paths, QString newFolder,
         std::shared_ptr<std::atomic_bool> canceled) const;
+    QFuture<NetworkImport> uploadVault(QString parent, std::shared_ptr<core::Vault> vault,
+        QVector<qint64> ids, std::shared_ptr<std::atomic_bool> canceled) const;
+    static QFuture<NetworkImport> downloadSelection(NetworkLocation location, QString password,
+        QVector<RemoteEntry> selected, std::shared_ptr<std::atomic_bool> canceled, QString downloadFolder = {});
+    const NetworkLocation& location() const { return location_; }
     enum class TransferKind { Open, Save };
     void startTransfer(TransferKind kind, const RemoteEntry& entry);
     const QVector<RemoteEntry>& entries() const { return entries_; }

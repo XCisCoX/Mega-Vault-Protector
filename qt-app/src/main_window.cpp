@@ -151,6 +151,11 @@ struct FileIdentity {
 };
 
 struct MainWindow::GalleryCache {
+    // This clipboard is scoped to one unlock session. No file data or passwords.
+    QVector<qint64> copiedLocal;
+    QVector<RemoteEntry> copiedRemote;
+    NetworkLocation copySource;
+    QHash<QString, QPair<qint64, qint64>> space;
     std::unordered_map<std::int64_t, QPixmap> thumbs;
     std::deque<std::int64_t> thumbOrder;
     std::unordered_map<std::int64_t, QListWidgetItem*> iconRows;
@@ -173,6 +178,7 @@ constexpr int kKindRemoteFolder = 10;
 constexpr int kKindRemoteFile = 11;
 constexpr int kRemotePathRole = Qt::UserRole + 24;
 constexpr int kNetworkIdRole = Qt::UserRole + 23;
+constexpr int kShareUsageRole = Qt::UserRole + 25;
 
 bool isSharedLibrary(int kind) {
     return kind == kKindPhone || kind == kKindNetwork || kind == kKindRemoteFolder || kind == kKindRemoteFile;
@@ -1001,7 +1007,7 @@ public:
             // carry no meta at all - the stacked "Folder" caption is what made
             // list rows look like a broken table.
             const QString meta = folderRow
-                ? tags
+                ? (index.data(kShareUsageRole).isValid() ? sizeText : tags)
                 : (tags.isEmpty() ? sizeText : QStringLiteral("%1  ·  %2").arg(sizeText, tags));
             QFont nameFont(QStringLiteral("Segoe UI"));
             nameFont.setPointSize(10);
@@ -1048,6 +1054,48 @@ public:
         const QPixmap source = index.data(Qt::UserRole + 4).value<QPixmap>();
         const int tileKind = index.data(Qt::UserRole + 12).toInt();
         const bool folderTile = tileKind == 1 || tileKind == 2 || isSharedLibrary(tileKind);
+        if (tileKind == kKindNetwork && index.data(kShareUsageRole).isValid()) {
+            const bool selected = option.state.testFlag(QStyle::State_Selected);
+            const auto ink = option.palette.color(QPalette::Text);
+            QColor border = ink;
+            border.setAlpha(38);
+            auto bg = selected ? option.palette.color(QPalette::Highlight) : ink;
+            bg.setAlpha(selected ? 55 : option.state.testFlag(QStyle::State_MouseOver) ? 21 : 8);
+            painter->setPen(QPen(selected ? option.palette.color(QPalette::Highlight) : border));
+            painter->setBrush(bg);
+            painter->drawRoundedRect(tile.adjusted(1,1,-1,-1), 8, 8);
+            const bool wide = tile.width() >= 220 && tile.height() < 116;
+            const auto extent = wide ? 36 : qBound(16, tile.height() - 66, 64);
+            const int left = tile.left() + (wide ? extent + 20 : 10);
+            const int width = tile.right() - left - 9;
+            const int top = wide ? tile.center().y() - 25 : tile.center().y() + (extent - 50) / 2;
+            painter->drawPixmap(QRect(wide ? tile.left() + 10 : tile.center().x() - extent / 2,
+                wide ? tile.center().y() - extent / 2 : top - extent - 4, extent, extent), source);
+            auto font = option.font;
+            font.setPixelSize(13);
+            font.setWeight(QFont::DemiBold);
+            painter->setFont(font);
+            painter->setPen(ink);
+            const auto align = (wide ? Qt::AlignLeft : Qt::AlignHCenter) | Qt::AlignVCenter;
+            painter->drawText(QRect(left, top, width, 18), align, painter->fontMetrics().elidedText(
+                index.data(Qt::UserRole + 1).toString(), Qt::ElideMiddle, width));
+            const double used = index.data(kShareUsageRole).toDouble();
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(border);
+            painter->drawRoundedRect(QRectF(left, top + 22, width, 6), 3, 3);
+            painter->setBrush(used > .9 ? QColor("#ed5656") : option.palette.color(QPalette::Highlight));
+            painter->drawRoundedRect(QRectF(left, top + 22, width * used, 6), 3, 3);
+            font.setWeight(QFont::Normal);
+            font.setPixelSize(12);
+            painter->setFont(font);
+            auto subtle = ink;
+            subtle.setAlpha(180);
+            painter->setPen(subtle);
+            painter->drawText(QRect(left, top + 32, width, 18), align, painter->fontMetrics().elidedText(
+                index.data(Qt::UserRole + 5).toString(), Qt::ElideRight, width));
+            painter->restore();
+            return;
+        }
         if (folderTile && sidebar) {
             const bool selected = option.state.testFlag(QStyle::State_Selected);
             const bool hovered = option.state.testFlag(QStyle::State_MouseOver);
@@ -2451,18 +2499,15 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
                 return true;
             }
             if (key->key() == Qt::Key_C) {
-                // The vault stores one copy of each file by content hash, so a
-                // duplicate cannot exist: say so instead of pretending to copy.
-                showStatus(QStringLiteral(
-                    "Files are stored once by content — there is no copy to paste. "
-                    "Use Cut (Ctrl+X) to move an item."), false);
+                copySelection();
                 return true;
             }
         }
         // Escape drops a pending cut, the way Explorer cancels a cut.
-        if (galleryHasFocus() && key->key() == Qt::Key_Escape && !cutItems_.empty()) {
+        if (galleryHasFocus() && key->key() == Qt::Key_Escape && (!cutItems_.empty()
+                || !galleryCache_->copiedLocal.isEmpty() || !galleryCache_->copiedRemote.isEmpty())) {
             clearCut();
-            showStatus(QStringLiteral("Cut cancelled."), false);
+            showStatus(tr("Clipboard cleared."), false);
             return true;
         }
         if (galleryHasFocus() && key->key() == Qt::Key_Left
@@ -3216,6 +3261,7 @@ QWidget* MainWindow::buildUnlockedPage() {
     connect(networkBrowser_, &NetworkBrowser::listingChanged, this, &MainWindow::renderNetworkGallery);
     connect(networkBrowser_, &NetworkBrowser::statusChanged, this, &MainWindow::showStatus);
     connect(networkBrowser_, &NetworkBrowser::connected, this, [this] {
+        updateShareSpace(activeNetworkId_, networkBrowser_->usedBytes(), networkBrowser_->availableBytes());
         if (activeNetworkId_.isEmpty() || networkRememberSaved_) return;
         for (const auto& location : loadNetworkLocations()) {
             if (location.id != activeNetworkId_) continue;
@@ -3294,6 +3340,7 @@ QWidget* MainWindow::buildUnlockedPage() {
     networkPanel_ = new NetworkPanel(folderPane_);
     paneLayout->insertWidget(0, networkPanel_);
     connect(networkPanel_, &NetworkPanel::locationsChanged, this, [this] {
+        galleryCache_->space.clear();
         if (!vault_ || !vault_->is_unlocked()) return;
         if (networkMode_) {
             for (const auto& saved : loadNetworkLocations()) {
@@ -4410,9 +4457,8 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
             role = item->data(0, Qt::UserRole).toLongLong();
             kind = item->data(0, Qt::UserRole + 12).toInt();
             if (!item->isSelected()) {
-                detailsTree_->clearSelection();
-                item->setSelected(true);
-                detailsTree_->setCurrentItem(item);
+                detailsTree_->setCurrentItem(item, 0,
+                    QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
             }
         }
     } else {
@@ -4425,9 +4471,7 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
             role = item->data(Qt::UserRole).toLongLong();
             kind = item->data(Qt::UserRole + 12).toInt();
             if (!item->isSelected()) {
-                iconList_->clearSelection();
-                item->setSelected(true);
-                iconList_->setCurrentItem(item);
+                iconList_->setCurrentItem(item, QItemSelectionModel::ClearAndSelect);
             }
         }
     }
@@ -4443,6 +4487,9 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
         const auto generation = galleryGeneration_;
         const bool folder = kind == kKindRemoteFolder;
         const bool file = kind == kKindRemoteFile;
+        if (folder || file) menu.quick(tr("Copy"), 9, QStringLiteral("arke/copy"), tr("Ctrl+C"));
+        if (!galleryCache_->copiedLocal.isEmpty())
+            menu.quick(folder ? tr("Paste into folder") : tr("Paste"), 10, QStringLiteral("arke/paste"), tr("Ctrl+V"));
         if (folder || file) menu.row(tr("Open"), 1, QStringLiteral("arke/open"), tr("Enter"));
         if (!networkBrowser_->entries().isEmpty()) {
             menu.row(on_item ? tr("Import to vault…") : tr("Import folder contents…"),
@@ -4466,7 +4513,9 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
             }
         }
         if (choice == 4) refreshGallery();
-        if (choice >= 5) networkTransfer(choice);
+        if (choice == 9) copySelection(0, remotePath);
+        else if (choice == 10) pasteCopy(0, folder ? remotePath : activeNetworkPath_);
+        else if (choice >= 5) networkTransfer(choice);
         return;
     }
     if (on_item && kind == kKindNetwork) {
@@ -4518,8 +4567,8 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
         menu.row(QStringLiteral("New from template…"), 4, QStringLiteral("arke/copy"));
         menu.divider();
         menu.row(QStringLiteral("Import package…"), 5, QStringLiteral("download"));
-        if (!cutItems_.empty()) {
-            menu.row(QStringLiteral("Paste"), 6, QStringLiteral("arke/copy"), QStringLiteral("Ctrl+V"));
+        if (!cutItems_.empty() || !galleryCache_->copiedRemote.isEmpty()) {
+            menu.row(QStringLiteral("Paste"), 6, QStringLiteral("arke/paste"), QStringLiteral("Ctrl+V"));
         }
         addColumnsCommand();
         switch (menu.execAt(global_position)) {
@@ -4551,9 +4600,10 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
     }
     if (kind == 1) {
         const qlonglong folder_id = -role;
+        menu.quick(tr("Copy"), 21, QStringLiteral("arke/copy"), tr("Ctrl+C"));
         menu.quick(QStringLiteral("Cut"), 6, QStringLiteral("arke/cut"), QStringLiteral("Ctrl+X"));
-        if (!cutItems_.empty()) {
-            menu.quick(QStringLiteral("Paste"), 7, QStringLiteral("arke/copy"), QStringLiteral("Ctrl+V"));
+        if (!cutItems_.empty() || !galleryCache_->copiedRemote.isEmpty()) {
+            menu.quick(QStringLiteral("Paste"), 7, QStringLiteral("arke/paste"), QStringLiteral("Ctrl+V"));
         }
         menu.quick(QStringLiteral("Rename"), 2, QStringLiteral("arke/rename"), QStringLiteral("F2"));
         menu.quick(QStringLiteral("Remove"), 4, QStringLiteral("arke/trash"), QStringLiteral("Del"), true);
@@ -4570,10 +4620,17 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
         case 2:
             beginRenameFolder(folder_id);
             break;
+        case 21:
+            copySelection(role);
+            break;
         case 6:
             cutSelection();
             break;
         case 7: {
+            if (!galleryCache_->copiedRemote.isEmpty()) {
+                pasteCopy(folder_id);
+                break;
+            }
             // Paste into the folder that was right-clicked, as Explorer does.
             const auto rows = cutItems_;
             if (moveRowsToFolder(rows, folder_id, cutFolderId_)) {
@@ -4605,9 +4662,10 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
         ? QStringLiteral(" %1 items").arg(count)
         : QString();
 
+    menu.quick(tr("Copy"), 21, QStringLiteral("arke/copy"), tr("Ctrl+C"));
     menu.quick(QStringLiteral("Cut"), 8, QStringLiteral("arke/cut"), QStringLiteral("Ctrl+X"));
-    if (!cutItems_.empty()) {
-        menu.quick(QStringLiteral("Paste"), 9, QStringLiteral("arke/copy"), QStringLiteral("Ctrl+V"));
+    if (!cutItems_.empty() || !galleryCache_->copiedRemote.isEmpty()) {
+        menu.quick(QStringLiteral("Paste"), 9, QStringLiteral("arke/paste"), QStringLiteral("Ctrl+V"));
     }
     if (count == 1) {
         menu.quick(QStringLiteral("Rename"), 3, QStringLiteral("arke/rename"), QStringLiteral("F2"));
@@ -4642,6 +4700,9 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
         break;
     case 4:
         beginMoveSelection(0);
+        break;
+    case 21:
+        copySelection(role);
         break;
     case 8:
         cutSelection();
@@ -4914,6 +4975,9 @@ void MainWindow::networkTransfer(int command, QStringList sources) {
         sources.append(path);
         break;
     }
+    case 9:
+        if (galleryCache_->copiedLocal.isEmpty() || sources.size() != 1) return;
+        break;
     case 8:
         folder = QInputDialog::getText(this, tr("New folder"), tr("Folder name")).trimmed();
         if (folder.isEmpty()) return;
@@ -4941,9 +5005,17 @@ void MainWindow::networkTransfer(int command, QStringList sources) {
         finishBatch(ok, ok ? message : stop->load() ? tr("Transfer canceled.") : result.error, 0);
         if (!ok && networkMode_ && source == activeNetworkId_) {
             if (result.authRequired) emit networkBrowser_->signInRequested();
-            else if (command != 5) refreshGallery();
+            else if (command != 5) {
+                refreshGallery();
+                if (!result.error.isEmpty()) showStatus(result.error, true);
+            }
         }
     });
+    if (command == 9) {
+        watcher->setFuture(networkBrowser_->uploadVault(sources.first(), vault_, galleryCache_->copiedLocal,
+                                                        networkImportStop_));
+        return;
+    }
     watcher->setFuture(command == 5
         ? networkBrowser_->prepareImport(selected, networkImportStop_, destination)
         : networkBrowser_->upload(activeNetworkPath_, sources, folder, networkImportStop_));
@@ -4982,6 +5054,12 @@ void MainWindow::beginNetworkImport() {
         return;
     }
 
+    importFromShare(std::move(selected), destination, networkBrowser_->location(), activeNetworkPassword_);
+}
+
+void MainWindow::importFromShare(QVector<RemoteEntry> selected, std::int64_t destination,
+                                 const NetworkLocation& location, const QString& password) {
+    const auto vault = vault_;
     // Keep this batch independent of gallery refreshes and navigation.
     batchBusy_ = true;
     networkImportTarget_ = destination;
@@ -4992,10 +5070,10 @@ void MainWindow::beginNetworkImport() {
     importButton_->setEnabled(false);
     importFolderButton_->setEnabled(false);
     settingsButton_->setEnabled(false);
-    showStatus(tr("Downloading from %1…").arg(activeNetworkName_), false);
+    showStatus(tr("Downloading from %1…").arg(location.name), false);
     auto* watcher = new QFutureWatcher<NetworkImport>(this);
     connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, vault, destination,
-            stop = networkImportStop_, source = activeNetworkId_] {
+            stop = networkImportStop_, source = location.id] {
         const auto result = watcher->result();
         watcher->deleteLater();
         if (stop->load() || vault != vault_ || !vault->is_unlocked()) {
@@ -5013,7 +5091,7 @@ void MainWindow::beginNetworkImport() {
         batchBusy_ = false;
         beginImportTree(std::move(sources), destination, result.staging);
     });
-    watcher->setFuture(networkBrowser_->prepareImport(std::move(selected), networkImportStop_));
+    watcher->setFuture(NetworkBrowser::downloadSelection(location, password, std::move(selected), networkImportStop_));
 }
 
 void MainWindow::beginImport() {
@@ -7120,12 +7198,78 @@ void MainWindow::applyPendingSelection() {
     }
 }
 
+void MainWindow::copySelection(qlonglong clickedId, const QString& clickedPath) {
+    if (!vault_ || !vault_->is_unlocked()) return;
+    if (networkMode_) {
+        bool all = false;
+        auto selected = networkSelection(&all);
+        // The details view can lose its selection when a popup takes focus.
+        // Never interpret that as a request to copy the whole folder.
+        if (!clickedPath.isEmpty() && (all || std::none_of(selected.begin(), selected.end(),
+                [&](const auto& entry) { return entry.path == clickedPath; }))) {
+            selected.clear();
+            for (const auto& entry : networkBrowser_->entries())
+                if (entry.path == clickedPath) selected.append(entry);
+            all = false;
+        }
+        if (all || selected.isEmpty()) {
+            showStatus(tr("Select files or folders to copy."), false);
+            return;
+        }
+        clearCut();
+        galleryCache_->copiedRemote = std::move(selected);
+        galleryCache_->copySource = networkBrowser_->location();
+        showStatus(tr("Ready to copy. Open a local folder and press Ctrl+V."), false);
+    } else {
+        auto rows = selectedRows();
+        if (clickedId && std::none_of(rows.begin(), rows.end(),
+                [clickedId](const auto& row) { return row.second == clickedId; }))
+            rows = {{clickedId < 0 ? 1 : 0, clickedId}};
+        if (rows.empty()) {
+            showStatus(tr("Select files or folders to copy."), false);
+            return;
+        }
+        clearCut();
+        for (const auto& row : rows) galleryCache_->copiedLocal.append(row.second);
+        showStatus(tr("Paste in a connected folder to upload the original files."), false);
+    }
+}
+
+void MainWindow::pasteCopy(std::int64_t destination, const QString& remotePath) {
+    if (!vault_ || !vault_->is_unlocked() || batchBusy_) return;
+    if (networkMode_) {
+        if (galleryCache_->copiedLocal.isEmpty()) {
+            showStatus(tr("Copy files or folders from your local vault first."), false);
+            return;
+        }
+        networkTransfer(9, {remotePath});
+        return;
+    }
+    if (galleryCache_->copiedRemote.isEmpty()) {
+        showStatus(tr("Paste in a connected vault, or use Cut to move items locally."), false);
+        return;
+    }
+    const auto source = galleryCache_->copySource;
+    for (auto location : loadNetworkLocations()) {
+        if (location.id != source.id || location.address != source.address ||
+            location.username != source.username || location.protocol != source.protocol) continue;
+        QString password;
+        const auto vault = vault_;
+        if (!lookupNetworkPassword(location, &password) && !promptNetworkSignIn(location, &password)) return;
+        if (vault != vault_ || !vault->is_unlocked() || batchBusy_ || galleryCache_->copiedRemote.isEmpty()) return;
+        importFromShare(galleryCache_->copiedRemote, destination, location, password);
+        return;
+    }
+    showStatus(tr("The source connection changed. Copy the items again."), true);
+}
+
 void MainWindow::cutSelection() {
     const auto rows = selectedRows();
     if (rows.empty()) {
         showStatus(QStringLiteral("Select files or folders, then press Ctrl+X."), false);
         return;
     }
+    clearCut();
     cutItems_ = rows;
     cutFolderId_ = currentFolderId_;
     applyCutDimming();
@@ -7135,7 +7279,10 @@ void MainWindow::cutSelection() {
 }
 
 void MainWindow::pasteCutSelection() {
-    if (networkMode_) return;
+    if (networkMode_ || !galleryCache_->copiedRemote.isEmpty() || !galleryCache_->copiedLocal.isEmpty()) {
+        pasteCopy(currentFolderId_, activeNetworkPath_);
+        return;
+    }
     if (cutItems_.empty()) {
         showStatus(QStringLiteral("Nothing is cut. Select items and press Ctrl+X first."), false);
         return;
@@ -7150,6 +7297,9 @@ void MainWindow::pasteCutSelection() {
 }
 
 void MainWindow::clearCut() {
+    galleryCache_->copiedLocal.clear();
+    galleryCache_->copiedRemote.clear();
+    galleryCache_->copySource = {};
     cutItems_.clear();
     cutFolderId_ = 0;
     applyCutDimming();
@@ -7679,6 +7829,31 @@ void MainWindow::activateRemoteEntry(const QString& path, bool folder) {
     }
 }
 
+void MainWindow::updateShareSpace(const QString& id, qint64 used, qint64 available) {
+    if (id.isEmpty() || used < 0 || available < 0 || used > std::numeric_limits<qint64>::max() - available
+            || used + available == 0) return;
+    galleryCache_->space.insert(id, qMakePair(used, available));
+    networkPanel_->setSpace(id, used, available);
+    if (networkMode_ || currentFolderId_ != 0) return;
+    const auto size = [](qint64 bytes) { return QLocale().formattedDataSize(bytes, 1, QLocale::DataSizeSIFormat); };
+    const auto detail = tr("%1 free of %2").arg(size(available), size(used + available));
+    for (int i = 0; i < iconList_->count(); ++i) {
+        auto* tile = iconList_->item(i);
+        if (tile->data(kNetworkIdRole).toString() != id) continue;
+        tile->setData(kShareUsageRole, double(used) / (used + available));
+        tile->setData(Qt::UserRole + 5, detail);
+        tile->setToolTip(tile->data(Qt::UserRole + 1).toString() + "\n" + detail);
+        break;
+    }
+    for (int i = 0; i < detailsTree_->topLevelItemCount(); ++i) {
+        auto* row = detailsTree_->topLevelItem(i);
+        if (row->data(0, kNetworkIdRole).toString() != id) continue;
+        row->setText(1, tr("%1 free").arg(size(available)));
+        row->setToolTip(1, detail);
+        break;
+    }
+}
+
 void MainWindow::renderNetworkGallery() {
     if (!networkMode_ || !vault_ || !vault_->is_unlocked()) return;
     galleryListing_ = networkBrowser_->loading();
@@ -7715,15 +7890,16 @@ void MainWindow::renderNetworkGallery() {
         if (galleryListing_) message = tr("Loading…");
         emptyState_->setText(message);
     }
-    QString summary = tr("%1 items · %2").arg(count).arg(compactSize(bytes));
+    const auto itemCount = count == 1 ? tr("1 item") : tr("%1 items").arg(count);
+    QString summary = tr("%1 · %2").arg(itemCount, compactSize(bytes));
     const auto used = networkBrowser_->usedBytes();
     const auto freeBytes = networkBrowser_->availableBytes();
     if (used >= 0 && freeBytes >= 0 && used <= std::numeric_limits<qint64>::max() - freeBytes) {
         const auto size = [](qint64 n) {
             return QLocale().formattedDataSize(n, 2, QLocale::DataSizeSIFormat);
         };
-        summary = tr("%1 items · %2 of %3 used · %4 free")
-            .arg(count).arg(size(used), size(used + freeBytes), size(freeBytes));
+        summary = tr("%1 · %2 of %3 used · %4 free")
+            .arg(itemCount, size(used), size(used + freeBytes), size(freeBytes));
     }
     setFooterSummary(galleryListing_ ? tr("Loading…") : summary);
     iconList_->doItemsLayout();
@@ -9346,6 +9522,24 @@ void MainWindow::refreshGallery() {
                 addLibraryEntry(iconList_, detailsTree_, 0, kKindNetwork, location.name,
                     tr("Network"), cloud, location.id);
                 ++folderCount;
+                if (galleryCache_->space.contains(location.id)) {
+                    const auto space = galleryCache_->space.value(location.id);
+                    updateShareSpace(location.id, space.first, space.second);
+                }
+                // Never prompt for credentials while painting the library root.
+                QString password;
+                if (!lookupNetworkPassword(location, &password)) continue;
+                auto* spaceWatcher = new QFutureWatcher<RemoteListing>(this);
+                connect(spaceWatcher, &QFutureWatcherBase::finished, this,
+                    [this, spaceWatcher, generation, id = location.id] {
+                        const auto result = spaceWatcher->result();
+                        spaceWatcher->deleteLater();
+                        if (galleryGeneration_ != generation || !result.error.isEmpty()) return;
+                        updateShareSpace(id, result.used, result.available);
+                    });
+                spaceWatcher->setFuture(QtConcurrent::run([location, password] {
+                    return listRemoteDirectory(location, {}, password);
+                }));
             }
         }
         for (const auto& child : childFolders) {
@@ -11179,6 +11373,10 @@ void MainWindow::lockVault() {
     decoratedIds_.clear();
     galleryListing_ = false;
     metadataRequested_.clear();
+    galleryCache_->copiedLocal.clear();
+    galleryCache_->copiedRemote.clear();
+    galleryCache_->copySource = {};
+    galleryCache_->space.clear();
     cutItems_.clear();
     dragPayload_.clear();
     dragPayloadValid_ = false;

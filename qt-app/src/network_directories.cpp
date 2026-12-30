@@ -4,6 +4,12 @@
 #include "videovault/app/proxy_settings.hpp"
 
 
+#include "videovault/core/vault.hpp"
+#include <QPainter>
+#include <QSet>
+#include <QStyledItemDelegate>
+#include <QTemporaryFile>
+#include <cstring>
 #include <QAction>
 #include <QApplication>
 #include <QCryptographicHash>
@@ -895,6 +901,12 @@ RemoteListing listRemoteDirectory(const NetworkLocation& location, const QString
             listing.error = QStringLiteral("That folder can't be found on the server.");
             return listing;
         }
+        ULARGE_INTEGER free{}, total{};
+        const auto directory = (QDir::toNativeSeparators(full) + "\\").toStdWString();
+        if (GetDiskFreeSpaceExW(directory.c_str(), &free, &total, nullptr) && total.QuadPart >= free.QuadPart) {
+            listing.used = total.QuadPart - free.QuadPart;
+            listing.available = free.QuadPart;
+        }
         const auto infos = dir.entryInfoList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot,
             QDir::DirsFirst | QDir::Name | QDir::IgnoreCase);
         for (const auto& info : infos) {
@@ -1085,6 +1097,63 @@ void NetworkLocationDialog::accept() {
 // Left-pane Network panel
 // ---------------------------------------------------------------------------
 
+namespace {
+class ShareDelegate final : public QStyledItemDelegate {
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+    void paint(QPainter* p, const QStyleOptionViewItem& option, const QModelIndex& index) const override {
+        const auto free = index.data(Qt::UserRole + 1).toString();
+        if (free.isEmpty()) return QStyledItemDelegate::paint(p, option, index);
+        QStyleOptionViewItem row(option);
+        initStyleOption(&row, index);
+        const auto name = row.text;
+        row.text.clear();
+        const auto* style = row.widget ? row.widget->style() : QApplication::style();
+        style->drawControl(QStyle::CE_ItemViewItem, &row, p, row.widget);
+        p->save();
+        p->setRenderHint(QPainter::Antialiasing);
+        const auto area = row.rect.adjusted(30, 0, -9, -5);
+        auto font = row.font;
+        font.setPixelSize(12);
+        p->setFont(font);
+        auto ink = row.palette.color(QPalette::Text);
+        ink.setAlpha(170);
+        p->setPen(ink);
+        const int right = p->fontMetrics().horizontalAdvance(free);
+        p->drawText(area, Qt::AlignVCenter | Qt::AlignRight, free);
+        p->setFont(row.font);
+        p->setPen(row.palette.color(QPalette::Text));
+        const auto label = area.adjusted(0, 0, -right - 8, 0);
+        p->drawText(label, Qt::AlignLeft | Qt::AlignVCenter,
+            p->fontMetrics().elidedText(name, Qt::ElideMiddle, qMax(0, label.width())));
+        const auto used = index.data(Qt::UserRole + 2).toDouble();
+        const QRectF bar(area.left(), area.bottom() - 2, area.width(), 2);
+        p->setPen(Qt::NoPen);
+        ink.setAlpha(40);
+        p->setBrush(ink);
+        p->drawRoundedRect(bar, 1, 1);
+        p->setBrush(used > .9 ? QColor("#ed5656") : row.palette.color(QPalette::Highlight));
+        p->drawRoundedRect(QRectF(bar.x(), bar.y(), bar.width() * used, 2), 1, 1);
+        p->restore();
+    }
+};
+}
+
+void NetworkPanel::setSpace(const QString& id, qint64 used, qint64 available) {
+    for (int i = 0; i < list_->count(); ++i) {
+        auto* item = list_->item(i);
+        if (item->data(Qt::UserRole).toString() != id) continue;
+        const double total = double(used) + available;
+        if (used < 0 || available < 0 || total <= 0) return;
+        item->setData(Qt::UserRole + 1, tr("%1 free").arg(
+            QLocale().formattedDataSize(available, 1, QLocale::DataSizeSIFormat)));
+        item->setData(Qt::UserRole + 2, double(used) / total);
+        item->setToolTip(item->data(Qt::UserRole + 3).toString() + "\n" +
+            tr("%1 free of %2").arg(QLocale().formattedDataSize(available, 2, QLocale::DataSizeSIFormat),
+                                    QLocale().formattedDataSize(qint64(total), 2, QLocale::DataSizeSIFormat)));
+    }
+}
+
 NetworkPanel::NetworkPanel(QWidget* parent) : QWidget(parent) {
     setObjectName(QStringLiteral("networkPanel"));
     setStyleSheet(QStringLiteral(
@@ -1140,6 +1209,7 @@ NetworkPanel::NetworkPanel(QWidget* parent) : QWidget(parent) {
 
     list_ = new QListWidget(this);
     list_->setObjectName(QStringLiteral("networkList"));
+    list_->setItemDelegate(new ShareDelegate(list_));
     list_->setAccessibleName(QStringLiteral("Network locations"));
     list_->setFrameShape(QFrame::NoFrame);
     list_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -1181,6 +1251,7 @@ void NetworkPanel::reload() {
         item->setData(Qt::UserRole, location.id);
         QString tip = protocolLabel(location.protocol) + QStringLiteral("\n") + location.address;
         if (!location.username.isEmpty()) tip += QStringLiteral("\n") + location.username;
+        item->setData(Qt::UserRole + 3, tip);
         item->setToolTip(tip);
     }
     const bool empty = locations.isEmpty();
@@ -1328,16 +1399,57 @@ bool validTransferName(const QString& name) {
         && !name.endsWith('.') && !name.endsWith(' ');
 }
 
+// Read authenticated ranges on demand. A vault copy never needs a plaintext
+// export on the local filesystem or file URLs on the Windows clipboard.
+class VaultUploadDevice final : public QIODevice {
+public:
+    VaultUploadDevice(core::Vault& vault, qint64 id, qint64 length, const std::atomic_bool& stop)
+        : vault_(vault), id_(id), length_(length), stop_(stop) {
+        open(QIODevice::ReadOnly | QIODevice::Unbuffered);
+    }
+    qint64 size() const override { return length_; }
+
+private:
+    qint64 readData(char* data, qint64 requested) override {
+        if (stop_.load()) return -1;
+        const auto count = qMin<qint64>(qMin<qint64>(requested, length_ - pos()), 1024 * 1024);
+        if (count <= 0) return 0;
+        auto chunk = vault_.read_video_range(id_, pos(), count);
+        if (!chunk || chunk.value().empty()) return -1;
+        std::memcpy(data, chunk.value().data(), chunk.value().size());
+        return static_cast<qint64>(chunk.value().size());
+    }
+    qint64 writeData(const char*, qint64) override { return -1; }
+    core::Vault& vault_;
+    qint64 id_, length_;
+    const std::atomic_bool& stop_;
+};
+
 RemoteTransfer createRemote(const NetworkLocation& location, const QString& password,
-                            const QString& path, const QString& source) {
-    const bool directory = source.isEmpty();
+                            const QString& path, const QString& source, QIODevice* stream = nullptr) {
+    const bool directory = source.isEmpty() && !stream;
     if (location.protocol == "smb") {
         const auto target = QDir(QDir::fromNativeSeparators(location.address)).filePath(path);
+        if (stream) {
+            QTemporaryFile output(target + ".XXXXXX");
+            if (!output.open()) return {false, false, output.errorString()};
+            while (stream->pos() < stream->size()) {
+                const auto bytes = stream->read(1024 * 1024);
+                if (bytes.isEmpty() || output.write(bytes) != bytes.size())
+                    return {false, false, QObject::tr("Copy failed for %1.").arg(path)};
+            }
+            if (output.flush() && output.rename(target)) {
+                output.setAutoRemove(false);
+                return {true};
+            }
+            return {false, false, output.errorString()};
+        }
         if (directory ? QDir().mkdir(target) : QFile::copy(source, target)) return {true};
         return {false, false, QObject::tr("Cannot create %1. Check permissions and existing names.").arg(path)};
     }
-    QFile file(source);
-    if (!directory && !file.open(QIODevice::ReadOnly)) return {false, false, file.errorString()};
+    QFile local(source);
+    QIODevice& file = stream ? *stream : static_cast<QIODevice&>(local);
+    if (!directory && !stream && !file.open(QIODevice::ReadOnly)) return {false, false, file.errorString()};
     const auto url = webDavUrl(location.address, path, directory);
     const auto auth = basicAuthHeader(location.username, password);
     const QByteArray verb = directory ? "MKCOL" : "PUT";
@@ -1454,10 +1566,88 @@ QFuture<NetworkImport> NetworkBrowser::upload(QString parent, QStringList paths,
     });
 }
 
+QFuture<NetworkImport> NetworkBrowser::uploadVault(QString parent, std::shared_ptr<core::Vault> vault,
+    QVector<qint64> ids, std::shared_ptr<std::atomic_bool> canceled) const {
+    return QtConcurrent::run([location = location_, password = password_, parent, vault, ids, canceled,
+                              available = available_] {
+        NetworkImport result;
+        auto folders = vault->list_folders();
+        auto files = vault->list_videos();
+        if (!folders || !files) {
+            result.error = tr("Cannot read the unlocked library.");
+            return result;
+        }
+        // Positive IDs are files. Negative IDs are virtual folders.
+        struct Source { QString name; qint64 size; };
+        QHash<qint64, Source> sources;
+        QHash<qint64, QVector<qint64>> children;
+        for (const auto& folder : folders.value()) {
+            sources.insert(-folder.id, {QString::fromStdString(folder.name), 0});
+            children[-folder.parent_id].append(-folder.id);
+        }
+        for (const auto& file : files.value()) {
+            sources.insert(file.id, {QString::fromStdString(file.display_name), qint64(file.original_size)});
+            children[-file.folder_id].append(file.id);
+        }
+        QVector<QPair<qint64, QString>> pending;
+        QSet<QString> destinations;
+        auto remaining = available;
+        auto collect = [&](auto&& recurse, qint64 id, const QString& base, int depth) -> bool {
+            if (canceled->load()) return false;
+            const auto source = sources.value(id);
+            if (depth > 100 || !validTransferName(source.name)) {
+                result.error = tr("The selection changed or has an invalid name. Copy it again.");
+                return false;
+            }
+            const auto path = base.isEmpty() ? source.name : base + "/" + source.name;
+            if (destinations.contains(path.toCaseFolded())) {
+                result.error = tr("Two selected items have the same destination: %1").arg(path);
+                return false;
+            }
+            destinations.insert(path.toCaseFolded());
+            if (remaining >= 0 && (remaining -= source.size) < 0) {
+                result.error = tr("Not enough free space for this selection.");
+                return false;
+            }
+            pending.append(qMakePair(id, path));
+            if (id < 0) {
+                for (auto child : children.value(id))
+                    if (!recurse(recurse, child, path, depth + 1)) return false;
+            }
+            return true;
+        };
+        if (!parent.isEmpty()) {
+            for (const auto& part : parent.split('/')) {
+                if (!validTransferName(part)) {
+                    result.error = tr("Invalid destination.");
+                    return result;
+                }
+            }
+        }
+        for (auto id : ids)
+            if (!collect(collect, id, parent, 0)) return result;
+        for (const auto& item : pending) {
+            if (canceled->load()) break;
+            VaultUploadDevice stream(*vault, item.first, sources.value(item.first).size, *canceled);
+            auto transfer = createRemote(location, password, item.second, {}, item.first > 0 ? &stream : nullptr);
+            if (!transfer.ok) {
+                result.error = transfer.error;
+                result.authRequired = transfer.authRequired;
+                break;
+            }
+        }
+        return result;
+    });
+}
+
 QFuture<NetworkImport> NetworkBrowser::prepareImport(QVector<RemoteEntry> selected,
     std::shared_ptr<std::atomic_bool> canceled, QString downloadFolder) const {
-    // Capture the source before the user navigates away or refreshes the gallery.
-    return QtConcurrent::run([location = location_, password = password_, selected, canceled, downloadFolder] {
+    return downloadSelection(location_, password_, std::move(selected), canceled, downloadFolder);
+}
+
+QFuture<NetworkImport> NetworkBrowser::downloadSelection(NetworkLocation location, QString password,
+    QVector<RemoteEntry> selected, std::shared_ptr<std::atomic_bool> canceled, QString downloadFolder) {
+    return QtConcurrent::run([location, password, selected, canceled, downloadFolder] {
         NetworkImport result;
         const auto base = downloadFolder.isEmpty() ? QDir::temp() : QDir(downloadFolder);
         result.staging = std::make_shared<QTemporaryDir>(base.filePath(".vault-transfer-XXXXXX"));

@@ -108,7 +108,12 @@ In the desktop app:
 1. In Library, add a network location with its HTTPS address, username and password.
 2. Open the location and browse to the destination. Drag files or folders from
    Explorer, or use **+** to upload files, upload a folder or create a folder.
-3. Select files or folders and right-click **Download to…** to save them on
+3. To copy between an unlocked local vault and the share, select files or folders,
+   press **Ctrl+C**, open the destination and press **Ctrl+V**. You can also use
+   the Copy and Paste commands in the context menu. Uploads send the original
+   file contents. Local imports encrypt them in the destination vault. Locking
+   clears the in-app selection.
+4. Select files or folders and right-click **Download to…** to save them on
    your PC. **Import to vault…** copies them into the unlocked local vault.
 
 > Plain `http://` is accepted by the desktop client only for loopback and by the

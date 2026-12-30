@@ -135,6 +135,11 @@ private:
     void beginImportFolder();
     void beginImportMany(std::vector<std::filesystem::path> sources, std::int64_t folder_id);
     void beginNetworkImport();
+    void importFromShare(QVector<RemoteEntry> selected, std::int64_t destination,
+                         const NetworkLocation& location, const QString& password);
+    void copySelection(qlonglong clickedId = 0, const QString& clickedPath = {});
+    void pasteCopy(std::int64_t destination, const QString& remotePath = {});
+    void updateShareSpace(const QString& id, qint64 used, qint64 available);
     void networkMenu(QWidget* anchor);
     void networkTransfer(int command, QStringList sources = {});
     QVector<RemoteEntry> networkSelection(bool* allVisible = nullptr) const;
