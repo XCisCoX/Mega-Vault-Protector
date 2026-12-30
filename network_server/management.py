@@ -70,13 +70,26 @@ def manage_vault(handler, fields):
         if any(v["name"].casefold() == name.casefold() for i, v in records.items() if i != key):
             raise ValueError("That vault name is already in use.")
     if action == "create":
+        if fields.get("mode") == "wrapped" and any(not v.get("sealed") for v in records.values()):
+            raise ValueError("Migrate the existing share before creating an encrypted vault.")
         if key or len(records) >= 500:
             raise ValueError("Cannot create this vault.")
-        key = secrets.token_hex(16) if records else "library"
-        if any(v.get("sealed") for v in records.values()) or fields.get("mode") == "sealed":
+        requested = fields.get("client_id")
+        if requested and not records:
+            raise ValueError("Refresh the vault list and retry.")
+        if requested and (len(requested) != 32 or any(c not in "0123456789abcdef" for c in requested)
+                          or requested in records):
+            raise ValueError("Refresh the vault list and retry.")
+        key = requested or (secrets.token_hex(16) if records else "library")
+        if any(v.get("sealed") for v in records.values()) or fields.get("mode") in ("sealed", "wrapped"):
             if not records and any(not hidden(item.name) for item in cfg["root"].iterdir()):
                 raise ValueError("Migrate existing files on a trusted PC before enabling encrypted storage.")
             record = {"name": name, "sealed": True}
+            if fields.get("keybox") or fields.get("mode") == "wrapped" or requested:
+                box = fields.get("keybox", "")
+                if len(box) != 152 or any(c not in "0123456789abcdef" for c in box):
+                    raise ValueError("Create a vault password in an HTTPS browser or the Windows app.")
+                record["keybox"] = box
         else:
             record = {"name": name, "hash": handler.hash_vault(fields.get("password", ""))}
         if key != "library":
@@ -132,7 +145,7 @@ def vault_panel(handler, form):
             rows.append(f"""<div class="row"><strong>{name}</strong><span>{used} · Client encrypted</span>
             <details><summary>Manage</summary>
             {start}<input name="name" maxlength="80" required value="{name}"><button name="action" value="rename">Rename</button></form>
-            {start}<label><input type="checkbox" name="confirm" value="yes" required> Keep encrypted files for restore</label>
+            {start}<input type="hidden" name="confirm" value="yes"><small>Archived vaults can be restored and still use storage.</small>
             <button class="danger" name="action" value="remove">Remove vault</button></form></details></div>""")
             continue
         rows.append(f"""<div class="row"><strong>{name}</strong><span>{used}</span>
@@ -316,7 +329,7 @@ def dispatch(handler):
     handler.send_header("X-Content-Type-Options", "nosniff")
     handler.send_header("Referrer-Policy", "no-referrer")
     handler.send_header("Content-Security-Policy",
-                        "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'")
+                        f"default-src 'none'; script-src 'nonce-{cfg['csrf']}'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'")
     handler.send_header("Connection", "close")
     handler.end_headers()
     handler.wfile.write(body)
@@ -333,6 +346,13 @@ def render(handler, folder):
     cfg = handler.config
     root = cfg["root"]
     records = {} if handler.vault_key else catalog(cfg)
+    if not handler.vault_key and (any(r.get("sealed") for r in records.values()) or
+            (not records and not any(not hidden(f.name) for f in root.iterdir()))):
+        if __package__:
+            from . import dashboard
+        else:
+            import dashboard
+        return dashboard.render(handler, records, size)
     if records:
         folder = ""
     path = local_path(root, folder) if folder else root

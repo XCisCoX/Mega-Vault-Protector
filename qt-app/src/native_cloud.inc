@@ -369,6 +369,44 @@ RemoteTransfer nativePut(const QString& token,const QString& path,const QString&
 }
 } // namespace
 
+namespace {
+// Web Crypto and the desktop share a fixed envelope: salt[16], IV[12],
+// AES-256-GCM ciphertext[32], tag[16]. Only the random key opens the native vault.
+bool vaultEnvelope(const QByteArray& password, QByteArray& box, QByteArray& secret, bool create) {
+    if (create) {
+        box.resize(76);
+        secret.resize(32);
+        if (RAND_bytes(reinterpret_cast<unsigned char*>(box.data()),28)!=1
+            || RAND_bytes(reinterpret_cast<unsigned char*>(secret.data()),32)!=1) return false;
+    } else {
+        if (box.size()!=152) return false;
+        const auto raw=QByteArray::fromHex(box);
+        if (raw.toHex()!=box) return false;
+        box=raw;
+        secret.resize(32);
+    }
+    auto* bytes=reinterpret_cast<unsigned char*>(box.data());
+    auto* plain=reinterpret_cast<unsigned char*>(secret.data());
+    unsigned char key[32]{};
+    std::unique_ptr<EVP_CIPHER_CTX,decltype(&EVP_CIPHER_CTX_free)> ctx(EVP_CIPHER_CTX_new(),EVP_CIPHER_CTX_free);
+    const bool ready=ctx && PKCS5_PBKDF2_HMAC(password.constData(),password.size(),bytes,16,
+        600000,EVP_sha256(),32,key)==1
+        && EVP_CipherInit_ex(ctx.get(),EVP_aes_256_gcm(),nullptr,key,bytes+16,create)==1;
+    OPENSSL_cleanse(key,sizeof(key));
+    int count=0;
+    unsigned char tail[16]{};
+    if (!ready || EVP_CipherUpdate(ctx.get(),create?bytes+28:plain,&count,create?plain:bytes+28,32)!=1
+        || count!=32 || (!create && EVP_CIPHER_CTX_ctrl(ctx.get(),EVP_CTRL_GCM_SET_TAG,16,bytes+60)!=1)
+        || EVP_CipherFinal_ex(ctx.get(),tail,&count)!=1
+        || (create && EVP_CIPHER_CTX_ctrl(ctx.get(),EVP_CTRL_GCM_GET_TAG,16,bytes+60)!=1)) {
+        secret.fill(0);
+        return false;
+    }
+    if (create) box=box.toHex();
+    return true;
+}
+}
+
 RemoteListing openNativeCloud(const NetworkLocation& location, const QString& account, const QString& key,
                              QByteArray password, bool initialize) {
     RemoteListing out;
@@ -386,6 +424,18 @@ RemoteListing openNativeCloud(const NetworkLocation& location, const QString& ac
     if (!objects.nativeObjects) {
         out.error=QObject::tr("The server does not support encrypted storage. Upload blocked.");
         return out;
+    }
+    if (!objects.keybox.isEmpty()) {
+        QByteArray key;
+        if (!vaultEnvelope(state->password,objects.keybox,key,false)) {
+            out.authRequired=true;
+            out.error=QObject::tr("Incorrect vault password or damaged key.");
+            return out;
+        }
+        state->password.fill(0);
+        state->password=key.toHex();
+        key.fill(0);
+        initialize=objects.entries.isEmpty();
     }
     if (objects.entries.isEmpty() && !initialize) {
         out.error=QObject::tr("This vault has no encrypted index.");

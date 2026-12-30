@@ -18,6 +18,9 @@
 #include <QBuffer>
 #include <QTemporaryDir>
 #include <QJsonArray>
+#include <openssl/evp.h>
+#include <openssl/rand.h>
+#include <QUuid>
 #include <QUuid>
 #include <QtEndian>
 #include <QRandomGenerator>
@@ -33,6 +36,7 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
+#include <QCheckBox>
 #include <QFutureWatcher>
 #include <QHBoxLayout>
 #include <QHash>
@@ -85,6 +89,7 @@
 #endif
 #include <windows.h>
 #include <winhttp.h>
+#include <wincrypt.h>
 #include <winnetwk.h>
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "mpr.lib")
@@ -359,6 +364,10 @@ RemoteListing parseDavMultistatus(const QUrl& requestUrl, const QUrl& baseUrl, c
             const QString name = xml.name().toString();
             if (xml.namespaceUri() == QStringLiteral("urn:mega-vault") && name == "objects") {
                 listing.nativeObjects = xml.readElementText() == "native-v1";
+            } else if (xml.namespaceUri() == QStringLiteral("urn:mega-vault") && name == "empty") {
+                listing.firstVault = xml.readElementText() == "true";
+            } else if (xml.namespaceUri() == QStringLiteral("urn:mega-vault") && name == "keybox") {
+                listing.keybox = xml.readElementText().toLatin1();
             } else if (xml.namespaceUri() == QStringLiteral("urn:mega-vault") && name == "sealed") {
                 const auto keys = QJsonDocument::fromJson(xml.readElementText().toUtf8()).array();
                 for (const auto& v : keys)
@@ -470,7 +479,7 @@ QString winHttpErrorText(const DWORD code) {
     case 12029: return QStringLiteral("Can't connect to the server. Check the address and port.");
     case 12030: return QStringLiteral("The connection to the server was lost.");
     case 12175:
-    case 12038: return QStringLiteral("The server's certificate isn't trusted. Enable self-signed certificates for this location if you trust it.");
+    case 12038: return QStringLiteral("Windows could not verify the secure connection. For a self-signed certificate, edit this server in Network and verify its fingerprint.");
     default: return QStringLiteral("The WebDAV request failed (Windows error %1).").arg(code);
     }
 }
@@ -522,6 +531,33 @@ DWORD readWinHttpResponse(HINTERNET request, QByteArray* body, QIODevice* file, 
     }
 }
 
+QString certificateSetting(const QUrl& url) {
+    return QStringLiteral("network/trustedCertificates/%1_%2").arg(url.host().toLower()).arg(url.port(443));
+}
+
+// Query the endpoint anonymously before supplying account credentials.
+QByteArray serverFingerprint(HINTERNET connection) {
+    WinHttpHandle probe;
+    probe.value = WinHttpOpenRequest(connection, L"HEAD", L"/", nullptr, WINHTTP_NO_REFERER,
+                                     WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    if (!probe.value) return {};
+    DWORD flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID;
+    DWORD disable = WINHTTP_DISABLE_REDIRECTS;
+    if (!WinHttpSetOption(probe.value, WINHTTP_OPTION_DISABLE_FEATURE, &disable, sizeof(disable))
+        || !WinHttpSetOption(probe.value, WINHTTP_OPTION_SECURITY_FLAGS, &flags, sizeof(flags))
+        || !WinHttpSendRequest(probe.value, nullptr, 0, nullptr, 0, 0, 0)
+        || !WinHttpReceiveResponse(probe.value, nullptr)) return {};
+    PCCERT_CONTEXT cert = nullptr;
+    DWORD length = sizeof(cert);
+    if (!WinHttpQueryOption(probe.value, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &cert, &length)
+        || !cert) return {};
+    const auto digest = QCryptographicHash::hash(QByteArray::fromRawData(
+        reinterpret_cast<const char*>(cert->pbCertEncoded), int(cert->cbCertEncoded)),
+        QCryptographicHash::Sha256).toHex();
+    CertFreeCertificateContext(cert);
+    return digest;
+}
+
 bool winHttpOpenRequest(const QUrl& url, const QString& verb, const QString& username,
                         const QString& password, const bool allowSelfSigned,
                         WinHttpHandle* session, WinHttpHandle* connection,
@@ -563,7 +599,17 @@ bool winHttpOpenRequest(const QUrl& url, const QString& verb, const QString& use
         if (error) *error = winHttpErrorText(GetLastError());
         return false;
     }
+    DWORD disable = WINHTTP_DISABLE_REDIRECTS;
+    if (!WinHttpSetOption(request->value, WINHTTP_OPTION_DISABLE_FEATURE, &disable, sizeof(disable))) {
+        if (error) *error = winHttpErrorText(GetLastError());
+        return false;
+    }
     if (allowSelfSigned && scheme == QStringLiteral("https")) {
+        const auto expected = QSettings().value(certificateSetting(url)).toByteArray();
+        if (expected.size() != 64 || serverFingerprint(connection->value) != expected) {
+            if (error) *error = QObject::tr("Certificate verification failed. Check the fingerprint in Edit connected vault.");
+            return false;
+        }
         DWORD security = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID;
         WinHttpSetOption(request->value, WINHTTP_OPTION_SECURITY_FLAGS, &security, sizeof(security));
     }
@@ -1827,6 +1873,20 @@ NetworkLocationDialog::NetworkLocationDialog(const Mode mode, const NetworkLocat
     password_->setPlaceholderText(QStringLiteral("Password"));
     password_->setAccessibleName(QStringLiteral("Password"));
     form->addRow(tr("Account password"), password_);
+#ifdef Q_OS_WIN
+    trustCertificate_ = new QCheckBox(tr("Use a verified self-signed certificate"), this);
+    trustCertificate_->setObjectName(QStringLiteral("networkTrustCertificate"));
+    form->addRow(trustCertificate_);
+    auto updateTrust = [this] {
+        const auto raw = address_->text().trimmed();
+        trustCertificate_->setVisible(!raw.isEmpty() && !raw.startsWith("\\\\")
+            && !raw.startsWith("//") && !raw.startsWith("smb:", Qt::CaseInsensitive)
+            && !raw.startsWith("http:", Qt::CaseInsensitive));
+        trustCertificate_->setChecked(initial_.allowSelfSigned && raw == initial_.address);
+    };
+    connect(address_, &QLineEdit::textChanged, this, updateTrust);
+    updateTrust();
+#endif
     auto* hint = new QLabel(tr("Choose a vault after signing in. Each managed vault asks for its own password."), this);
     hint->setWordWrap(true);
     form->addRow(hint);
@@ -1904,6 +1964,37 @@ void NetworkLocationDialog::accept() {
     const bool sameServer = address == initial_.address && result_.protocol == initial_.protocol;
     result_.remember = sameServer && initial_.remember;
     result_.allowSelfSigned = sameServer && initial_.allowSelfSigned;
+#ifdef Q_OS_WIN
+    const QUrl endpoint(address);
+    result_.allowSelfSigned = !smb && endpoint.scheme() == "https" && trustCertificate_->isChecked();
+    if (result_.allowSelfSigned) {
+        const auto setting = certificateSetting(endpoint);
+        QSettings settings;
+        const auto expected = settings.value(setting).toByteArray();
+        WinHttpHandle session, connection, request;
+        if (!winHttpOpenRequest(endpoint, "HEAD", {}, {}, false, &session, &connection, &request, &error)) {
+            fail(error);
+            return;
+        }
+        const auto fingerprint = serverFingerprint(connection.value);
+        if (fingerprint.isEmpty()) {
+            fail(tr("Could not read the server certificate. Check the address and connection."));
+            return;
+        }
+        if (!expected.isEmpty() && fingerprint != expected) {
+            fail(tr("The saved certificate has changed. Verify the new certificate with the administrator."));
+            return;
+        }
+        if (expected.isEmpty()) {
+            const auto display = QByteArray::fromHex(fingerprint).toHex(':').toUpper();
+            if (QMessageBox::question(this, tr("Verify server certificate"),
+                tr("Check this SHA-256 fingerprint with the administrator of %1 before trusting it on this PC.\n\n%2")
+                    .arg(endpoint.authority(),QString::fromLatin1(display)),
+                QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes) return;
+            settings.setValue(setting, QString::fromLatin1(fingerprint));
+        }
+    }
+#endif
     if (sameServer) result_.name = initial_.name;
     if (result_.name.isEmpty()) result_.name = defaultLocationName(result_);
     passwordValue_ = password_->text();
@@ -2121,6 +2212,12 @@ NetworkPanel::NetworkPanel(QWidget* parent) : QWidget(parent) {
         if (item == nullptr) return;
         const QString id = item->data(Qt::UserRole).toString();
         const auto key = item->data(VaultRole).toString();
+        if (item->data(VaultRole).isValid() && key.isEmpty()) {
+            for (const auto& location : loadNetworkLocations()) {
+                if (location.id == id) { emit createVaultRequested(location); return; }
+            }
+            return;
+        }
         if (!key.isEmpty()) {
             if (static_cast<VaultList*>(list_)->lockClick) {
                 emit lockRequested(id, key);
@@ -2217,6 +2314,12 @@ void NetworkPanel::reload() {
             child->setData(Qt::AccessibleTextRole, name + " · " + state);
             child->setToolTip(name + " · " + state + (open ? tr("\nClick the open padlock to lock this vault") : tr("\nClick to unlock")));
             child->setFlags(child->flags() | Qt::ItemIsDropEnabled);
+        }
+        if (group.owner) {
+            auto* create = new QListWidgetItem(QIcon(":/icons/lucide/folder-plus-20.png"), tr("New vault…"), list_);
+            create->setData(Qt::UserRole, location.id);
+            create->setData(VaultRole, QStringLiteral(""));
+            create->setFlags(Qt::ItemIsSelectable | Qt::ItemIsEnabled);
         }
     }
     if (!selectedId.isEmpty()) selectVault(selectedId, selectedKey);
@@ -2321,6 +2424,8 @@ void NetworkPanel::showContextMenu(const QPoint& position) {
         auto* refresh = menu.addAction(tr("Refresh vaults"));
         connect(refresh, &QAction::triggered, this, [this, location] { emit locationChosen(location); });
         if (servers_.value(id).owner) {
+            auto* create = menu.addAction(tr("New vault…"));
+            connect(create, &QAction::triggered, this, [this, location] { emit createVaultRequested(location); });
             auto* manage = menu.addAction(tr("Manage vaults…"));
             connect(manage, &QAction::triggered, this, [location] {
                 QUrl url(location.address);
@@ -2374,6 +2479,7 @@ void NetworkBrowser::setLocation(const NetworkLocation& location, const QString&
         if (generation != listGeneration_) return;
         listing_ = false;
         if (result.vaultManager && result.error.isEmpty()) {
+            setProperty("firstVault",result.firstVault);
             setProperty("encryptedKeys", QStringList(result.encryptedKeys.values()));
             canManage_ = result.canManage;
             emit connected();
@@ -2569,7 +2675,34 @@ RemoteTransfer createRemote(const NetworkLocation& location, const QString& pass
 }
 } // namespace
 
+namespace {
+int webDavVerb(const NetworkLocation&,const QString&,const QString&,const QString&,const QString&,QString*);
+}
 #include "native_cloud.inc"
+
+RemoteListing createNativeCloud(const NetworkLocation& location,const QString& account,
+                                const QString& name,const QByteArray& password,bool first) {
+    RemoteListing result;
+    QByteArray box, secret;
+    if (!vaultEnvelope(password,box,secret,true)) {
+        result.error=QObject::tr("Cannot protect the new vault key.");
+        return result;
+    }
+    secret.fill(0);
+    const auto id=first ? QStringLiteral("library") : QUuid::createUuid().toString(QUuid::Id128);
+    QString headers="Vault-Name: " + QString::fromLatin1(name.toUtf8().toBase64()) + "\r\n"
+        + "Vault-Keybox: " + QString::fromLatin1(box) + "\r\n";
+    if (!first) headers+="Vault-Id: "+id+"\r\n";
+    const int status=webDavVerb(location,account,"MVPCREATE",".mvp-private/manage",headers,&result.error);
+    if (status!=201) {
+        if (status==409) result.error=QObject::tr("Check the vault name and refresh the server. Names must be unique, including archived vaults.");
+        else if (result.error.isEmpty()) result.error=QObject::tr("Cannot create a vault. Check administrator access and the server version (HTTP %1).").arg(status);
+        return result;
+    }
+    result=openNativeCloud(location,account,id,password);
+    result.vaultNames.insert(id,name);
+    return result;
+}
 
 namespace {
 class CloudSink final : public QIODevice {

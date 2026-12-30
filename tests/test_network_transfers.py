@@ -197,6 +197,25 @@ class TransferTests(unittest.TestCase):
         self.assertFalse(list(self.root.iterdir()))
         self.assertEqual(self.request("PUT", "/other", b"1234567890")[0], 201)
 
+    def test_encrypted_creation_and_archive(self):
+        management.enable(self.server.config, "test")
+        self.assertIn(b"<M:empty", self.request("PROPFIND", "/")[1])
+        page = self.request("GET", management.PANEL)[1]
+        self.assertIn(b"Confirm password", page)
+        self.assertNotIn(b'name="password"', page)
+        self.assertEqual(self.form(action="create", mode="wrapped", name="Trips", keybox="invalid"), 409)
+        box = "ab" * 76
+        self.assertEqual(self.form(action="create", mode="wrapped", name="Trips", keybox=box), 303)
+        self.assertEqual(management.catalog(self.server.config)["library"]["keybox"], box)
+        page = self.request("GET", management.PANEL)[1]
+        self.assertNotIn(box.encode(), page)
+        self.assertIn(b"Archive Trips", page)
+        self.assertNotIn(b"Keep encrypted files", page)
+        self.assertEqual(self.form(action="remove", id="library", confirm="yes"), 303)
+        self.assertIn(b"Restore vault", self.request("GET", management.PANEL)[1])
+        self.assertEqual(self.form(action="restore-vault", id="library"), 303)
+        self.assertEqual(management.catalog(self.server.config)["library"]["keybox"], box)
+
     def form(self, **fields):
         conn = http.client.HTTPConnection(*self.server.server_address, timeout=5)
         fields.setdefault("csrf", self.server.config["csrf"])

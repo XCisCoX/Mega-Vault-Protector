@@ -18,6 +18,7 @@
 
 class QLabel;
 class QLineEdit;
+class QCheckBox;
 class QListWidget;
 class QListWidgetItem;
 
@@ -87,6 +88,8 @@ struct RemoteListing {
     QMap<QString, QString> vaultNames;
     bool vaultManager{false};
     bool nativeObjects{false};
+    bool firstVault{false};
+    QByteArray keybox;
     QSet<QString> encryptedKeys;
     QString vaultSession;
     QString path;
@@ -225,6 +228,8 @@ struct NetworkImport {
 };
 
 // Blocking client calls; run them off the UI thread.
+RemoteListing createNativeCloud(const NetworkLocation& location, const QString& account,
+                                const QString& name, const QByteArray& password, bool first);
 RemoteListing openNativeCloud(const NetworkLocation& location, const QString& account,
     const QString& key, QByteArray password, bool initialize = false);
 void revokeVaultSession(const NetworkLocation& location, const QString& session);
@@ -251,6 +256,7 @@ private:
     QLineEdit* address_{nullptr};
     QLineEdit* username_{nullptr};
     QLineEdit* password_{nullptr};
+    QCheckBox* trustCertificate_{nullptr};
     QLabel* error_{nullptr};
     NetworkLocation result_;
     QString passwordValue_;
@@ -274,6 +280,7 @@ signals:
     void locationsChanged();
     void locationChosen(const NetworkLocation& location);
     void vaultChosen(const QString& server, const QString& key);
+    void createVaultRequested(const NetworkLocation& location);
     void lockRequested(const QString& server, const QString& key);
 
 private:

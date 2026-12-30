@@ -86,12 +86,20 @@ option. Uploads over the limit get HTTP 507. WebDAV clients can request
 ### Vault manager
 
 Sign in at https://YOUR_SERVER/.mvp-private/manage with the configured
-administrator account. On an empty share, create a vault by name. Use
-**Create vault** for additional vaults. The first desktop user to initialize
-an empty vault sets its encryption password. Keep that password offline.
-Use a unique password that has never been supplied to the server. Only the
-account password is required for web management. The administrator can
-rename, remove or restore a vault. Removed vaults still count toward quota.
+administrator account. Select **New vault** in the HTTPS manager or under
+the connected server in **Network** in the Windows client. Enter a name and
+confirm a unique vault password of at least 12 characters. Save it offline.
+The browser or PC generates a random 32-byte secret. PBKDF2-HMAC-SHA256
+(600,000 rounds with a random 16-byte salt) derives an AES-256-GCM wrapping
+key. Only the salt, nonce, wrapped secret and tag go to the server. The first
+desktop unlock initializes the encrypted catalog. Existing migrated vaults
+continue to use their original local keys. Keep vaults.json with the backups
+because new vaults need their wrapped keys to unlock.
+
+Use a trusted browser and server for web creation because the server serves
+the password form and its JavaScript. For an untrusted host use the installed
+desktop client. The web manager supports rename, archive and restore.
+Archived vaults still count toward quota.
 
 In Network, select a vault under the server and unlock it locally. Each
 unlocked vault uses a temporary encrypted mirror on the PC. Allow space

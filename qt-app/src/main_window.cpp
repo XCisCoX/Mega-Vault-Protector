@@ -192,6 +192,7 @@ struct MainWindow::CloudState {
         QSet<QString> encrypted;
         QMap<QString, QString> sessions;
         bool owner{false};
+        bool firstVault{false};
     };
     QMap<QString, Server> servers;
     QString vaultKey;
@@ -3482,6 +3483,7 @@ QWidget* MainWindow::buildUnlockedPage() {
         auto& server = cloudState_->servers[location.id];
         server.location = location;
         server.names = names;
+        server.firstVault=networkBrowser_->property("firstVault").toBool();
         server.encrypted = QSet<QString>(sealedKeys.begin(), sealedKeys.end());
         server.owner = owner;
         for (const auto& key : server.sessions.keys()) {
@@ -3489,7 +3491,7 @@ QWidget* MainWindow::buildUnlockedPage() {
         }
         updateVaultList(location.id);
         refreshGallery();
-        showStatus(names.isEmpty() ? tr("No active vaults. Create or restore one in the web manager.")
+        showStatus(names.isEmpty() ? tr("Choose New vault under the server, or restore one in Manage vaults.")
             : tr("Choose a vault under %1 in Network.").arg(location.name), false);
     });
     connect(networkBrowser_, &NetworkBrowser::signInRequested, this, [this] {
@@ -3584,6 +3586,70 @@ QWidget* MainWindow::buildUnlockedPage() {
         [this](const NetworkLocation& location) { openNetworkLocation(location); });
     connect(networkPanel_, &NetworkPanel::vaultChosen, this,
         [this](const QString& id, const QString& key) { openCloudVault(id, key); });
+    connect(networkPanel_, &NetworkPanel::createVaultRequested, this, [this](const NetworkLocation& server) {
+        if (!vault_ || !vault_->is_unlocked() || !cloudState_->servers.value(server.id).owner) return;
+        auto location=server;
+        QString account;
+        if (!lookupNetworkPassword(server,&account) && !promptNetworkSignIn(location,&account)) return;
+        const auto generation=cloudState_->unlockGeneration;
+        InWindowSheet sheet(this);
+        sheet.setTitle(tr("New vault"));
+        sheet.setMessage(tr("Choose a unique password of at least 12 characters. Save it somewhere safe. The server cannot reset it."));
+        auto* name=sheet.addTextEntry(QLineEdit::Normal,{},tr("Vault name"));
+        auto* first=sheet.addTextEntry(QLineEdit::Password,{},tr("Vault password"));
+        auto* repeat=sheet.addTextEntry(QLineEdit::Password,{},tr("Confirm password"));
+        sheet.addButton(tr("Cancel"),0,false);
+        sheet.addButton(tr("Create vault"),1,true);
+        for (auto* field : {name, first}) {
+            disconnect(field,&QLineEdit::returnPressed,&sheet,nullptr);
+            auto* next=field==name ? first : repeat;
+            connect(field,&QLineEdit::returnPressed,next,[next]{next->setFocus();});
+        }
+        QTimer::singleShot(0,name,[name]{name->setFocus();});
+        if (sheet.run()!=1 || generation!=cloudState_->unlockGeneration) return;
+        const auto label=name->text().trimmed();
+        if (label.isEmpty() || label.size()>80 || first->text().size()<12 || first->text()==account
+            || first->text()!=repeat->text()) {
+            showNotice(tr("Enter a vault name and matching passwords of at least 12 characters. Use a different password from your server account."));
+            return;
+        }
+        const auto password=first->text().toUtf8();
+        first->clear();
+        repeat->clear();
+        auto* watcher=new QFutureWatcher<RemoteListing>(this);
+        showStatus(tr("Creating %1…").arg(label),false);
+        connect(watcher,&QFutureWatcherBase::finished,this,[this,watcher,location,generation,label] {
+            const auto result=watcher->result();
+            watcher->deleteLater();
+            if (generation!=cloudState_->unlockGeneration || !vault_ || !vault_->is_unlocked()
+                || !cloudState_->servers.contains(location.id)) {
+                revokeVaultSession(location,result.vaultSession);
+                return;
+            }
+            showStatus({},false);
+            if (result.vaultNames.isEmpty()) {
+                showNotice(result.error);
+                return;
+            }
+            const auto key=result.vaultNames.firstKey();
+            auto& server=cloudState_->servers[location.id];
+            server.location=location;
+            server.names.insert(key,label);
+            server.firstVault=false;
+            server.encrypted.insert(key);
+            if (!result.vaultSession.isEmpty()) server.sessions.insert(key,result.vaultSession);
+            updateVaultList(location.id);
+            if (result.vaultSession.isEmpty()) {
+                showNotice(tr("Vault created. Reopen it to finish setup. %1").arg(result.error));
+                return;
+            }
+            openCloudVault(location.id,key);
+        });
+        const bool isFirst=cloudState_->servers.value(location.id).firstVault;
+        watcher->setFuture(QtConcurrent::run([location,account,label,password,isFirst] {
+            return createNativeCloud(location,account,label,password,isFirst);
+        }));
+    });
     connect(networkPanel_, &NetworkPanel::lockRequested, this, &MainWindow::lockCloudVault);
     auto* paneHeader = new QHBoxLayout();
     paneHeader->setContentsMargins(6, 0, 0, 0);

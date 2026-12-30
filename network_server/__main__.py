@@ -183,6 +183,7 @@ class WebDavHandler(BaseHTTPRequestHandler):
         return getattr(self, "_scope", self.server.config)
 
     def handle_one_request(self):
+        self.empty_store = False
         self.vault_key = self.catalogue = self.unlock_token = None
         self.sealed = False
         self._scope = self.server.config
@@ -302,6 +303,7 @@ class WebDavHandler(BaseHTTPRequestHandler):
                     return False
                 self.vault_key = objects
                 self.sealed = True
+                self.keybox = entry.get("keybox", "")
                 self._scope = management.scope(self.config, objects)
             path = urlsplit(self.path).path
             if (self.command == "PROPFIND" and path == "/") or (
@@ -310,10 +312,16 @@ class WebDavHandler(BaseHTTPRequestHandler):
                 return True
             self.send_plain(403, "Encrypted objects only.")
             return False
-        if urlsplit(self.path).path == management.PANEL and self.command in ("GET", "POST"):
+        if urlsplit(self.path).path == management.PANEL and self.command in ("GET", "POST", "MVPCREATE"):
             return True
         with self.server.quota_lock:
             records = management.catalog(self.config)
+        if (not records and self.command == "PROPFIND" and self.user == self.config["admin"]
+                and objects is None and unlock is None and self.config["writable"]
+                and not any(not management.hidden(item.name) for item in self.config["root"].iterdir())):
+            self.empty_store = True
+            self.catalogue = {}
+            return True
         if not records:
             if unlock is not None or objects is not None:
                 self.send_plain(409, "Vault management is not configured.")
@@ -393,6 +401,8 @@ class WebDavHandler(BaseHTTPRequestHandler):
             props.append('<M:manage xmlns:M="urn:mega-vault">trash-v1</M:manage>')
         if self.sealed and path == self.config["root"]:
             props.append('<M:objects xmlns:M="urn:mega-vault">native-v1</M:objects>')
+            if self.keybox:
+                props.append(f'<M:keybox xmlns:M="urn:mega-vault">{escape(self.keybox)}</M:keybox>')
         if self.unlock_token and path == self.config["root"]:
             props.append(f'<M:session xmlns:M="urn:mega-vault">{self.unlock_token}</M:session>')
         if FFMPEG_PATH and not self.sealed:
@@ -419,7 +429,7 @@ class WebDavHandler(BaseHTTPRequestHandler):
     def allowed_methods(self) -> str:
         methods = ALLOWED_METHODS + (", PUT, MKCOL" if self.config.get("writable") else "")
         if self.config.get("admin"):
-            methods += ", DELETE"
+            methods += ", DELETE, MVPCREATE"
             if self.config.get("writable"):
                 methods += ", MOVE"
         return methods
@@ -438,6 +448,8 @@ class WebDavHandler(BaseHTTPRequestHandler):
         if self.catalogue is not None:
             self.close_connection = True
             admin = '<M:manage>trash-v1</M:manage>' if self.user == self.config["admin"] else ""
+            if getattr(self, "empty_store", False):
+                admin += '<M:empty xmlns:M="urn:mega-vault">true</M:empty>'
             data = escape(json.dumps(self.catalogue))
             sealed = escape(json.dumps([k for k, v in management.catalog(self.config).items()
                                         if v.get("sealed") and k in self.catalogue]))
@@ -898,6 +910,25 @@ class WebDavHandler(BaseHTTPRequestHandler):
 
     def do_COPY(self) -> None:
         self.not_allowed()
+
+    def do_MVPCREATE(self):
+        if not self.config.get("admin") or urlsplit(self.path).path != management.PANEL:
+            self.not_allowed()
+            return
+        if not self.authorized():
+            return
+        if self.user != self.config["admin"] or self.vault_key or self.headers.get("Origin") or self.sealed:
+            self.send_plain(403, "Administrator access required.")
+            return
+        try:
+            name = base64.b64decode(self.headers.get("Vault-Name", ""), validate=True).decode()
+            with self.server.quota_lock:
+                management.change(self, dict(action="create", mode="wrapped", name=name,
+                    client_id=self.headers.get("Vault-Id", ""), keybox=self.headers.get("Vault-Keybox", "")))
+        except (ValueError, OSError) as error:
+            self.send_plain(409, str(error))
+            return
+        self.send_plain(201, "Created")
 
     def do_POST(self) -> None:
         if self.config.get("admin") and urlsplit(self.path).path == management.PANEL:
