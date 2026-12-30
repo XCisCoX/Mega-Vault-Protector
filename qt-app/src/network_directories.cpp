@@ -19,6 +19,8 @@
 #include <QRandomGenerator>
 #include <QSaveFile>
 #include <QApplication>
+#include <QShortcut>
+#include <QMouseEvent>
 #include <QCryptographicHash>
 #include <QDesktopServices>
 #include <QDir>
@@ -1886,10 +1888,83 @@ void NetworkLocationDialog::accept() {
 // ---------------------------------------------------------------------------
 
 namespace {
+constexpr int VaultRole = Qt::UserRole + 4;
+constexpr int UnlockedRole = Qt::UserRole + 5;
+constexpr int ExpandedRole = Qt::UserRole + 6;
+
+class VaultList final : public QListWidget {
+public:
+    using QListWidget::QListWidget;
+
+    bool lockClick{false};
+
+    void mouseReleaseEvent(QMouseEvent* event) override {
+        auto* item = itemAt(event->pos());
+        if (item && event->button() == Qt::LeftButton && item->data(UnlockedRole).toBool()) {
+            const int x = event->pos().x() - visualItemRect(item).left();
+            lockClick = x >= 23 && x <= 45;
+        }
+        QListWidget::mouseReleaseEvent(event);
+        lockClick = false;
+    }
+};
+
 class ShareDelegate final : public QStyledItemDelegate {
 public:
     using QStyledItemDelegate::QStyledItemDelegate;
     void paint(QPainter* p, const QStyleOptionViewItem& option, const QModelIndex& index) const override {
+        if (index.data(VaultRole).isValid() || index.data(ExpandedRole).isValid()) {
+            QStyleOptionViewItem row(option);
+            initStyleOption(&row, index);
+            const auto title = row.text;
+            row.text.clear();
+            row.icon = {};
+            const auto* style = row.widget ? row.widget->style() : QApplication::style();
+            style->drawControl(QStyle::CE_ItemViewItem, &row, p, row.widget);
+            p->save();
+            p->setRenderHint(QPainter::Antialiasing);
+            const bool child = index.data(VaultRole).isValid();
+            const auto bounds = row.rect;
+            const int mid = bounds.center().y();
+            const int left = bounds.left() + (child ? 26 : 20);
+            const auto color = row.palette.color(QPalette::Text);
+            if (child) {
+                p->setPen(QColor(144,144,155,75));
+                p->drawLine(bounds.left()+12, bounds.top(), bounds.left()+12, bounds.bottom());
+                p->drawLine(bounds.left()+12, mid, left-4, mid);
+            } else {
+                p->setPen(QPen(color, 1.4, Qt::SolidLine, Qt::RoundCap));
+                const int x = bounds.left()+9;
+                if (index.data(ExpandedRole).toBool()) {
+                    p->drawLine(x-3, mid-2, x, mid+1);
+                    p->drawLine(x, mid+1, x+3, mid-2);
+                } else {
+                    p->drawLine(x-1, mid-3, x+2, mid);
+                    p->drawLine(x+2, mid, x-1, mid+3);
+                }
+            }
+            const auto icon = qvariant_cast<QIcon>(index.data(Qt::DecorationRole));
+            if (child && index.data(UnlockedRole).toBool()) {
+                QPixmap openLock = icon.pixmap(16, 16);
+                QPainter tint(&openLock);
+                tint.setCompositionMode(QPainter::CompositionMode_SourceIn);
+                tint.fillRect(openLock.rect(), row.palette.color(QPalette::Base).lightness() < 128
+                    ? QColor("#67dec0") : QColor("#007861"));
+                tint.end();
+                p->drawPixmap(QRect(left, mid-8, 16, 16), openLock);
+            } else {
+                icon.paint(p, QRect(left, mid-8, 16, 16));
+            }
+            const auto textRect = bounds.adjusted(left - bounds.left()+23, 0, -6, 0);
+            auto font = row.font;
+            if (!child) font.setWeight(QFont::DemiBold);
+            p->setFont(font);
+            p->setPen(color);
+            p->drawText(textRect, Qt::AlignLeft | Qt::AlignVCenter,
+                        p->fontMetrics().elidedText(title, Qt::ElideRight, textRect.width()));
+            p->restore();
+            return;
+        }
         const auto free = index.data(Qt::UserRole + 1).toString();
         if (free.isEmpty()) return QStyledItemDelegate::paint(p, option, index);
         QStyleOptionViewItem row(option);
@@ -1995,9 +2070,13 @@ NetworkPanel::NetworkPanel(QWidget* parent) : QWidget(parent) {
     empty_->setContentsMargins(6, 0, 6, 2);
     layout->addWidget(empty_);
 
-    list_ = new QListWidget(this);
+    list_ = new VaultList(this);
     list_->setObjectName(QStringLiteral("networkList"));
     list_->setItemDelegate(new ShareDelegate(list_));
+    list_->setAcceptDrops(true);
+    list_->viewport()->setAcceptDrops(true);
+    list_->setDragDropMode(QAbstractItemView::DropOnly);
+    list_->setDropIndicatorShown(false);
     list_->setAccessibleName(QStringLiteral("Network locations"));
     list_->setFrameShape(QFrame::NoFrame);
     list_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -2011,15 +2090,39 @@ NetworkPanel::NetworkPanel(QWidget* parent) : QWidget(parent) {
     layout->addWidget(list_);
 
     connect(add, &QToolButton::clicked, this, [this] { addLocation(); });
-    connect(list_, &QListWidget::itemClicked, this, [this](QListWidgetItem* item) {
+    const auto activate = [this](QListWidgetItem* item) {
         if (item == nullptr) return;
         const QString id = item->data(Qt::UserRole).toString();
+        const auto key = item->data(VaultRole).toString();
+        if (!key.isEmpty()) {
+            if (static_cast<VaultList*>(list_)->lockClick) {
+                emit lockRequested(id, key);
+                return;
+            }
+            emit vaultChosen(id, key);
+            return;
+        }
+        if (servers_.contains(id)) {
+            servers_[id].collapsed = !servers_[id].collapsed;
+            reload();
+            return;
+        }
         for (const auto& location : loadNetworkLocations()) {
             if (location.id == id) {
                 emit locationChosen(location);
                 return;
             }
         }
+    };
+    connect(list_, &QListWidget::itemClicked, this, activate);
+    auto* enter = new QShortcut(QKeySequence(Qt::Key_Return), list_);
+    enter->setContext(Qt::WidgetShortcut);
+    connect(enter, &QShortcut::activated, this, [this] {
+        auto* item = list_->currentItem();
+        if (!item) return;
+        const auto key = item->data(VaultRole).toString();
+        if (key.isEmpty()) emit list_->itemClicked(item);
+        else emit vaultChosen(item->data(Qt::UserRole).toString(), key);
     });
     connect(list_, &QWidget::customContextMenuRequested, this, [this](const QPoint& position) {
         showContextMenu(position);
@@ -2027,8 +2130,34 @@ NetworkPanel::NetworkPanel(QWidget* parent) : QWidget(parent) {
     reload();
 }
 
+void NetworkPanel::setVaults(const QString& server, const QMap<QString, QString>& names,
+        const QSet<QString>& unlocked, bool owner) {
+    auto& rows = servers_[server];
+    if (rows.names == names && rows.unlocked == unlocked && rows.owner == owner && !rows.collapsed) return;
+    rows = {names, unlocked, owner, false};
+    reload();
+}
+
+void NetworkPanel::clearVaults() {
+    servers_.clear();
+    reload();
+}
+
+void NetworkPanel::selectVault(const QString& server, const QString& key) {
+    for (int i = 0; i < list_->count(); ++i) {
+        auto* item = list_->item(i);
+        if (item->data(Qt::UserRole).toString() == server && item->data(VaultRole).toString() == key) {
+            list_->setCurrentItem(item);
+            return;
+        }
+    }
+}
+
 void NetworkPanel::reload() {
     if (list_ == nullptr) return;
+    const auto* selected = list_->currentItem();
+    const auto selectedId = selected && selected->isSelected() ? selected->data(Qt::UserRole).toString() : QString();
+    const auto selectedKey = selected ? selected->data(VaultRole).toString() : QString();
     list_->clear();
     const auto locations = loadNetworkLocations();
     for (const auto& location : locations) {
@@ -2041,11 +2170,34 @@ void NetworkPanel::reload() {
         if (!location.username.isEmpty()) tip += QStringLiteral("\n") + location.username;
         item->setData(Qt::UserRole + 3, tip);
         item->setToolTip(tip);
+        if (!servers_.contains(location.id)) continue;
+        const auto& group = servers_[location.id];
+        item->setData(ExpandedRole, !group.collapsed);
+        if (group.collapsed) continue;
+        auto keys = group.names.keys();
+        std::sort(keys.begin(), keys.end(), [&](const QString& left, const QString& right) {
+            return QString::localeAwareCompare(group.names.value(left), group.names.value(right)) < 0;
+        });
+        for (const auto& key : keys) {
+            const bool open = group.unlocked.contains(key);
+            const auto name = group.names.value(key);
+            const auto state = open ? tr("Unlocked") : tr("Locked");
+            auto* child = new QListWidgetItem(QIcon(open ? ":/icons/lucide/lock-open-20.png"
+                                                       : ":/icons/lucide/lock-20.png"), name, list_);
+            child->setData(Qt::UserRole, location.id);
+            child->setData(VaultRole, key);
+            child->setData(UnlockedRole, open);
+            child->setData(Qt::AccessibleTextRole, name + " · " + state);
+            child->setToolTip(name + " · " + state + (open ? tr("\nClick the open padlock to lock this vault") : tr("\nClick to unlock")));
+            child->setFlags(child->flags() | Qt::ItemIsDropEnabled);
+        }
     }
+    if (!selectedId.isEmpty()) selectVault(selectedId, selectedKey);
+    else list_->setCurrentRow(-1);
     const bool empty = locations.isEmpty();
     empty_->setVisible(empty);
     list_->setVisible(!empty);
-    const int rows = std::min(5, static_cast<int>(locations.size()));
+    const int rows = std::min(8, list_->count());
     list_->setFixedHeight(empty ? 0 : rows * 32 + 4);
 }
 
@@ -2128,6 +2280,32 @@ void NetworkPanel::showContextMenu(const QPoint& position) {
     }
     if (!found) return;
     QMenu menu(this);
+    const auto key = item->data(VaultRole).toString();
+    if (!key.isEmpty()) {
+        const bool unlocked = item->data(UnlockedRole).toBool();
+        auto* open = menu.addAction(unlocked ? tr("Open vault") : tr("Unlock vault…"));
+        auto* lock = unlocked ? menu.addAction(tr("Lock vault")) : nullptr;
+        const auto* choice = menu.exec(list_->mapToGlobal(position));
+        if (choice == open) emit vaultChosen(id, key);
+        else if (lock && choice == lock) emit lockRequested(id, key);
+        return;
+    }
+    if (servers_.contains(id)) {
+        auto* refresh = menu.addAction(tr("Refresh vaults"));
+        connect(refresh, &QAction::triggered, this, [this, location] { emit locationChosen(location); });
+        if (servers_.value(id).owner) {
+            auto* manage = menu.addAction(tr("Manage vaults…"));
+            connect(manage, &QAction::triggered, this, [location] {
+                QUrl url(location.address);
+                url.setUserInfo({});
+                url.setPath("/.mvp-private/manage");
+                url.setQuery(QString());
+                url.setFragment({});
+                QDesktopServices::openUrl(url);
+            });
+        }
+        menu.addSeparator();
+    }
     QAction* edit = menu.addAction(QStringLiteral("Edit…"));
     QAction* remove = menu.addAction(QStringLiteral("Remove"));
     QAction* chosen = menu.exec(list_->mapToGlobal(position));
@@ -3525,6 +3703,14 @@ private:
 };
 
 } // namespace
+
+void revokeVaultSession(const NetworkLocation& location, const QString& session) {
+    if (!session.startsWith("mvp-session.")) return;
+    QtConcurrent::run([location, session] {
+        QString error;
+        webDavVerb(location, session, QStringLiteral("MVPLOCK"), {}, {}, &error);
+    });
+}
 
 RemoteTransferOutcome uploadRemotePaths(const NetworkLocation& location, const QString& password,
     const QString& parent, const QStringList& paths, const QString& newFolder,

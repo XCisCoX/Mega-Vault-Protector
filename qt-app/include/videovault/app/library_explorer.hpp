@@ -119,7 +119,7 @@ class LibraryExplorer final : public QObject {
             [id](const auto& f) { return f.id == id; });
     }
     Place currentPlace() const {
-        return {w.currentFolderId_, w.activeNetworkId_, w.activeNetworkPath_, w.activeNetworkName_};
+        return {w.currentFolderId_, w.vaultNavigationId(), w.activeNetworkPath_, w.activeNetworkName_};
     }
     QString placeName(const Place& place) const {
         if (place.network.isEmpty()) return name(place.folder);
@@ -1027,7 +1027,7 @@ public:
         rememberPlace();
     }
     void visitRemote(const QString& network, const QString& path) {
-        if (network != w.activeNetworkId_ || path != w.activeNetworkPath_) rememberPlace();
+        if (network != w.vaultNavigationId() || path != w.activeNetworkPath_) rememberPlace();
     }
     void rememberPlace() {
         auto& current = locations[active];

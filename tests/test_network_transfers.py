@@ -51,7 +51,7 @@ class TransferTests(unittest.TestCase):
                 conn.close()
 
         def unlock(key, secret):
-            payload = json.dumps(["demo", key, secret]).encode()
+            payload = json.dumps(["demo", key, secret, "until-lock"]).encode()
             code, data = call("mvp-unlock." + base64.b64encode(payload).decode())
             if code != 207:
                 return code
@@ -77,6 +77,9 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(call(second, "PUT", "/old.txt", b"isolated")[0], 201)
         self.assertEqual(call(second, "GET", "/old.txt"), (200, b"isolated"))
         self.assertEqual(call(first, "GET", "/old.txt"), (200, b"existing"))
+        self.assertEqual(call(first, "MVPLOCK")[0], 204)
+        self.assertEqual(call(first, "GET", "/old.txt")[0], 401)
+        self.assertEqual(call(second, "GET", "/old.txt"), (200, b"isolated"))
         self.assertEqual(call(second, "GET", management.PANEL)[0], 403)
         self.assertNotIn(b"old.txt", call("demo", "GET", management.PANEL)[1])
         conn = http.client.HTTPConnection(*self.server.server_address, timeout=5)

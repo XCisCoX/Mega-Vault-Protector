@@ -2,6 +2,7 @@
 
 #include <QDateTime>
 #include <QMap>
+#include <QSet>
 #include <QDialog>
 #include <QFuture>
 #include <QImage>
@@ -222,6 +223,7 @@ struct NetworkImport {
 };
 
 // Blocking client calls; run them off the UI thread.
+void revokeVaultSession(const NetworkLocation& location, const QString& session);
 RemoteListing listRemoteDirectory(const NetworkLocation& location, const QString& path,
     const QString& password);
 RemoteTransfer downloadRemoteFile(const NetworkLocation& location, const QString& remotePath,
@@ -256,6 +258,10 @@ class NetworkPanel final : public QWidget {
 public:
     explicit NetworkPanel(QWidget* parent = nullptr);
     void reload();
+    void setVaults(const QString& server, const QMap<QString, QString>& names,
+                   const QSet<QString>& unlocked, bool owner);
+    void selectVault(const QString& server, const QString& key);
+    void clearVaults();
     void setSpace(const QString& id, qint64 used, qint64 available);
     void editLocation(const NetworkLocation& location);
     void removeLocation(const NetworkLocation& location);
@@ -263,11 +269,20 @@ public:
 signals:
     void locationsChanged();
     void locationChosen(const NetworkLocation& location);
+    void vaultChosen(const QString& server, const QString& key);
+    void lockRequested(const QString& server, const QString& key);
 
 private:
     void addLocation();
     void showContextMenu(const QPoint& position);
 
+    struct ServerRows {
+        QMap<QString, QString> names;
+        QSet<QString> unlocked;
+        bool owner{false};
+        bool collapsed{false};
+    };
+    QMap<QString, ServerRows> servers_;
     QListWidget* list_{nullptr};
     QLabel* empty_{nullptr};
 };

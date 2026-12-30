@@ -204,8 +204,9 @@ class WebDavHandler(BaseHTTPRequestHandler):
                 return False
             if password.startswith("mvp-session."):
                 session = self.server.sessions.get(password)
-                if session and session[0] == user and session[2] > time.monotonic():
+                if session and session[0] == user and (session[2] is None or session[2] > time.monotonic()):
                     self.user = user
+                    self.vault_token = password
                     self.vault_key = session[1]
                     self._scope = management.scope(cfg, self.vault_key)
                     return True
@@ -258,9 +259,9 @@ class WebDavHandler(BaseHTTPRequestHandler):
         if password.startswith("mvp-unlock.") and self.command == "PROPFIND":
             try:
                 unlock = json.loads(base64.b64decode(password[11:], validate=True))
-                if not isinstance(unlock, list) or len(unlock) != 3 or not all(isinstance(v, str) for v in unlock):
+                if not isinstance(unlock, list) or len(unlock) not in (3, 4) or not all(isinstance(v, str) for v in unlock):
                     raise ValueError()
-                password, key, secret = unlock
+                password, key, secret = unlock[:3]
             except (ValueError, TypeError):
                 self.send_plain(400, "Invalid unlock request.")
                 return False
@@ -304,7 +305,8 @@ class WebDavHandler(BaseHTTPRequestHandler):
             sessions = self.server.sessions
             if len(sessions) >= 2048:
                 sessions.pop(next(iter(sessions)))
-            sessions[self.unlock_token] = (user, key, time.monotonic() + 43200)
+            until_lock = unlock[3:] == ["until-lock"]
+            sessions[self.unlock_token] = (user, key, None if until_lock else time.monotonic() + 43200)
         return True
 
     def target(self) -> tuple[Path, str] | None:
@@ -751,6 +753,19 @@ class WebDavHandler(BaseHTTPRequestHandler):
 
     # Dedicated verb lets the desktop request recoverable deletion without
     # sending a permanent DELETE to an unrelated DAV implementation.
+    def do_MVPLOCK(self):
+        self.close_connection = True
+        if not self.authorized():
+            return
+        if not self.vault_key:
+            self.send_plain(403, "No vault session.")
+            return
+        with self.server.quota_lock:
+            self.server.sessions.pop(self.vault_token, None)
+        self.send_response(204)
+        self.send_header("Connection", "close")
+        self.end_headers()
+
     def do_MVPTRASH(self) -> None:
         self.do_DELETE()
 

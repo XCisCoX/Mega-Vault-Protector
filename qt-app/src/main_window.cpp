@@ -186,10 +186,16 @@ struct MainWindow::GalleryCache {
 };
 
 struct MainWindow::CloudState {
+    struct Server {
+        NetworkLocation location;
+        QMap<QString, QString> names;
+        QMap<QString, QString> sessions;
+        bool owner{false};
+    };
+    QMap<QString, Server> servers;
     QString vaultKey;
     QString copiedVaultKey;
     QString copiedVaultName;
-    QString pasteSession;
     QString accountPassword;
     quint64 unlockGeneration{0};
     struct PathState {
@@ -2363,6 +2369,7 @@ MainWindow::MainWindow(QWidget* parent)
 
 MainWindow::~MainWindow() {
     if (cloudState_) {
+        clearCloudSessions();
         if (cloudState_->cancel) cloudState_->cancel->store(true);
     }
     for (auto& job : transfers_) {
@@ -3468,69 +3475,27 @@ QWidget* MainWindow::buildUnlockedPage() {
             [this](const QMap<QString, QString>& names) {
         if (!networkMode_ || !vault_ || !vault_->is_unlocked()) return;
         const auto location = networkBrowser_->location();
-        const auto account = cloudState_->accountPassword;
         const bool owner = networkBrowser_->canManage();
         leaveNetworkMode();
-        const auto generation = cloudState_->unlockGeneration;
+        auto& server = cloudState_->servers[location.id];
+        server.location = location;
+        server.names = names;
+        server.owner = owner;
+        for (const auto& key : server.sessions.keys()) {
+            if (!names.contains(key)) revokeVaultSession(location, server.sessions.take(key));
+        }
+        updateVaultList(location.id);
         refreshGallery();
-        if (names.isEmpty() && !owner) {
-            showNotice(tr("There are no active vaults. Ask the administrator to create or restore one."));
-            return;
-        }
-        InWindowSheet picker(this);
-        picker.setTitle(tr("Open a vault"));
-        picker.setMessage(names.isEmpty() ? tr("Create or restore a vault in the web manager.")
-                                          : tr("Choose a vault on %1.").arg(location.name));
-        auto* list = new QListWidget(&picker);
-        list->setObjectName("cloudVaultList");
-        list->setFixedHeight(qBound(84, int(names.size()) * 40 + 10, 240));
-        list->setStyleSheet("QListWidget#cloudVaultList {background:palette(base); border:1px solid rgba(135,135,145,55);"
-                            "border-radius:8px; padding:4px;} QListWidget#cloudVaultList::item {border-radius:5px;padding:0 12px;}"
-                            "QListWidget#cloudVaultList::item:selected {background:palette(highlight);color:palette(highlighted-text);}");
-        for (auto it = names.begin(); it != names.end(); ++it) {
-            auto* item = new QListWidgetItem(it.value(), list);
-            item->setData(Qt::UserRole, it.key());
-            item->setSizeHint(QSize(0, 38));
-        }
-        list->sortItems();
-        list->setCurrentRow(0);
-        if (!names.isEmpty()) picker.addRow(list);
-        picker.addButton(tr("Cancel"), 0, false);
-        if (owner) picker.addButton(tr("Manage vaults"), 2, names.isEmpty());
-        if (!names.isEmpty()) picker.addButton(tr("Continue"), 1, true);
-        connect(list, &QListWidget::itemDoubleClicked, &picker, [&picker] { picker.finish(1); });
-        const int action = picker.run();
-        if (generation != cloudState_->unlockGeneration) return;
-        if (owner && action == 2) {
-            auto url = QUrl(location.address);
-            url.setPath(QStringLiteral("/.mvp-private/manage"));
-            url.setUserInfo({});
-            url.setQuery(QString());
-            url.setFragment({});
-            QDesktopServices::openUrl(url);
-            return;
-        }
-        if (action != 1 || !list->currentItem()) return;
-        const auto key = list->currentItem()->data(Qt::UserRole).toString();
-        const auto name = names.value(key);
-        unlockServerVault(location, account, key, name, [this, location, key, name](const QString& session) {
-            networkMode_ = true;
-            activeNetworkId_ = location.id;
-            activeNetworkName_ = name;
-            activeNetworkPath_.clear();
-            activeNetworkPassword_ = session;
-            cloudState_->vaultKey = key;
-            networkRememberSaved_ = true;
-            if (explorer_) explorer_->setRemoteMode(true);
-            searchEdit_->clear();
-            searchTimer_->stop();
-            refreshGallery();
-            restoreGalleryFocus();
-        });
+        showStatus(names.isEmpty() ? tr("No active vaults. Create or restore one in the web manager.")
+            : tr("Choose a vault under %1 in Network.").arg(location.name), false);
     });
     connect(networkBrowser_, &NetworkBrowser::signInRequested, this, [this] {
         if (!cloudState_->vaultKey.isEmpty()) {
             const auto location = networkBrowser_->location();
+            const auto key = cloudState_->vaultKey;
+            if (cloudState_->servers[location.id].sessions.value(key) != activeNetworkPassword_) return;
+            cloudState_->servers[location.id].sessions.remove(key);
+            updateVaultList(location.id);
             leaveNetworkMode();
             openNetworkLocation(location);
             return;
@@ -3600,6 +3565,7 @@ QWidget* MainWindow::buildUnlockedPage() {
     paneLayout->insertWidget(0, networkPanel_);
     connect(networkPanel_, &NetworkPanel::locationsChanged, this, [this] {
         galleryCache_->space.clear();
+        clearCloudSessions();
         if (!vault_ || !vault_->is_unlocked()) return;
         if (networkMode_) {
             for (const auto& saved : loadNetworkLocations()) {
@@ -3613,6 +3579,9 @@ QWidget* MainWindow::buildUnlockedPage() {
     });
     connect(networkPanel_, &NetworkPanel::locationChosen, this,
         [this](const NetworkLocation& location) { openNetworkLocation(location); });
+    connect(networkPanel_, &NetworkPanel::vaultChosen, this,
+        [this](const QString& id, const QString& key) { openCloudVault(id, key); });
+    connect(networkPanel_, &NetworkPanel::lockRequested, this, &MainWindow::lockCloudVault);
     auto* paneHeader = new QHBoxLayout();
     paneHeader->setContentsMargins(6, 0, 0, 0);
     paneHeader->setSpacing(2);
@@ -7606,11 +7575,16 @@ void MainWindow::copySelection(qlonglong clickedId, const QString& clickedPath) 
 
 void MainWindow::pasteCopy(std::int64_t destination, const QString& remotePath) {
     if (!vault_ || !vault_->is_unlocked()) return;
-    const auto sourceSession = std::exchange(cloudState_->pasteSession, QString());
+    const auto copiedServer = cloudState_->servers.value(galleryCache_->copySource.id);
+    const auto sourceSession = copiedServer.sessions.value(cloudState_->copiedVaultKey);
     const auto copiedKey = cloudState_->copiedVaultKey;
     if (!galleryCache_->copiedRemote.isEmpty() && !copiedKey.isEmpty() && sourceSession.isEmpty()
         && (galleryCache_->copySource.id != activeNetworkId_ || copiedKey != cloudState_->vaultKey)) {
         auto source = galleryCache_->copySource;
+        if (!copiedServer.names.contains(copiedKey)) {
+            showStatus(tr("The source vault is no longer available."), true);
+            return;
+        }
         const auto library = vault_;
         const auto revision = cloudState_->unlockGeneration;
         QString account;
@@ -7619,7 +7593,6 @@ void MainWindow::pasteCopy(std::int64_t destination, const QString& remotePath) 
         unlockServerVault(source, account, copiedKey, cloudState_->copiedVaultName,
             [this, source, copiedKey, destination, remotePath](const QString& session) {
                 if (galleryCache_->copySource.id != source.id || cloudState_->copiedVaultKey != copiedKey) return;
-                cloudState_->pasteSession = session;
                 pasteCopy(destination, remotePath);
             });
         return;
@@ -7646,7 +7619,7 @@ void MainWindow::pasteCopy(std::int64_t destination, const QString& remotePath) 
                 return;
             }
             QString sourcePassword;
-            if (!sourceSession.isEmpty()) {
+            if (!sourceSession.isEmpty() && (source.id != activeNetworkId_ || copiedKey != cloudState_->vaultKey)) {
                 sourcePassword = sourceSession;
                 resolved.id += "/" + copiedKey;
             } else if (source.id == activeNetworkId_) {
@@ -7954,6 +7927,87 @@ void MainWindow::setFolderPaneCollapsed(const bool collapsed) {
 }
 
 bool MainWindow::handleExplorerDrag(QObject* watched, QEvent* event) {
+    if (networkPanel_ && (event->type() == QEvent::DragEnter || event->type() == QEvent::DragMove
+            || event->type() == QEvent::Drop)) {
+        auto* list = networkPanel_->findChild<QListWidget*>("networkList");
+        if (list && watched == list->viewport()) {
+            auto* drop = static_cast<QDropEvent*>(event);
+            auto* item = list->itemAt(drop->pos());
+            const bool internal = drop->source() == iconList_ || drop->source() == detailsTree_;
+            const bool outside = drop->mimeData()->hasUrls();
+            const auto folder = drop->mimeData()->data(kFolderDragMime);
+            if (!vault_ || !vault_->is_unlocked() || (!internal && !outside && folder.isEmpty())) return false;
+            if (event->type() != QEvent::DragEnter && (!item || item->data(Qt::UserRole+4).toString().isEmpty())) {
+                drop->ignore();
+                return true;
+            }
+            drop->setDropAction(Qt::CopyAction);
+            drop->accept();
+            if (event->type() != QEvent::Drop) return true;
+            const auto id = item->data(Qt::UserRole).toString();
+            const auto key = item->data(Qt::UserRole+4).toString();
+            const auto server = cloudState_->servers.value(id);
+            if (!server.names.contains(key)) return true;
+            QStringList files;
+            QVector<qint64> ids;
+            QVector<RemoteEntry> entries;
+            if (internal && networkMode_) {
+                if (activeNetworkId_ == id && cloudState_->vaultKey == key && activeNetworkPath_.isEmpty()) {
+                    showStatus(tr("These items are already in this vault’s root folder."), false);
+                    return true;
+                }
+                for (const auto& entry : networkBrowser_->entries())
+                    if (cloudDragPaths_.contains(entry.path)) entries.append(entry);
+            } else if (internal) {
+                for (const auto& row : dragPayloadValid_ ? dragPayload_ : selectedRows()) ids.append(row.second);
+            } else if (!folder.isEmpty()) {
+                bool valid = false;
+                const auto folderId = folder.toLongLong(&valid);
+                if (valid && folderId > 0) ids.append(-folderId);
+            } else {
+                for (const auto& url : drop->mimeData()->urls())
+                    if (url.isLocalFile()) files.append(url.toLocalFile());
+            }
+            if (files.isEmpty() && ids.isEmpty() && entries.isEmpty()) return true;
+            const auto source = networkBrowser_->location();
+            const auto fromPassword = activeNetworkPassword_;
+            const auto fromLabel = activeNetworkName_;
+            const auto sourceKey = cloudState_->vaultKey;
+            const auto library = vault_;
+            const auto upload = [this, server, key, files, ids, entries, source, fromPassword, fromLabel, sourceKey, library](const QString& session) {
+                const auto target = server.location;
+                const auto name = server.names.value(key);
+                if (!entries.isEmpty()) {
+                    auto origin = source;
+                    if (sourceKey != key) origin.id += "/" + sourceKey;
+                    enqueueCloudTransfer(entries.size() == 1 ? entries.first().name : tr("%1 items").arg(entries.size()),
+                        tr("Copy"), fromLabel, name, [origin, fromPassword, entries, target, session](
+                                const TransferControl& control, const TransferProgressFn& progress) {
+                            return copyRemoteEntries(origin, fromPassword, entries, target, session, {}, control, progress, false);
+                        });
+                } else if (!ids.isEmpty()) {
+                    enqueueCloudTransfer(tr("%1 local items").arg(ids.size()), tr("Upload"), tr("Local vault"), name,
+                        [target, session, library, ids](const TransferControl& control, const TransferProgressFn& progress) {
+                            return uploadRemoteVault(target, session, {}, library, ids, control, progress, false);
+                        });
+                } else {
+                    enqueueCloudTransfer(files.size() == 1 ? QFileInfo(files.first()).fileName() : tr("%1 files").arg(files.size()),
+                        tr("Upload"), tr("Windows"), name, [target, session, files](
+                                const TransferControl& control, const TransferProgressFn& progress) {
+                            return uploadRemotePaths(target, session, {}, files, {}, control, progress);
+                        });
+                }
+            };
+            if (server.sessions.contains(key)) upload(server.sessions.value(key));
+            else {
+                auto location = server.location;
+                QString account;
+                if (lookupNetworkPassword(location, &account) || promptNetworkSignIn(location, &account))
+                    unlockServerVault(location, account, key, server.names.value(key), upload);
+            }
+            return true;
+        }
+    }
     const bool on_details = detailsTree_ != nullptr
         && (watched == detailsTree_ || watched == detailsTree_->viewport());
     const bool on_icons = iconList_ != nullptr
@@ -7983,6 +8037,28 @@ bool MainWindow::handleExplorerDrag(QObject* watched, QEvent* event) {
     }
     auto* drop = static_cast<QDropEvent*>(event);
     if (networkMode_) {
+        if (on_tree && (drop->source() == iconList_ || drop->source() == detailsTree_) && !cloudDragPaths_.isEmpty()) {
+            auto* target = folderTree_->itemAt(folderTree_->viewport()->mapFromGlobal(QCursor::pos()));
+            if (!target || !target->data(0, Qt::UserRole).isValid()) {
+                drop->ignore();
+                return true;
+            }
+            const auto destination = target->data(0, Qt::UserRole).toLongLong();
+            if (destination < 0 || !vault_ || !vault_->is_unlocked()) {
+                drop->ignore();
+                return true;
+            }
+            drop->setDropAction(Qt::CopyAction);
+            drop->accept();
+            if (event->type() == QEvent::Drop) {
+                QVector<RemoteEntry> selected;
+                for (const auto& entry : networkBrowser_->entries())
+                    if (cloudDragPaths_.contains(entry.path)) selected.append(entry);
+                if (!selected.isEmpty())
+                    importFromShare(selected, destination, networkBrowser_->location(), activeNetworkPassword_);
+            }
+            return true;
+        }
         if (!on_icons && !on_details) {
             drop->ignore();
             return true;
@@ -8262,6 +8338,7 @@ void MainWindow::openFolder(const std::int64_t folder_id) {
     if (pluginFolder_) return;
     if (explorer_) explorer_->visit(std::max<std::int64_t>(0, folder_id));
     if (networkMode_) leaveNetworkMode();
+    else ++cloudState_->unlockGeneration;
     currentFolderId_ = folder_id < 0 ? 0 : folder_id;
     refreshGallery();
 }
@@ -8300,7 +8377,7 @@ void MainWindow::unlockServerVault(const NetworkLocation& location, const QStrin
     prompt.addButton(tr("Cancel"), 0, false);
     prompt.addButton(tr("Unlock"), 1, true);
     if (prompt.run() != 1 || input->text().isEmpty() || generation != cloudState_->unlockGeneration) return;
-    const auto payload = QJsonDocument(QJsonArray{account, key, input->text()}).toJson(QJsonDocument::Compact);
+    const auto payload = QJsonDocument(QJsonArray{account, key, input->text(), QStringLiteral("until-lock")}).toJson(QJsonDocument::Compact);
     input->clear();
     const auto credential = QStringLiteral("mvp-unlock.") + QString::fromLatin1(payload.toBase64());
     auto* watcher = new QFutureWatcher<RemoteListing>(this);
@@ -8308,7 +8385,10 @@ void MainWindow::unlockServerVault(const NetworkLocation& location, const QStrin
     connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, location, generation, key, name, account, onUnlocked] {
         const auto result = watcher->result();
         watcher->deleteLater();
-        if (generation != cloudState_->unlockGeneration || !vault_ || !vault_->is_unlocked()) return;
+        if (generation != cloudState_->unlockGeneration || !vault_ || !vault_->is_unlocked()) {
+            revokeVaultSession(location, result.vaultSession);
+            return;
+        }
         showStatus({}, false);
         if (!result.error.isEmpty() || !result.vaultSession.startsWith("mvp-session.")) {
             if (result.authRequired) {
@@ -8318,6 +8398,8 @@ void MainWindow::unlockServerVault(const NetworkLocation& location, const QStrin
             }
             return;
         }
+        cloudState_->servers[location.id].sessions.insert(key, result.vaultSession);
+        updateVaultList(location.id);
         onUnlocked(result.vaultSession);
     });
     watcher->setFuture(QtConcurrent::run([location, credential] {
@@ -8325,7 +8407,116 @@ void MainWindow::unlockServerVault(const NetworkLocation& location, const QStrin
     }));
 }
 
+QString MainWindow::vaultNavigationId() const {
+    return cloudState_->vaultKey.isEmpty() ? activeNetworkId_
+        : activeNetworkId_ + QLatin1Char('/') + cloudState_->vaultKey;
+}
+
+void MainWindow::updateVaultList(const QString& server) {
+    const auto it = cloudState_->servers.constFind(server);
+    if (it == cloudState_->servers.cend()) return;
+    QSet<QString> opened;
+    for (auto session = it->sessions.begin(); session != it->sessions.end(); ++session)
+        opened.insert(session.key());
+    networkPanel_->setVaults(server, it->names, opened, it->owner);
+    if (networkMode_) networkPanel_->selectVault(activeNetworkId_, cloudState_->vaultKey);
+}
+
+void MainWindow::clearCloudSessions() {
+    ++cloudState_->unlockGeneration;
+    for (const auto& server : cloudState_->servers)
+        for (const auto& session : server.sessions) revokeVaultSession(server.location, session);
+    cloudState_->servers.clear();
+    cloudState_->memory.clear();
+    cloudState_->memoryOrder.clear();
+    if (networkPanel_) networkPanel_->clearVaults();
+}
+
+void MainWindow::lockCloudVault(const QString& id, const QString& key) {
+    auto server = cloudState_->servers.find(id);
+    if (server == cloudState_->servers.end() || !server->sessions.contains(key)) return;
+    const bool active = activeNetworkId_ == id && cloudState_->vaultKey == key;
+    if (active && !closeText()) return;
+    const auto owner = id + "/" + key;
+    if (musicWindow_ && musicWindow_->property("vaultOwner").toString() == owner) musicWindow_->close();
+    if (playerWindow_ && playerWindow_->property("vaultOwner").toString() == owner) playerWindow_->close();
+    if (pdfWindow_ && pdfWindow_->property("vaultOwner").toString() == owner) pdfWindow_->close();
+    if (recordWindow_ && recordWindow_->property("vaultOwner").toString() == owner) {
+        closeRecord();
+        if (recordWindow_) return;
+    }
+    for (auto& job : transfers_) {
+        if (!job.vaults.contains(owner)) continue;
+        if (job.stop) job.stop->store(true);
+        if (job.paused) job.paused->store(false);
+        if (job.state == TransferJob::Waiting) job.state = TransferJob::Canceled;
+        job.run = {};
+        job.onDone = {};
+    }
+    scheduleTransfersRefresh();
+    ++cloudState_->unlockGeneration;
+    const auto name = server->names.value(key);
+    revokeVaultSession(server->location, server->sessions.take(key));
+    if (galleryCache_->copySource.id == id && cloudState_->copiedVaultKey == key) clearCut();
+    cloudState_->memory.clear();
+    cloudState_->memoryOrder.clear();
+    if (active) {
+        leaveNetworkMode();
+        currentFolderId_ = 0;
+        refreshGallery();
+    }
+    updateVaultList(id);
+    showStatus(tr("%1 locked").arg(name), false);
+}
+
+void MainWindow::openCloudVault(const QString& id, const QString& key, const QString& path, bool record) {
+    if (!vault_ || !vault_->is_unlocked() || key.isEmpty()) return;
+    const auto server = cloudState_->servers.value(id);
+    if (!server.names.contains(key)) {
+        openNetworkById(id);
+        return;
+    }
+    const auto location = server.location;
+    const auto name = server.names.value(key);
+    if (networkMode_ && cloudState_->vaultKey.isEmpty() && activeNetworkId_ == id && networkBrowser_->loading())
+        leaveNetworkMode();
+    const auto generation = ++cloudState_->unlockGeneration;
+    const auto enter = [this, id, key, name, location, path, record, generation](const QString& session) {
+        if (generation != cloudState_->unlockGeneration || !vault_ || !vault_->is_unlocked()) return;
+        if (record && explorer_) explorer_->visitRemote(id + "/" + key, path);
+        if (networkMode_) leaveNetworkMode();
+        cloudState_->servers[id].sessions.insert(key, session);
+        networkMode_ = true;
+        activeNetworkId_ = id;
+        activeNetworkName_ = name;
+        activeNetworkPath_ = path;
+        activeNetworkPassword_ = session;
+        cloudState_->vaultKey = key;
+        networkRememberSaved_ = true;
+        updateVaultList(id);
+        if (explorer_) explorer_->setRemoteMode(true);
+        searchEdit_->clear();
+        searchTimer_->stop();
+        refreshGallery();
+        restoreGalleryFocus();
+    };
+    if (server.sessions.contains(key)) {
+        enter(server.sessions.value(key));
+        return;
+    }
+    auto resolved = location;
+    QString account;
+    if (!lookupNetworkPassword(location, &account) && !promptNetworkSignIn(resolved, &account)) return;
+    if (generation != cloudState_->unlockGeneration || resolved.username != location.username) return;
+    unlockServerVault(location, account, key, name, enter);
+}
+
 void MainWindow::openNetworkById(const QString& id, const QString& path, bool record) {
+    const int separator = id.indexOf('/');
+    if (separator > 0) {
+        openCloudVault(id.left(separator), id.mid(separator + 1), path, record);
+        return;
+    }
     for (const auto& location : loadNetworkLocations()) {
         if (location.id == id) {
             openNetworkLocation(location, path, record);
@@ -8356,6 +8547,7 @@ void MainWindow::openNetworkLocation(const NetworkLocation& chosen, const QStrin
             }
         }
     }
+    if (networkMode_ && !cloudState_->vaultKey.isEmpty()) leaveNetworkMode();
     ++cloudState_->unlockGeneration;
     cloudState_->vaultKey.clear();
     cloudState_->accountPassword = password;
@@ -8384,7 +8576,7 @@ void MainWindow::openNetworkLocation(const NetworkLocation& chosen, const QStrin
 
 void MainWindow::openNetworkFolder(const QString& path) {
     if (!networkMode_) return;
-    if (explorer_) explorer_->visitRemote(activeNetworkId_, path);
+    if (explorer_) explorer_->visitRemote(vaultNavigationId(), path);
     activeNetworkPath_ = path;
     searchEdit_->clear();
     searchTimer_->stop();
@@ -8510,6 +8702,7 @@ void MainWindow::beginCloudPlayback(const RemoteEntry& entry) {
     const int index = found + 1;
     const int count = clips.size();
     auto applyClip = [this, &entry, index, count](PlayerWindow* window) {
+        window->setProperty("vaultOwner", vaultNavigationId());
         window->setProperty("cloudPlayback", true);
         window->setProperty("cloudEntryPath", entry.path);
         window->presentClip(entry.name, index, count, index > 1, index < count);
@@ -8559,6 +8752,7 @@ void MainWindow::beginCloudImage(const RemoteEntry& entry) {
         const int count = clips.size();
         auto* window = ensureCloudPlayerWindow();
         window->playStillImage(image, entry.name);
+        window->setProperty("vaultOwner", vaultNavigationId());
         window->setProperty("cloudPlayback", true);
         window->setProperty("cloudEntryPath", entry.path);
         window->presentClip(entry.name, index, count, index > 1, index < count);
@@ -8793,6 +8987,7 @@ void MainWindow::beginCloudMusic(const RemoteEntry& entry) {
     if (queue.isEmpty()) queue.append(entry);
     auto* const window = ensureMusicPlayer();
     const bool arriving = !window->isVisible();
+    window->setProperty("vaultOwner", vaultNavigationId());
     window->playCloudQueue(vault_, networkBrowser_->location(), activeNetworkPassword_, queue, start);
     window->show();
     if (arriving) slideInBar(window);
@@ -9232,7 +9427,6 @@ void MainWindow::leaveNetworkMode() {
     ++cloudState_->unlockGeneration;
     cloudState_->vaultKey.clear();
     cloudState_->accountPassword.clear();
-    cloudState_->pasteSession.clear();
     if (!networkMode_) return;
     if (galleryCache_->previewStop) galleryCache_->previewStop->store(true);
     galleryCache_->previewDocument.reset();
@@ -9673,8 +9867,12 @@ void MainWindow::beginRecord(const std::int64_t video_id, const QString& title, 
         recordWindow_ = window;
     }
     if (cloud) {
+        recordWindow_->setProperty("vaultOwner", vaultNavigationId());
         recordWindow_->setRemoteSave([cloud](const QByteArray& content) { return cloud->save(content); });
-    } else recordWindow_->setRemoteSave({});
+    } else {
+        recordWindow_->setProperty("vaultOwner", QString());
+        recordWindow_->setRemoteSave({});
+    }
     recordWindow_->openRecord(cloud ? cloud->vault : vault_, video_id, title, cloud ? 0 : currentFolderId_);
     if (contentStack_ != nullptr && contentStack_->indexOf(recordWindow_) < 0) {
         contentStack_->addWidget(recordWindow_);
@@ -10904,10 +11102,20 @@ void MainWindow::refreshGallery() {
                 if (!lookupNetworkPassword(location, &password)) continue;
                 auto* spaceWatcher = new QFutureWatcher<RemoteListing>(this);
                 connect(spaceWatcher, &QFutureWatcherBase::finished, this,
-                    [this, spaceWatcher, generation, id = location.id] {
+                    [this, spaceWatcher, generation, location, id = location.id] {
                         const auto result = spaceWatcher->result();
                         spaceWatcher->deleteLater();
-                        if (galleryGeneration_ != generation || !result.error.isEmpty()) return;
+                        if (galleryGeneration_ != generation || !result.error.isEmpty() || networkMode_
+                            || !vault_ || !vault_->is_unlocked()) return;
+                        if (result.vaultManager) {
+                            auto& group = cloudState_->servers[id];
+                            group.location = location;
+                            group.names = result.vaultNames;
+                            group.owner = result.canManage;
+                            for (const auto& key : group.sessions.keys())
+                                if (!group.names.contains(key)) revokeVaultSession(location, group.sessions.take(key));
+                            updateVaultList(id);
+                        }
                         updateShareSpace(id, result.used, result.available);
                     });
                 spaceWatcher->setFuture(QtConcurrent::run([location, password] {
@@ -11244,6 +11452,7 @@ void MainWindow::beginPlayback(const std::int64_t video_id, const QString& fallb
     if (stillImage) {
         closePdf();
         auto applyClip = [&](PlayerWindow* window) {
+            window->setProperty("vaultOwner", cloud ? vaultNavigationId() : QString());
             window->setProperty("cloudPlayback", bool(cloud));
             window->setProperty("cloudEntryPath", cloud ? cloud->entry.path : QString());
             window->presentClip(title, index, count, hasPrevious, hasNext);
@@ -11303,7 +11512,8 @@ void MainWindow::beginPlayback(const std::int64_t video_id, const QString& fallb
     }
 
     auto applyClip = [&](PlayerWindow* window) {
-        window->setProperty("cloudPlayback", bool(cloud));
+        window->setProperty("vaultOwner", cloud ? vaultNavigationId() : QString());
+            window->setProperty("cloudPlayback", bool(cloud));
         window->setProperty("cloudEntryPath", cloud ? cloud->entry.path : QString());
         window->presentClip(title, index, count, hasPrevious, hasNext);
     };
@@ -11389,6 +11599,7 @@ void MainWindow::beginPdf(
         connect(window, &PdfWindow::dockRequested, this, [this] { embedPdf(); });
         pdfWindow_ = window;
     }
+    pdfWindow_->setProperty("vaultOwner", cloud ? vaultNavigationId() : QString());
     pdfWindow_->setProperty("cloudPlayback", bool(cloud));
     pdfWindow_->setProperty("cloudEntryPath", cloud ? cloud->entry.path : QString());
     pdfWindow_->openDocument(cloud ? cloud->vault : vault_, video_id, title);
@@ -11993,6 +12204,7 @@ void MainWindow::enqueueCloudTransfer(const QString& title, const QString& direc
     job.destination = destination;
     job.stop = std::make_shared<std::atomic_bool>(false);
     job.paused = std::make_shared<std::atomic_bool>(false);
+    if (!cloudState_->vaultKey.isEmpty()) job.vaults.insert(vaultNavigationId());
     job.run = std::move(run);
     job.onDone = std::move(onDone);
     job.retryable = true;
@@ -12058,7 +12270,8 @@ void MainWindow::finishCloudTransfer(const quint64 id, const RemoteTransferOutco
             job.speedBps = 0;
         }
         job.currentFile.clear();
-        if (outcome.authRequired && networkMode_) emit networkBrowser_->signInRequested();
+        if (outcome.authRequired && networkMode_ && (job.vaults.isEmpty() || job.vaults.contains(vaultNavigationId())))
+            emit networkBrowser_->signInRequested();
         if (job.state == TransferJob::Done) {
             showStatus(tr("%1 complete: %2").arg(job.direction, job.title), false);
             if (job.onDone) job.onDone();
@@ -13065,6 +13278,13 @@ void MainWindow::lockVault() {
     galleryCache_->previewDocument.reset();
     galleryCache_->textDocument.reset();
     leaveNetworkMode();
+    clearCloudSessions();
+    for (auto& job : transfers_) {
+        if (job.kind != TransferJob::Kind::Cloud) continue;
+        job.run = {};
+        job.onDone = {};
+        if (job.state == TransferJob::Waiting) job.state = TransferJob::Canceled;
+    }
     clearNetworkSessionPasswords();
     activeNetworkId_.clear();
     activeNetworkPassword_.clear();

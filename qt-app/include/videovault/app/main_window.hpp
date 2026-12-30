@@ -278,6 +278,11 @@ private:
     void renderNetworkGallery();
     void activateRemoteEntry(const QString& path, bool folder);
     void openNetworkLocation(const NetworkLocation& location, const QString& path = {}, bool record = true);
+    void updateVaultList(const QString& server);
+    void openCloudVault(const QString& server, const QString& key, const QString& path = {}, bool record = true);
+    void lockCloudVault(const QString& server, const QString& key);
+    void clearCloudSessions();
+    QString vaultNavigationId() const;
     void unlockServerVault(const NetworkLocation& location, const QString& account,
         const QString& key, const QString& name, std::function<void(QString)> onUnlocked,
         const QString& message = {});
@@ -601,6 +606,7 @@ private:
         QString source;
         QString destination;
         QString currentFile;
+        QSet<QString> vaults;
         int filesDone{0};
         int filesTotal{0};
         qint64 bytesDone{0};

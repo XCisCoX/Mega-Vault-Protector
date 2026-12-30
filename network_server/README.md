@@ -92,11 +92,14 @@ original share remains accessible with the server credentials. Update desktop
 clients before activation. A managed server requires --admin-user on restart.
 
 Use **Create vault** for each additional vault. All authenticated accounts
-can see the list of active names. The desktop asks for a vault password every
-time you open one. Remembering the account saves only the account credential.
-An unlock issues an in-memory session scoped to that user and vault for up to
-12 hours. Reopening the connection prompts again. Password changes and removal
-revoke existing sessions. Use **Open files** to unlock the web file browser
+can see the list of active names. The Windows client lists vaults under each server in Network.
+Click a locked vault to unlock it. You can switch between unlocked vaults
+and the local library. Right-click a vault and choose **Lock vault** to revoke
+its session. Locking the desktop library clears all cloud sessions.
+The desktop keeps a separate session in memory for each unlocked vault.
+Only the account credential can be remembered across launches. A server restart,
+a password change, or removal invalidates the affected sessions. Older clients
+receive a 12-hour session. Use **Open files** to unlock the web file browser
 and Trash for 15 minutes. Removed vaults can be restored and still count
 against the shared quota.
 
