@@ -101,6 +101,32 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(unlock(other, "two-password"), 403)
         self.assertEqual(call(unlock(other, "third-password"), "GET", "/old.txt"), (200, b"isolated"))
 
+    def test_encrypted_objects(self):
+        import json
+        management.enable(self.server.config, "test")
+        self.assertEqual(self.form(action="create", name="Sealed", mode="sealed"), 303)
+        record = management.catalog(self.server.config)["library"]
+        self.assertEqual(record, {"name":"Sealed", "sealed":True})
+        password = "mvp-objects." + base64.b64encode(json.dumps(["demo", "library"]).encode()).decode()
+        def request(method, path, body=b""):
+            conn = http.client.HTTPConnection(*self.server.server_address, timeout=5)
+            try:
+                auth = base64.b64encode(("test:" + password).encode()).decode()
+                conn.request(method, path, body, {"Authorization":"Basic " + auth})
+                reply = conn.getresponse()
+                return reply.status, reply.read()
+            finally:
+                conn.close()
+        self.assertIn(b"native-v1", request("PROPFIND", "/")[1])
+        self.assertEqual(request("PUT","/private.txt",b"never")[0],403)
+        self.assertEqual(request("MKCOL","/folder")[0],403)
+        self.assertEqual(request("PUT","/index.mvp", b"fixture")[0],201)
+        self.assertEqual(request("GET","/index.mvp"),(200,b"fixture"))
+        self.assertEqual(self.request("GET","/index.mvp")[0],403)
+        self.assertEqual(request("GET","/../.mvp-private/settings.json")[0],403)
+        self.assertEqual(request("DELETE","/index.mvp")[0],403)
+        self.assertNotIn(b"Open files", self.request("GET",management.PANEL)[1])
+
     def test_round_trip(self):
         data = bytes(range(256)) * 3000
         self.assertEqual(self.request("MKCOL", "/folder/")[0], 201)

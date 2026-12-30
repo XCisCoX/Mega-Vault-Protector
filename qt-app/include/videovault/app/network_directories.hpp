@@ -86,6 +86,8 @@ struct CloudDocument {
 struct RemoteListing {
     QMap<QString, QString> vaultNames;
     bool vaultManager{false};
+    bool nativeObjects{false};
+    QSet<QString> encryptedKeys;
     QString vaultSession;
     QString path;
     QVector<RemoteEntry> entries;
@@ -223,6 +225,8 @@ struct NetworkImport {
 };
 
 // Blocking client calls; run them off the UI thread.
+RemoteListing openNativeCloud(const NetworkLocation& location, const QString& account,
+    const QString& key, QByteArray password, bool initialize = false);
 void revokeVaultSession(const NetworkLocation& location, const QString& session);
 RemoteListing listRemoteDirectory(const NetworkLocation& location, const QString& path,
     const QString& password);

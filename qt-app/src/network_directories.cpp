@@ -16,6 +16,10 @@
 #include <cstring>
 #include <QAction>
 #include <QBuffer>
+#include <QTemporaryDir>
+#include <QJsonArray>
+#include <QUuid>
+#include <QtEndian>
 #include <QRandomGenerator>
 #include <QSaveFile>
 #include <QApplication>
@@ -353,7 +357,13 @@ RemoteListing parseDavMultistatus(const QUrl& requestUrl, const QUrl& baseUrl, c
         xml.readNext();
         if (xml.isStartElement()) {
             const QString name = xml.name().toString();
-            if (xml.namespaceUri() == QStringLiteral("urn:mega-vault") && name == "vaults") {
+            if (xml.namespaceUri() == QStringLiteral("urn:mega-vault") && name == "objects") {
+                listing.nativeObjects = xml.readElementText() == "native-v1";
+            } else if (xml.namespaceUri() == QStringLiteral("urn:mega-vault") && name == "sealed") {
+                const auto keys = QJsonDocument::fromJson(xml.readElementText().toUtf8()).array();
+                for (const auto& v : keys)
+                    listing.encryptedKeys.insert(v.toString());
+            } else if (xml.namespaceUri() == QStringLiteral("urn:mega-vault") && name == "vaults") {
                 const auto names = QJsonDocument::fromJson(xml.readElementText().toUtf8());
                 if (!names.isObject()) {
                     listing.error = QObject::tr("Invalid vault list.");
@@ -1086,9 +1096,24 @@ RangeRead qtRangeRead(const NetworkLocation& location, const QString& password,
 }
 #endif
 
+bool localToken(const QString& password);
+RangeRead nativeRange(const QString&, const QString&, qint64, qint64, const QByteArray&);
+RemoteListing nativeList(const QString&,const QString&);
+RemoteTransfer nativeDownload(const QString&,const QString&,const QString&,QIODevice*,QByteArray*,
+        const TransferControl*,const std::function<void(qint64,qint64)>&,const QByteArray&);
+RemoteTransfer nativePut(const QString&,const QString&,const QString&,QIODevice*,bool,const QByteArray&,
+        QByteArray*,const TransferControl*,const std::function<void(qint64)>&);
 RangeRead readRemoteRange(const NetworkLocation& location, const QString& password,
                           const QString& remotePath, const qint64 offset, const qint64 length,
                           const int thumbnailMax = 0, const QByteArray& expectedValidator = {}) {
+    if (localToken(password)) {
+        if (thumbnailMax) {
+            RangeRead denied;
+            denied.error = QObject::tr("Use the local encrypted viewer for thumbnails.");
+            return denied;
+        }
+        return nativeRange(password, remotePath, offset, length, expectedValidator);
+    }
     if (location.protocol == QStringLiteral("smb")) {
         RangeRead result;
         if (thumbnailMax > 0) {
@@ -1275,6 +1300,7 @@ bool connectSmb(const NetworkLocation& location, const QString& password, QStrin
 
 RemoteListing listRemoteDirectory(const NetworkLocation& location, const QString& path,
                                   const QString& password) {
+    if (localToken(password)) return nativeList(password,path);
     RemoteListing listing;
     listing.path = path;
     if (location.protocol == QStringLiteral("webdav")) {
@@ -1337,6 +1363,7 @@ RemoteListing listRemoteDirectory(const NetworkLocation& location, const QString
 RemoteTransfer downloadRemoteFile(const NetworkLocation& location, const QString& remotePath,
                                   const QString& password, const QString& destination) {
     RemoteTransfer result;
+    if (localToken(password)) return nativeDownload(password, remotePath, destination, nullptr, nullptr, nullptr, {}, {});
     if (location.protocol == QStringLiteral("webdav")) {
 #ifdef Q_OS_WIN
         return winDavDownload(location, remotePath, password, destination);
@@ -2347,6 +2374,7 @@ void NetworkBrowser::setLocation(const NetworkLocation& location, const QString&
         if (generation != listGeneration_) return;
         listing_ = false;
         if (result.vaultManager && result.error.isEmpty()) {
+            setProperty("encryptedKeys", QStringList(result.encryptedKeys.values()));
             canManage_ = result.canManage;
             emit connected();
             if (generation == listGeneration_) emit vaultsAvailable(result.vaultNames);
@@ -2413,6 +2441,8 @@ RemoteTransfer createRemote(const NetworkLocation& location, const QString& pass
                             const TransferControl* control = nullptr,
                             const std::function<void(qint64)>& onSent = {}) {
     if (control != nullptr && !control->waitIfPaused()) return {false, false, QObject::tr("Canceled.")};
+    if (localToken(password))
+        return nativePut(password,path,source,stream,trash,expected,revision,control,onSent);
     if (trash && location.protocol != "webdav") return {false, false, QObject::tr("Trash is unavailable.")};
     const bool directory = source.isEmpty() && !stream && !trash;
     if (location.protocol == "smb") {
@@ -2539,6 +2569,8 @@ RemoteTransfer createRemote(const NetworkLocation& location, const QString& pass
 }
 } // namespace
 
+#include "native_cloud.inc"
+
 namespace {
 class CloudSink final : public QIODevice {
 public:
@@ -2592,6 +2624,9 @@ QString CloudDocument::load(const std::atomic_bool& canceled, const QByteArray* 
             hash.addData(part);
         }
         version = hash.result();
+    } else if (localToken(password)) {
+        const auto result = nativeDownload(password,entry.path,{},&sink,&version,nullptr,{},entry.version);
+        if (!result.ok) return result.error;
     } else {
 #ifdef Q_OS_WIN
         auto result = winDavDownload(location, entry.path, password, {}, &sink, &version);
@@ -3104,6 +3139,8 @@ RemoteTransfer downloadRemoteFileEx(const NetworkLocation& location, const QStri
         result.error = QStringLiteral("Unsupported network protocol.");
         return result;
     }
+    if (localToken(password))
+        return nativeDownload(password, remotePath, destination, sink, version, control, progress, expectedVersion);
     QByteArray downloadedVersion;
 #ifdef Q_OS_WIN
     result = winDavDownload(location, remotePath, password, destination, sink,
@@ -3237,6 +3274,10 @@ int qtWebDavVerb(const NetworkLocation& location, const QString& password, const
 
 int webDavVerb(const NetworkLocation& location, const QString& password, const QString& verb,
                const QString& remotePath, const QString& extraHeaders, QString* error) {
+    if (localToken(password)) {
+        if (error) *error=QObject::tr("This operation must be performed inside the encrypted vault.");
+        return -1;
+    }
 #ifdef Q_OS_WIN
     return winWebDavVerb(location, password, verb, remotePath, extraHeaders, error);
 #else
@@ -3259,6 +3300,11 @@ bool deleteRemotePath(const NetworkLocation& location, const QString& password, 
     if (!control.waitIfPaused()) {
         if (error) *error = QStringLiteral("Canceled.");
         return false;
+    }
+    if (localToken(password)) {
+        const auto result = nativePut(password,remotePath,{},{},true,{},nullptr,&control,{});
+        if (error) *error=result.error;
+        return result.ok;
     }
     if (location.protocol == QStringLiteral("smb")) {
         return deleteLocalPath(smbFullPath(location, remotePath), error);
@@ -3705,6 +3751,7 @@ private:
 } // namespace
 
 void revokeVaultSession(const NetworkLocation& location, const QString& session) {
+    if (localToken(session)) { dropNativeSession(session); return; }
     if (!session.startsWith("mvp-session.")) return;
     QtConcurrent::run([location, session] {
         QString error;
@@ -4146,6 +4193,29 @@ RemoteTransferOutcome moveRemoteEntry(const NetworkLocation& location, const QSt
         outcome.error = QStringLiteral("Unsupported network protocol.");
         return outcome;
     }
+    if (localToken(password)) {
+        auto state = localSession(password);
+        if (!state) { outcome.error = QObject::tr("Vault locked."); return outcome; }
+        std::lock_guard lock(state->guard);
+        const auto id = state->ids.value(entry.path);
+        const auto folder = state->ids.value(newParent, 1);
+        if (!state->failure.isEmpty() || !id || folder>0 || state->ids.contains(target)) {
+            outcome.error=QObject::tr("Invalid or conflicting destination.");
+            return outcome;
+        }
+        const bool sameParent = state->parent(entry.path) == newParent;
+        if (!sameParent && newName != entry.name) {
+            outcome.error=QObject::tr("Move and rename separately in an encrypted vault.");
+            return outcome;
+        }
+        auto result = id<0 ? (sameParent ? state->vault->rename_folder(-id,newName.toStdString())
+                                        : state->vault->move_folder(-id,-folder))
+                           : (sameParent ? state->vault->rename_video(id,newName.toStdString())
+                                        : state->vault->move_video(id,-folder));
+        outcome.ok = bool(result) && state->publish();
+        if (!outcome.ok) outcome.error=state->failure.isEmpty()?QObject::tr("Could not move encrypted entry."):state->failure;
+        return outcome;
+    }
     QString destUrl = webDavUrl(location.address, target, entry.directory).toString(QUrl::FullyEncoded);
     QString verbError;
     const int status = webDavVerb(location, password, QStringLiteral("MOVE"), entry.path,
@@ -4313,6 +4383,7 @@ std::shared_ptr<ByteSource> makeCloudStream(const NetworkLocation& location,
         if (error) *error = QStringLiteral("Unsupported network protocol.");
         return {};
     }
+    if (localToken(password)) return std::make_shared<ProbeByteSource>(location,password,entry,nullptr);
     const QUrl url = webDavUrl(location.address, entry.path, false);
     if (!url.isValid() || url.host().isEmpty()) {
         if (error) *error = QStringLiteral("The WebDAV address is not valid.");

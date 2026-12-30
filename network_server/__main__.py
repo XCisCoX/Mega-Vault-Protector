@@ -20,6 +20,7 @@ import json
 import hashlib
 import hmac
 import mimetypes
+import re
 import os
 import secrets
 import shutil
@@ -183,6 +184,7 @@ class WebDavHandler(BaseHTTPRequestHandler):
 
     def handle_one_request(self):
         self.vault_key = self.catalogue = self.unlock_token = None
+        self.sealed = False
         self._scope = self.server.config
         super().handle_one_request()
 
@@ -204,7 +206,8 @@ class WebDavHandler(BaseHTTPRequestHandler):
                 return False
             if password.startswith("mvp-session."):
                 session = self.server.sessions.get(password)
-                if session and session[0] == user and (session[2] is None or session[2] > time.monotonic()):
+                if (session and session[0] == user and (session[2] is None or session[2] > time.monotonic())
+                        and not records.get(session[1], {}).get("sealed")):
                     self.user = user
                     self.vault_token = password
                     self.vault_key = session[1]
@@ -255,8 +258,20 @@ class WebDavHandler(BaseHTTPRequestHandler):
         user, password = decoded.split(":", 1)
         if self.select_vault(user, password):
             return True
+        # Only the account credential and opaque vault id travel over the
+        # wire. The local vault secret never participates in HTTP authentication.
+        objects = None
+        if password.startswith("mvp-objects."):
+            try:
+                pair = json.loads(base64.b64decode(password[12:], validate=True))
+                if not isinstance(pair, list) or len(pair) != 2 or not all(isinstance(s, str) for s in pair):
+                    raise ValueError()
+                password, objects = pair
+            except (ValueError, TypeError):
+                self.send_plain(400, "Invalid object request.")
+                return False
         unlock = None
-        if password.startswith("mvp-unlock.") and self.command == "PROPFIND":
+        if objects is None and password.startswith("mvp-unlock.") and self.command == "PROPFIND":
             try:
                 unlock = json.loads(base64.b64decode(password[11:], validate=True))
                 if not isinstance(unlock, list) or len(unlock) not in (3, 4) or not all(isinstance(v, str) for v in unlock):
@@ -275,13 +290,32 @@ class WebDavHandler(BaseHTTPRequestHandler):
             return False
         self.user = user
         if not self.config.get("admin"):
+            if objects is not None:
+                self.send_plain(403, "Managed storage required.")
+                return False
             return True
+        if objects is not None:
+            with self.server.quota_lock:
+                entry = management.catalog(self.config).get(objects)
+                if not entry or entry.get("removed") or not entry.get("sealed"):
+                    self.send_plain(403, "Encrypted storage unavailable.")
+                    return False
+                self.vault_key = objects
+                self.sealed = True
+                self._scope = management.scope(self.config, objects)
+            path = urlsplit(self.path).path
+            if (self.command == "PROPFIND" and path == "/") or (
+                    self.command in {"GET", "HEAD", "PUT"} and
+                    re.fullmatch(r"/(?:index\.mvp|[a-f0-9]{64}\.vvp)", path)):
+                return True
+            self.send_plain(403, "Encrypted objects only.")
+            return False
         if urlsplit(self.path).path == management.PANEL and self.command in ("GET", "POST"):
             return True
         with self.server.quota_lock:
             records = management.catalog(self.config)
         if not records:
-            if unlock is not None:
+            if unlock is not None or objects is not None:
                 self.send_plain(409, "Vault management is not configured.")
                 return False
             return True
@@ -292,7 +326,7 @@ class WebDavHandler(BaseHTTPRequestHandler):
             self.send_plain(403, "Unlock a vault first.")
             return False
         record = records.get(key)
-        if not record or record.get("removed") or not verify_password(secret, record["hash"]):
+        if not record or record.get("removed") or record.get("sealed") or not verify_password(secret, record["hash"]):
             self.send_plain(403, "Incorrect vault password.")
             return False
         with self.server.quota_lock:
@@ -357,9 +391,11 @@ class WebDavHandler(BaseHTTPRequestHandler):
             pass
         if self.config.get("admin") and self.user == self.config["admin"]:
             props.append('<M:manage xmlns:M="urn:mega-vault">trash-v1</M:manage>')
+        if self.sealed and path == self.config["root"]:
+            props.append('<M:objects xmlns:M="urn:mega-vault">native-v1</M:objects>')
         if self.unlock_token and path == self.config["root"]:
             props.append(f'<M:session xmlns:M="urn:mega-vault">{self.unlock_token}</M:session>')
-        if FFMPEG_PATH:
+        if FFMPEG_PATH and not self.sealed:
             props.append('<M:thumbs xmlns:M="urn:mega-vault">ffmpeg</M:thumbs>')
         if quota is not None:
             used, limit = quota
@@ -403,9 +439,11 @@ class WebDavHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             admin = '<M:manage>trash-v1</M:manage>' if self.user == self.config["admin"] else ""
             data = escape(json.dumps(self.catalogue))
+            sealed = escape(json.dumps([k for k, v in management.catalog(self.config).items()
+                                        if v.get("sealed") and k in self.catalogue]))
             body = ('<D:multistatus xmlns:D="DAV:" xmlns:M="urn:mega-vault"><D:response>'
                     '<D:href>/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype>'
-                    f'{admin}<M:vaults>{data}</M:vaults></D:prop><D:status>HTTP/1.1 200 OK</D:status>'
+                    f'{admin}<M:vaults>{data}</M:vaults><M:sealed>{sealed}</M:sealed></D:prop><D:status>HTTP/1.1 200 OK</D:status>'
                     '</D:propstat></D:response></D:multistatus>').encode()
             self.send_response(207)
             self.send_header("Content-Type", "application/xml; charset=utf-8")
@@ -507,6 +545,9 @@ class WebDavHandler(BaseHTTPRequestHandler):
                             {"Allow": self.allowed_methods()})
             return
         thumbnail = self.headers.get("X-MVP-Thumbnail") if not head_only else None
+        if self.sealed and thumbnail is not None:
+            self.send_plain(403, "Thumbnails are generated on the client.")
+            return
         if thumbnail is not None:
             if not FFMPEG_PATH:
                 self.send_plain(HTTPStatus.NOT_IMPLEMENTED, "Thumbnails are unavailable on this server.")
@@ -660,7 +701,7 @@ class WebDavHandler(BaseHTTPRequestHandler):
             return
         expected = self.headers.get("If-Match")
         if expected is not None:
-            if (directory or not self.config.get("admin") or self.user != self.config["admin"]
+            if (directory or not self.config.get("admin") or (not self.sealed and self.user != self.config["admin"])
                     or "If-None-Match" in self.headers):
                 self.send_plain(403, "Editing requires the share owner.")
                 return

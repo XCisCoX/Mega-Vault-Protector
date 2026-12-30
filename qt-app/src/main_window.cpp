@@ -189,6 +189,7 @@ struct MainWindow::CloudState {
     struct Server {
         NetworkLocation location;
         QMap<QString, QString> names;
+        QSet<QString> encrypted;
         QMap<QString, QString> sessions;
         bool owner{false};
     };
@@ -3476,10 +3477,12 @@ QWidget* MainWindow::buildUnlockedPage() {
         if (!networkMode_ || !vault_ || !vault_->is_unlocked()) return;
         const auto location = networkBrowser_->location();
         const bool owner = networkBrowser_->canManage();
+        const auto sealedKeys = networkBrowser_->property("encryptedKeys").toStringList();
         leaveNetworkMode();
         auto& server = cloudState_->servers[location.id];
         server.location = location;
         server.names = names;
+        server.encrypted = QSet<QString>(sealedKeys.begin(), sealedKeys.end());
         server.owner = owner;
         for (const auto& key : server.sessions.keys()) {
             if (!names.contains(key)) revokeVaultSession(location, server.sessions.take(key));
@@ -8370,16 +8373,25 @@ void MainWindow::unlockServerVault(const NetworkLocation& location, const QStrin
     const QString& key, const QString& name, std::function<void(QString)> onUnlocked, const QString& message) {
     if (!vault_ || !vault_->is_unlocked()) return;
     const auto generation = cloudState_->unlockGeneration;
+    if (!cloudState_->servers.value(location.id).encrypted.contains(key)) {
+        showNotice(tr("This server still uses readable file storage. Upgrade and migrate it before opening this vault."));
+        return;
+    }
     InWindowSheet prompt(this);
     prompt.setTitle(tr("Unlock %1").arg(name));
-    prompt.setMessage(message.isEmpty() ? tr("Enter the vault password.") : message, !message.isEmpty());
-    auto* input = prompt.addTextEntry(QLineEdit::Password, {}, tr("Vault password"));
+    prompt.setMessage(message.isEmpty() ? tr("Your encryption password stays on this device. For a migrated vault, use the new key in Documents → Mega Vault Recovery.") : message, !message.isEmpty());
+    auto* input = prompt.addTextEntry(QLineEdit::Password, {}, tr("Local encryption password"));
+    input->setMaxLength(512);
     prompt.addButton(tr("Cancel"), 0, false);
     prompt.addButton(tr("Unlock"), 1, true);
     if (prompt.run() != 1 || input->text().isEmpty() || generation != cloudState_->unlockGeneration) return;
-    const auto payload = QJsonDocument(QJsonArray{account, key, input->text(), QStringLiteral("until-lock")}).toJson(QJsonDocument::Compact);
+    auto secret = input->text().toUtf8();
     input->clear();
-    const auto credential = QStringLiteral("mvp-unlock.") + QString::fromLatin1(payload.toBase64());
+    if (secret == account.toUtf8() || secret.size() < 8) {
+        secret.fill(0);
+        showNotice(tr("Use a separate encryption password of at least eight characters. The account password is known to the server."));
+        return;
+    }
     auto* watcher = new QFutureWatcher<RemoteListing>(this);
     showStatus(tr("Unlocking %1…").arg(name), false);
     connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, location, generation, key, name, account, onUnlocked] {
@@ -8390,7 +8402,44 @@ void MainWindow::unlockServerVault(const NetworkLocation& location, const QStrin
             return;
         }
         showStatus({}, false);
-        if (!result.error.isEmpty() || !result.vaultSession.startsWith("mvp-session.")) {
+        if (result.nativeObjects && result.vaultSession.isEmpty()) {
+            InWindowSheet init(this);
+            init.setTitle(tr("Create encrypted vault"));
+            init.setMessage(tr("Only continue for a new empty vault. Choose a new password you have never used on the server. Save it offline. The server cannot reset this password."));
+            auto* first = init.addTextEntry(QLineEdit::Password, {}, tr("New encryption password"));
+            auto* second = init.addTextEntry(QLineEdit::Password, {}, tr("Repeat password"));
+            init.addButton(tr("Cancel"),0,false);
+            init.addButton(tr("Create"),1,true);
+            if (init.run()!=1 || generation!=cloudState_->unlockGeneration || first->text().size()<12
+                || first->text()!=second->text() || first->text()==account) {
+                showStatus(tr("Creation canceled. Use matching passwords of at least 12 characters."),true);
+                return;
+            }
+            auto keyBytes=first->text().toUtf8();
+            first->clear();
+            second->clear();
+            auto* started=new QFutureWatcher<RemoteListing>(this);
+            connect(started,&QFutureWatcherBase::finished,this,[this,started,location,generation,key,onUnlocked] {
+                const auto opened=started->result();
+                started->deleteLater();
+                if (generation!=cloudState_->unlockGeneration || !vault_ || !vault_->is_unlocked()) {
+                    revokeVaultSession(location,opened.vaultSession);
+                    return;
+                }
+                if (!opened.vaultSession.startsWith("mvp-local.")) {
+                    showNotice(opened.error);
+                    return;
+                }
+                cloudState_->servers[location.id].sessions.insert(key,opened.vaultSession);
+                updateVaultList(location.id);
+                onUnlocked(opened.vaultSession);
+            });
+            started->setFuture(QtConcurrent::run([location,account,key,keyBytes] {
+                return openNativeCloud(location,account,key,keyBytes,true);
+            }));
+            return;
+        }
+        if (!result.error.isEmpty() || !result.vaultSession.startsWith("mvp-local.")) {
             if (result.authRequired) {
                 unlockServerVault(location, account, key, name, onUnlocked, tr("Incorrect vault password. Try again."));
             } else {
@@ -8402,9 +8451,10 @@ void MainWindow::unlockServerVault(const NetworkLocation& location, const QStrin
         updateVaultList(location.id);
         onUnlocked(result.vaultSession);
     });
-    watcher->setFuture(QtConcurrent::run([location, credential] {
-        return listRemoteDirectory(location, {}, credential);
+    watcher->setFuture(QtConcurrent::run([location, account, key, secret] {
+        return openNativeCloud(location, account, key, secret);
     }));
+    secret.fill(0);
 }
 
 QString MainWindow::vaultNavigationId() const {
@@ -11111,6 +11161,7 @@ void MainWindow::refreshGallery() {
                             auto& group = cloudState_->servers[id];
                             group.location = location;
                             group.names = result.vaultNames;
+                            group.encrypted = result.encryptedKeys;
                             group.owner = result.canManage;
                             for (const auto& key : group.sessions.keys())
                                 if (!group.names.contains(key)) revokeVaultSession(location, group.sessions.take(key));

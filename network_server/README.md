@@ -61,10 +61,11 @@ destination before removing the source. Ctrl+C/Ctrl+V/Ctrl+X, drag and drop,
 and the context menu work between Windows files, the local vault and cloud
 folders.
 
-Cloud notes, records and other files are stored
-as ordinary files on the server. Use TLS and keep sensitive files in an encrypted
-vault when server-side access is a concern. Interrupted batches can leave
-completed files and folders in place.
+Managed encrypted vaults use the desktop vault engine. The PC encrypts file
+contents and the catalog containing file and folder names before upload.
+The server stores index.mvp and opaque .vvp packages. Vault labels, sizes,
+object counts and activity times remain visible. Ordinary WebDAV shares and
+legacy password-protected shares store readable files.
 
 ### Limit storage
 
@@ -85,29 +86,23 @@ option. Uploads over the limit get HTTP 507. WebDAV clients can request
 ### Vault manager
 
 Sign in at https://YOUR_SERVER/.mvp-private/manage with the configured
-administrator account. Select **Protect existing share** to give the existing
-files their first vault name and password. This activates managed access
-without moving or rewriting the existing files. Until that first step the
-original share remains accessible with the server credentials. Update desktop
-clients before activation. A managed server requires --admin-user on restart.
+administrator account. On an empty share, create a vault by name. Use
+**Create vault** for additional vaults. The first desktop user to initialize
+an empty vault sets its encryption password. Keep that password offline.
+Use a unique password that has never been supplied to the server. Only the
+account password is required for web management. The administrator can
+rename, remove or restore a vault. Removed vaults still count toward quota.
 
-Use **Create vault** for each additional vault. All authenticated accounts
-can see the list of active names. The Windows client lists vaults under each server in Network.
-Click a locked vault to unlock it. You can switch between unlocked vaults
-and the local library. Right-click a vault and choose **Lock vault** to revoke
-its session. Locking the desktop library clears all cloud sessions.
-The desktop keeps a separate session in memory for each unlocked vault.
-Only the account credential can be remembered across launches. A server restart,
-a password change, or removal invalidates the affected sessions. Older clients
-receive a 12-hour session. Use **Open files** to unlock the web file browser
-and Trash for 15 minutes. Removed vaults can be restored and still count
-against the shared quota.
+In Network, select a vault under the server and unlock it locally. Each
+unlocked vault uses a temporary encrypted mirror on the PC. Allow space
+and time to download the encrypted objects at unlock. Switching vaults
+preserves the session. Locking the library clears sessions. Older versions
+of encrypted packages can continue to occupy storage after edits or deletes.
 
-The server checks vault passwords using scrypt. The server stores regular
-files and can read their contents. This differs from a local encrypted
-vault. Use HTTPS and protect the server filesystem, including its private
-metadata and backups. Back up the entire share including .mvp-private.
-Once initialized, keep the vault catalog with the data.
+Legacy **Protect existing share** uses server-side password checks and leaves
+existing files readable. The encrypted client refuses these vaults. Migration
+requires a verified backup and client-side encryption of existing files.
+Back up the entire share including .mvp-private and keep keys separately.
 
 ### Server settings and Trash
 

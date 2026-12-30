@@ -73,7 +73,12 @@ def manage_vault(handler, fields):
         if key or len(records) >= 500:
             raise ValueError("Cannot create this vault.")
         key = secrets.token_hex(16) if records else "library"
-        record = {"name": name, "hash": handler.hash_vault(fields.get("password", ""))}
+        if any(v.get("sealed") for v in records.values()) or fields.get("mode") == "sealed":
+            if not records and any(not hidden(item.name) for item in cfg["root"].iterdir()):
+                raise ValueError("Migrate existing files on a trusted PC before enabling encrypted storage.")
+            record = {"name": name, "sealed": True}
+        else:
+            record = {"name": name, "hash": handler.hash_vault(fields.get("password", ""))}
         if key != "library":
             base = cfg["state"] / "vaults" / key
             if base.parent.is_symlink():
@@ -88,6 +93,12 @@ def manage_vault(handler, fields):
             record["name"] = name
         elif action == "restore-vault":
             record.pop("removed", None)
+        elif record.get("sealed") and action == "remove":
+            if fields.get("confirm") != "yes":
+                raise ValueError("Confirm removal first.")
+            record["removed"] = True
+        elif record.get("sealed"):
+            raise ValueError("Open encrypted vaults in the desktop app.")
         elif action in ("remove", "password"):
             if not handler.check_vault(fields.get("current", ""), record["hash"]):
                 raise ValueError("Incorrect vault password.")
@@ -117,6 +128,13 @@ def vault_panel(handler, form):
             rows.append(f'<div class="row">{name} · Removed{start}<button name="action" value="restore-vault">Restore vault</button></form></div>')
             continue
         used = size(handler.used_bytes(scope(handler.config, key)["root"]))
+        if record.get("sealed"):
+            rows.append(f"""<div class="row"><strong>{name}</strong><span>{used} · Client encrypted</span>
+            <details><summary>Manage</summary>
+            {start}<input name="name" maxlength="80" required value="{name}"><button name="action" value="rename">Rename</button></form>
+            {start}<label><input type="checkbox" name="confirm" value="yes" required> Keep encrypted files for restore</label>
+            <button class="danger" name="action" value="remove">Remove vault</button></form></details></div>""")
+            continue
         rows.append(f"""<div class="row"><strong>{name}</strong><span>{used}</span>
         <details><summary>Open files</summary>{start}{current}<button name="action" value="open">Unlock files and Trash</button></form></details>
         <details><summary>Manage</summary>
@@ -124,6 +142,11 @@ def vault_panel(handler, form):
         {start}{current}{secret}<button name="action" value="password">Change password</button></form>
         {start}{current}<button class="danger" name="action" value="remove">Remove vault</button></form>
         <small>Removed vaults keep their files and count toward storage. Restore here.</small></details></div>""")
+    if any(v.get("sealed") for v in records.values()) or (not records and not any(not hidden(i.name) for i in handler.config["root"].iterdir())):
+        return f"""<section><h2>Vaults</h2><p>Set the encryption password in the Windows app when you first open a new vault.
+        The server cannot recover the password, display files or generate thumbnails.</p>{''.join(rows)}
+        {form}<input type="hidden" name="mode" value="sealed"><div class="line"><input name="name" placeholder="Vault name" maxlength="80" required>
+        <button name="action" value="create">Create vault</button></div></form></section>"""
     hint = ("Select a vault in the desktop app and enter its password each time you open it."
             if records else "Set a name and password for the existing share. All current files stay in place. Older clients will require an update.")
     return f"""<section><h2>Vaults</h2><p>{hint}</p>{''.join(rows)}
@@ -218,7 +241,7 @@ def web_scope(handler, fields):
         if action == "open":
             key = fields["id"]
             record = catalog(cfg)[key]
-            if record.get("removed") or not handler.check_vault(fields.get("current", ""), record["hash"]):
+            if record.get("sealed") or record.get("removed") or not handler.check_vault(fields.get("current", ""), record["hash"]):
                 raise ValueError("Incorrect vault password or unavailable vault.")
             sessions.pop(token, None)
             token = secrets.token_urlsafe(32)
