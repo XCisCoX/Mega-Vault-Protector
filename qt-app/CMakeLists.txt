@@ -354,15 +354,16 @@ if(MVP_BUILD_TESTS)
         set(_chrome_target VideoVaultTelegram${_chrome_kind}UiTests)
         add_executable(${_chrome_target} ${_chrome_test}
             src/music_window.cpp src/player_window.cpp src/media_decoder.cpp src/local_audio_pipeline.cpp
-            src/audio_time_stretch.cpp
-            src/icons.cpp src/theme.cpp resources/icons.qrc resources/telegram_player.qrc
-            include/videovault/app/music_window.hpp include/videovault/app/player_window.hpp)
+            src/audio_time_stretch.cpp src/network_directories.cpp src/remote_stream_source.cpp src/pdf_window.cpp
+            src/in_window_sheet.cpp src/caps_lock.cpp src/icons.cpp src/theme.cpp resources/icons.qrc resources/telegram_player.qrc
+            include/videovault/app/music_window.hpp include/videovault/app/player_window.hpp
+            include/videovault/app/network_directories.hpp include/videovault/app/remote_stream_source.hpp include/videovault/app/pdf_window.hpp)
         target_include_directories(${_chrome_target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
         target_link_libraries(${_chrome_target} PRIVATE VideoVault::Core Qt5::Widgets
-            Qt5::Multimedia Qt5::Concurrent ${MVP_FFMPEG_LIBS})
+            Qt5::Multimedia Qt5::Concurrent Qt5::Network MegaVaultNetwork ${MVP_FFMPEG_LIBS})
         if(WIN32)
             target_include_directories(${_chrome_target} PRIVATE "${MVP_VCPKG_PREFIX}/include" "${_mvp_cppwinrt}")
-            target_link_libraries(${_chrome_target} PRIVATE windowsapp)
+            target_link_libraries(${_chrome_target} PRIVATE windowsapp winhttp)
         elseif(ANDROID)
             target_include_directories(${_chrome_target} PRIVATE ${MVP_DEP_INCLUDE_DIRS})
         endif()
@@ -381,14 +382,16 @@ if(MVP_BUILD_TESTS)
     # too, but never instantiate widgets or open an audio device in this test.
     add_executable(VideoVaultLocalAudioTests
         tests/local_audio_pipeline.cpp src/local_audio_pipeline.cpp src/audio_time_stretch.cpp src/media_decoder.cpp
-        src/music_window.cpp src/player_window.cpp src/audio_time_stretch.cpp src/icons.cpp src/theme.cpp
-        include/videovault/app/music_window.hpp include/videovault/app/player_window.hpp)
+        src/music_window.cpp src/player_window.cpp src/audio_time_stretch.cpp
+        src/network_directories.cpp src/remote_stream_source.cpp src/pdf_window.cpp src/in_window_sheet.cpp src/caps_lock.cpp src/icons.cpp src/theme.cpp
+        include/videovault/app/music_window.hpp include/videovault/app/player_window.hpp
+        include/videovault/app/network_directories.hpp include/videovault/app/remote_stream_source.hpp include/videovault/app/pdf_window.hpp)
     target_include_directories(VideoVaultLocalAudioTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(VideoVaultLocalAudioTests PRIVATE VideoVault::Core Qt5::Core Qt5::Gui
-        Qt5::Widgets Qt5::Multimedia Qt5::Concurrent ${MVP_FFMPEG_LIBS})
+        Qt5::Widgets Qt5::Multimedia Qt5::Concurrent Qt5::Network MegaVaultNetwork ${MVP_FFMPEG_LIBS})
     if(WIN32)
         target_include_directories(VideoVaultLocalAudioTests PRIVATE "${MVP_VCPKG_PREFIX}/include" "${_mvp_cppwinrt}")
-        target_link_libraries(VideoVaultLocalAudioTests PRIVATE windowsapp)
+        target_link_libraries(VideoVaultLocalAudioTests PRIVATE windowsapp winhttp)
     elseif(ANDROID)
         target_include_directories(VideoVaultLocalAudioTests PRIVATE ${MVP_DEP_INCLUDE_DIRS})
     endif()
