@@ -79,6 +79,7 @@
 #include <QHeaderView>
 #include <QIcon>
 #include <QInputDialog>
+#include <QJsonDocument>
 #include <QKeyEvent>
 #include <QItemSelectionModel>
 #include <QLabel>
@@ -185,6 +186,12 @@ struct MainWindow::GalleryCache {
 };
 
 struct MainWindow::CloudState {
+    QString vaultKey;
+    QString copiedVaultKey;
+    QString copiedVaultName;
+    QString pasteSession;
+    QString accountPassword;
+    quint64 unlockGeneration{0};
     struct PathState {
         QString key;
         QPixmap pixmap;
@@ -3448,7 +3455,7 @@ QWidget* MainWindow::buildUnlockedPage() {
             if (location.id != activeNetworkId_) continue;
             if (location.remember) {
                 QString error;
-                if (!rememberNetworkCredential(location, activeNetworkPassword_, &error)
+                if (!rememberNetworkCredential(location, cloudState_->accountPassword, &error)
                     && !error.isEmpty()) {
                     showNotice(error);
                 }
@@ -3457,7 +3464,77 @@ QWidget* MainWindow::buildUnlockedPage() {
             break;
         }
     });
+    connect(networkBrowser_, &NetworkBrowser::vaultsAvailable, this,
+            [this](const QMap<QString, QString>& names) {
+        if (!networkMode_ || !vault_ || !vault_->is_unlocked()) return;
+        const auto location = networkBrowser_->location();
+        const auto account = cloudState_->accountPassword;
+        const bool owner = networkBrowser_->canManage();
+        leaveNetworkMode();
+        const auto generation = cloudState_->unlockGeneration;
+        refreshGallery();
+        if (names.isEmpty() && !owner) {
+            showNotice(tr("There are no active vaults. Ask the administrator to create or restore one."));
+            return;
+        }
+        InWindowSheet picker(this);
+        picker.setTitle(tr("Open a vault"));
+        picker.setMessage(names.isEmpty() ? tr("Create or restore a vault in the web manager.")
+                                          : tr("Choose a vault on %1.").arg(location.name));
+        auto* list = new QListWidget(&picker);
+        list->setObjectName("cloudVaultList");
+        list->setFixedHeight(qBound(84, int(names.size()) * 40 + 10, 240));
+        list->setStyleSheet("QListWidget#cloudVaultList {background:palette(base); border:1px solid rgba(135,135,145,55);"
+                            "border-radius:8px; padding:4px;} QListWidget#cloudVaultList::item {border-radius:5px;padding:0 12px;}"
+                            "QListWidget#cloudVaultList::item:selected {background:palette(highlight);color:palette(highlighted-text);}");
+        for (auto it = names.begin(); it != names.end(); ++it) {
+            auto* item = new QListWidgetItem(it.value(), list);
+            item->setData(Qt::UserRole, it.key());
+            item->setSizeHint(QSize(0, 38));
+        }
+        list->sortItems();
+        list->setCurrentRow(0);
+        if (!names.isEmpty()) picker.addRow(list);
+        picker.addButton(tr("Cancel"), 0, false);
+        if (owner) picker.addButton(tr("Manage vaults"), 2, names.isEmpty());
+        if (!names.isEmpty()) picker.addButton(tr("Continue"), 1, true);
+        connect(list, &QListWidget::itemDoubleClicked, &picker, [&picker] { picker.finish(1); });
+        const int action = picker.run();
+        if (generation != cloudState_->unlockGeneration) return;
+        if (owner && action == 2) {
+            auto url = QUrl(location.address);
+            url.setPath(QStringLiteral("/.mvp-private/manage"));
+            url.setUserInfo({});
+            url.setQuery(QString());
+            url.setFragment({});
+            QDesktopServices::openUrl(url);
+            return;
+        }
+        if (action != 1 || !list->currentItem()) return;
+        const auto key = list->currentItem()->data(Qt::UserRole).toString();
+        const auto name = names.value(key);
+        unlockServerVault(location, account, key, name, [this, location, key, name](const QString& session) {
+            networkMode_ = true;
+            activeNetworkId_ = location.id;
+            activeNetworkName_ = name;
+            activeNetworkPath_.clear();
+            activeNetworkPassword_ = session;
+            cloudState_->vaultKey = key;
+            networkRememberSaved_ = true;
+            if (explorer_) explorer_->setRemoteMode(true);
+            searchEdit_->clear();
+            searchTimer_->stop();
+            refreshGallery();
+            restoreGalleryFocus();
+        });
+    });
     connect(networkBrowser_, &NetworkBrowser::signInRequested, this, [this] {
+        if (!cloudState_->vaultKey.isEmpty()) {
+            const auto location = networkBrowser_->location();
+            leaveNetworkMode();
+            openNetworkLocation(location);
+            return;
+        }
         if (activeNetworkId_.isEmpty()) return;
         NetworkLocation location;
         bool found = false;
@@ -3471,6 +3548,7 @@ QWidget* MainWindow::buildUnlockedPage() {
         if (!found) return;
         QString password;
         if (!promptNetworkSignIn(location, &password)) return;
+        cloudState_->accountPassword = password;
         activeNetworkPassword_ = password;
         networkRememberSaved_ = false;
         if (location.protocol == QStringLiteral("smb")) {
@@ -4682,7 +4760,7 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
         if ((folder || file) && networkBrowser_->canDelete())
             menu.quick(tr("Delete"), 11, QStringLiteral("arke/trash"), tr("Del"), true);
         if (networkBrowser_->canManage())
-            menu.row(tr("Server settings and Trash…"), 12, QStringLiteral("arke/settings"));
+            menu.row(tr("Vault manager and Trash…"), 12, QStringLiteral("arke/settings"));
         if (file) {
             menu.row(tr("Preview"), 13, QStringLiteral("arke/preview"));
             menu.row(tr("Open in Mega Vault"), 14, QStringLiteral("arke/open"));
@@ -5162,7 +5240,7 @@ void MainWindow::networkMenu(QWidget* anchor) {
     icons::apply(menu.addCommand(tr("Upload folder…"), 7), QStringLiteral("arke/folder"));
     icons::apply(menu.addCommand(tr("New folder…"), 8), QStringLiteral("arke/folder-plus"));
     if (networkBrowser_->canManage())
-        icons::apply(menu.addCommand(tr("Server settings and Trash…"), 12), QStringLiteral("arke/settings"));
+        icons::apply(menu.addCommand(tr("Vault manager and Trash…"), 12), QStringLiteral("arke/settings"));
     bool all = false;
     if (!networkSelection(&all).isEmpty()) {
         icons::apply(menu.addCommand(all ? tr("Download visible items to…") : tr("Download selection to…"), 5),
@@ -7507,6 +7585,8 @@ void MainWindow::copySelection(qlonglong clickedId, const QString& clickedPath) 
         clearCut();
         galleryCache_->copiedRemote = std::move(selected);
         galleryCache_->copySource = networkBrowser_->location();
+        cloudState_->copiedVaultKey = cloudState_->vaultKey;
+        cloudState_->copiedVaultName = activeNetworkName_;
         galleryCache_->copiedRemoteCut = false;
         showStatus(tr("Ready to copy. Paste into a local or cloud folder."), false);
     } else {
@@ -7526,6 +7606,24 @@ void MainWindow::copySelection(qlonglong clickedId, const QString& clickedPath) 
 
 void MainWindow::pasteCopy(std::int64_t destination, const QString& remotePath) {
     if (!vault_ || !vault_->is_unlocked()) return;
+    const auto sourceSession = std::exchange(cloudState_->pasteSession, QString());
+    const auto copiedKey = cloudState_->copiedVaultKey;
+    if (!galleryCache_->copiedRemote.isEmpty() && !copiedKey.isEmpty() && sourceSession.isEmpty()
+        && (galleryCache_->copySource.id != activeNetworkId_ || copiedKey != cloudState_->vaultKey)) {
+        auto source = galleryCache_->copySource;
+        const auto library = vault_;
+        const auto revision = cloudState_->unlockGeneration;
+        QString account;
+        if (!lookupNetworkPassword(source, &account) && !promptNetworkSignIn(source, &account)) return;
+        if (library != vault_ || !vault_->is_unlocked() || revision != cloudState_->unlockGeneration) return;
+        unlockServerVault(source, account, copiedKey, cloudState_->copiedVaultName,
+            [this, source, copiedKey, destination, remotePath](const QString& session) {
+                if (galleryCache_->copySource.id != source.id || cloudState_->copiedVaultKey != copiedKey) return;
+                cloudState_->pasteSession = session;
+                pasteCopy(destination, remotePath);
+            });
+        return;
+    }
     if (networkMode_) {
         const auto targetLocation = networkBrowser_->location();
         const QString targetPassword = activeNetworkPassword_;
@@ -7548,7 +7646,10 @@ void MainWindow::pasteCopy(std::int64_t destination, const QString& remotePath) 
                 return;
             }
             QString sourcePassword;
-            if (source.id == activeNetworkId_) {
+            if (!sourceSession.isEmpty()) {
+                sourcePassword = sourceSession;
+                resolved.id += "/" + copiedKey;
+            } else if (source.id == activeNetworkId_) {
                 sourcePassword = activeNetworkPassword_;
             } else if (!lookupNetworkPassword(resolved, &sourcePassword)
                        && !promptNetworkSignIn(resolved, &sourcePassword)) {
@@ -7603,7 +7704,9 @@ void MainWindow::pasteCopy(std::int64_t destination, const QString& remotePath) 
             location.username != source.username || location.protocol != source.protocol) continue;
         QString password;
         const auto vault = vault_;
-        if (!lookupNetworkPassword(location, &password) && !promptNetworkSignIn(location, &password)) return;
+        if (!sourceSession.isEmpty()) {
+            password = sourceSession;
+        } else if (!lookupNetworkPassword(location, &password) && !promptNetworkSignIn(location, &password)) return;
         if (vault != vault_ || !vault->is_unlocked() || galleryCache_->copiedRemote.isEmpty()) return;
         const bool moving = galleryCache_->copiedRemoteCut;
         const auto copied = galleryCache_->copiedRemote;
@@ -7625,6 +7728,8 @@ void MainWindow::cutSelection() {
         clearCut();
         galleryCache_->copiedRemote = std::move(selected);
         galleryCache_->copySource = networkBrowser_->location();
+        cloudState_->copiedVaultKey = cloudState_->vaultKey;
+        cloudState_->copiedVaultName = activeNetworkName_;
         galleryCache_->copiedRemoteCut = true;
         applyCutDimming();
         showStatus(tr("Cut %1 item(s). Ctrl+V moves them; Escape cancels.")
@@ -8184,6 +8289,42 @@ bool MainWindow::promptNetworkSignIn(NetworkLocation& location, QString* passwor
     return true;
 }
 
+void MainWindow::unlockServerVault(const NetworkLocation& location, const QString& account,
+    const QString& key, const QString& name, std::function<void(QString)> onUnlocked, const QString& message) {
+    if (!vault_ || !vault_->is_unlocked()) return;
+    const auto generation = cloudState_->unlockGeneration;
+    InWindowSheet prompt(this);
+    prompt.setTitle(tr("Unlock %1").arg(name));
+    prompt.setMessage(message.isEmpty() ? tr("Enter the vault password.") : message, !message.isEmpty());
+    auto* input = prompt.addTextEntry(QLineEdit::Password, {}, tr("Vault password"));
+    prompt.addButton(tr("Cancel"), 0, false);
+    prompt.addButton(tr("Unlock"), 1, true);
+    if (prompt.run() != 1 || input->text().isEmpty() || generation != cloudState_->unlockGeneration) return;
+    const auto payload = QJsonDocument(QJsonArray{account, key, input->text()}).toJson(QJsonDocument::Compact);
+    input->clear();
+    const auto credential = QStringLiteral("mvp-unlock.") + QString::fromLatin1(payload.toBase64());
+    auto* watcher = new QFutureWatcher<RemoteListing>(this);
+    showStatus(tr("Unlocking %1…").arg(name), false);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, location, generation, key, name, account, onUnlocked] {
+        const auto result = watcher->result();
+        watcher->deleteLater();
+        if (generation != cloudState_->unlockGeneration || !vault_ || !vault_->is_unlocked()) return;
+        showStatus({}, false);
+        if (!result.error.isEmpty() || !result.vaultSession.startsWith("mvp-session.")) {
+            if (result.authRequired) {
+                unlockServerVault(location, account, key, name, onUnlocked, tr("Incorrect vault password. Try again."));
+            } else {
+                showNotice(result.error.isEmpty() ? tr("The server could not unlock this vault.") : result.error);
+            }
+            return;
+        }
+        onUnlocked(result.vaultSession);
+    });
+    watcher->setFuture(QtConcurrent::run([location, credential] {
+        return listRemoteDirectory(location, {}, credential);
+    }));
+}
+
 void MainWindow::openNetworkById(const QString& id, const QString& path, bool record) {
     for (const auto& location : loadNetworkLocations()) {
         if (location.id == id) {
@@ -8215,6 +8356,9 @@ void MainWindow::openNetworkLocation(const NetworkLocation& chosen, const QStrin
             }
         }
     }
+    ++cloudState_->unlockGeneration;
+    cloudState_->vaultKey.clear();
+    cloudState_->accountPassword = password;
     if (record && explorer_) explorer_->visitRemote(location.id, path);
     if (!networkMode_) tagFilterButton_->setSelectedTags({});
     activeNetworkId_ = location.id;
@@ -9044,7 +9188,7 @@ void MainWindow::renderNetworkGallery() {
             row->setText(4, identity.label);
             if (cloudState_) {
                 CloudState::PathState state;
-                state.key = cloudEntryKey(activeNetworkId_, entry);
+                state.key = cloudEntryKey(activeNetworkId_ + "/" + cloudState_->vaultKey, entry);
                 state.identity = identity;
                 state.identityReady = identity.route != 0 || identity.label != QStringLiteral("File");
                 cloudState_->rows.insert(entry.path, state);
@@ -9085,7 +9229,13 @@ void MainWindow::renderNetworkGallery() {
 }
 
 void MainWindow::leaveNetworkMode() {
+    ++cloudState_->unlockGeneration;
+    cloudState_->vaultKey.clear();
+    cloudState_->accountPassword.clear();
+    cloudState_->pasteSession.clear();
     if (!networkMode_) return;
+    if (galleryCache_->previewStop) galleryCache_->previewStop->store(true);
+    galleryCache_->previewDocument.reset();
     if (cloudState_) {
         if (cloudState_->cancel) cloudState_->cancel->store(true);
         ++cloudState_->generation;

@@ -278,6 +278,9 @@ private:
     void renderNetworkGallery();
     void activateRemoteEntry(const QString& path, bool folder);
     void openNetworkLocation(const NetworkLocation& location, const QString& path = {}, bool record = true);
+    void unlockServerVault(const NetworkLocation& location, const QString& account,
+        const QString& key, const QString& name, std::function<void(QString)> onUnlocked,
+        const QString& message = {});
     bool promptNetworkSignIn(NetworkLocation& location, QString* password);
     void leaveNetworkMode();
 

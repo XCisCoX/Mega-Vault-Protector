@@ -36,6 +36,68 @@ class TransferTests(unittest.TestCase):
         finally:
             client.close()
 
+    def test_vault_manager(self):
+        import json
+        from xml.etree import ElementTree
+        management.enable(self.server.config, "test")
+        def call(password, method="PROPFIND", path="/", body=b"", extra=None):
+            conn = http.client.HTTPConnection(*self.server.server_address, timeout=5)
+            try:
+                auth = base64.b64encode(("test:" + password).encode()).decode()
+                conn.request(method, path, body, {"Authorization": "Basic " + auth, **(extra or {})})
+                reply = conn.getresponse()
+                return reply.status, reply.read()
+            finally:
+                conn.close()
+
+        def unlock(key, secret):
+            payload = json.dumps(["demo", key, secret]).encode()
+            code, data = call("mvp-unlock." + base64.b64encode(payload).decode())
+            if code != 207:
+                return code
+            return ElementTree.fromstring(data).find(".//{urn:mega-vault}session").text
+
+        (self.root / "old.txt").write_bytes(b"existing")
+        self.assertIn(b"Protect existing share", call("demo", "GET", management.PANEL)[1])
+        self.assertEqual(self.form(action="create", name="Family", password="one-password"), 303)
+        self.assertEqual(self.form(action="create", name="Work", password="two-password"), 303)
+        self.assertIn(b"Family", call("demo", "GET", management.PANEL)[1])
+        status, listing = call("demo")
+        self.assertEqual(status, 207)
+        self.assertNotIn(b"old.txt", listing)
+        names = json.loads(ElementTree.fromstring(listing).find(".//{urn:mega-vault}vaults").text)
+        other = next(k for k in names if k != "library")
+        self.assertEqual(call("demo", "GET", "/old.txt")[0], 403)
+        self.assertEqual(call("demo", "PUT", "/bypass", b"no")[0], 403)
+        self.assertEqual(unlock(other, "one-password"), 403)
+        first = unlock("library", "one-password")
+        second = unlock(other, "two-password")
+        self.assertEqual(call(first, "GET", "/old.txt"), (200, b"existing"))
+        self.assertEqual(call(second, "GET", "/old.txt")[0], 404)
+        self.assertEqual(call(second, "PUT", "/old.txt", b"isolated")[0], 201)
+        self.assertEqual(call(second, "GET", "/old.txt"), (200, b"isolated"))
+        self.assertEqual(call(first, "GET", "/old.txt"), (200, b"existing"))
+        self.assertEqual(call(second, "GET", management.PANEL)[0], 403)
+        self.assertNotIn(b"old.txt", call("demo", "GET", management.PANEL)[1])
+        conn = http.client.HTTPConnection(*self.server.server_address, timeout=5)
+        conn.request("POST", management.PANEL, urlencode(dict(action="open", current="two-password",
+                     id=other, csrf=self.server.config["csrf"])), {
+                     "Authorization": "Basic " + base64.b64encode(b"test:demo").decode(),
+                     "Content-Type": "application/x-www-form-urlencoded"})
+        res = conn.getresponse()
+        cookie = res.getheader("Set-Cookie").split(";")[0]
+        res.read()
+        conn.close()
+        self.assertIn(b"old.txt", call("demo", "GET", management.PANEL, extra={"Cookie": cookie})[1])
+        self.assertEqual(self.form(action="remove", id=other, current="two-password"), 303)
+        self.assertEqual(call(second, "GET", "/old.txt")[0], 401)
+        self.assertNotIn(b"old.txt", call("demo", "GET", management.PANEL, extra={"Cookie": cookie})[1])
+        self.assertEqual(unlock(other, "two-password"), 403)
+        self.assertEqual(self.form(action="restore-vault", id=other), 303)
+        self.assertEqual(self.form(action="password", id=other, current="two-password", password="third-password"), 303)
+        self.assertEqual(unlock(other, "two-password"), 403)
+        self.assertEqual(call(unlock(other, "third-password"), "GET", "/old.txt"), (200, b"isolated"))
+
     def test_round_trip(self):
         data = bytes(range(256)) * 3000
         self.assertEqual(self.request("MKCOL", "/folder/")[0], 201)

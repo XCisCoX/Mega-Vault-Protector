@@ -351,7 +351,19 @@ RemoteListing parseDavMultistatus(const QUrl& requestUrl, const QUrl& baseUrl, c
         xml.readNext();
         if (xml.isStartElement()) {
             const QString name = xml.name().toString();
-            if (name == QStringLiteral("response")) {
+            if (xml.namespaceUri() == QStringLiteral("urn:mega-vault") && name == "vaults") {
+                const auto names = QJsonDocument::fromJson(xml.readElementText().toUtf8());
+                if (!names.isObject()) {
+                    listing.error = QObject::tr("Invalid vault list.");
+                    return listing;
+                }
+                listing.vaultManager = true;
+                const auto catalog = names.object();
+                for (auto it = catalog.begin(); it != catalog.end(); ++it)
+                    listing.vaultNames.insert(it.key(), it.value().toString());
+            } else if (xml.namespaceUri() == QStringLiteral("urn:mega-vault") && name == "session") {
+                listing.vaultSession = xml.readElementText();
+            } else if (name == QStringLiteral("response")) {
                 used = available = -1;
                 inResponse = true;
                 isDirectory = false;
@@ -1756,7 +1768,7 @@ NetworkLocationDialog::NetworkLocationDialog(const Mode mode, const NetworkLocat
     const QString& password, QWidget* parent)
     : QDialog(parent), mode_(mode), initial_(initial) {
     setObjectName(QStringLiteral("networkDialog"));
-    setWindowTitle(mode == Mode::Add ? tr("Connect vault")
+    setWindowTitle(mode == Mode::Add ? tr("Connect to server")
         : mode == Mode::Edit ? tr("Edit connected vault")
         : QStringLiteral("Sign in"));
     setModal(true);
@@ -1785,7 +1797,10 @@ NetworkLocationDialog::NetworkLocationDialog(const Mode mode, const NetworkLocat
     password_->setEchoMode(QLineEdit::Password);
     password_->setPlaceholderText(QStringLiteral("Password"));
     password_->setAccessibleName(QStringLiteral("Password"));
-    form->addRow(QStringLiteral("Password"), password_);
+    form->addRow(tr("Account password"), password_);
+    auto* hint = new QLabel(tr("Choose a vault after signing in. Each managed vault asks for its own password."), this);
+    hint->setWordWrap(true);
+    form->addRow(hint);
 
     outer->addLayout(form);
 
@@ -2153,6 +2168,12 @@ void NetworkBrowser::setLocation(const NetworkLocation& location, const QString&
         watcher->deleteLater();
         if (generation != listGeneration_) return;
         listing_ = false;
+        if (result.vaultManager && result.error.isEmpty()) {
+            canManage_ = result.canManage;
+            emit connected();
+            if (generation == listGeneration_) emit vaultsAvailable(result.vaultNames);
+            return;
+        }
         canManage_ = result.canManage;
         thumbnails_ = result.thumbnails;
         used_ = result.used;

@@ -82,6 +82,30 @@ does not delete files. Writes outside the server are not constrained by this
 option. Uploads over the limit get HTTP 507. WebDAV clients can request
 `quota-used-bytes` and `quota-available-bytes` on any folder.
 
+### Vault manager
+
+Sign in at https://YOUR_SERVER/.mvp-private/manage with the configured
+administrator account. Select **Protect existing share** to give the existing
+files their first vault name and password. This activates managed access
+without moving or rewriting the existing files. Until that first step the
+original share remains accessible with the server credentials. Update desktop
+clients before activation. A managed server requires --admin-user on restart.
+
+Use **Create vault** for each additional vault. All authenticated accounts
+can see the list of active names. The desktop asks for a vault password every
+time you open one. Remembering the account saves only the account credential.
+An unlock issues an in-memory session scoped to that user and vault for up to
+12 hours. Reopening the connection prompts again. Password changes and removal
+revoke existing sessions. Use **Open files** to unlock the web file browser
+and Trash for 15 minutes. Removed vaults can be restored and still count
+against the shared quota.
+
+The server checks vault passwords using scrypt. The server stores regular
+files and can read their contents. This differs from a local encrypted
+vault. Use HTTPS and protect the server filesystem, including its private
+metadata and backups. Back up the entire share including .mvp-private.
+Once initialized, keep the vault catalog with the data.
+
 ### Server settings and Trash
 
 Add `--admin-user admin` to enable management for a named WebDAV user.

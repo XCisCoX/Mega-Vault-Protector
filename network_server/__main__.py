@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import base64
 import getpass
+import json
 import hashlib
 import hmac
 import mimetypes
@@ -178,7 +179,37 @@ class WebDavHandler(BaseHTTPRequestHandler):
     # -- helpers ---------------------------------------------------------
     @property
     def config(self):
-        return self.server.config  # type: ignore[attr-defined]
+        return getattr(self, "_scope", self.server.config)
+
+    def handle_one_request(self):
+        self.vault_key = self.catalogue = self.unlock_token = None
+        self._scope = self.server.config
+        super().handle_one_request()
+
+    @staticmethod
+    def hash_vault(password):
+        if not 8 <= len(password) <= 512:
+            raise ValueError("Use 8 to 512 characters for the vault password.")
+        return hash_password(password)
+
+    check_vault = staticmethod(verify_password)
+
+    def select_vault(self, user, password):
+        cfg = self.server.config
+        if not cfg.get("admin"):
+            return False
+        with self.server.quota_lock:
+            records = management.catalog(cfg)
+            if not records:
+                return False
+            if password.startswith("mvp-session."):
+                session = self.server.sessions.get(password)
+                if session and session[0] == user and session[2] > time.monotonic():
+                    self.user = user
+                    self.vault_key = session[1]
+                    self._scope = management.scope(cfg, self.vault_key)
+                    return True
+        return False
 
     def send_plain(self, status: int, message: str, extra_headers: dict[str, str] | None = None) -> None:
         # A rejected request can still have an unread body on the socket.
@@ -221,6 +252,18 @@ class WebDavHandler(BaseHTTPRequestHandler):
                             {"WWW-Authenticate": 'Basic realm="Mega Vault Network"'})
             return False
         user, password = decoded.split(":", 1)
+        if self.select_vault(user, password):
+            return True
+        unlock = None
+        if password.startswith("mvp-unlock.") and self.command == "PROPFIND":
+            try:
+                unlock = json.loads(base64.b64decode(password[11:], validate=True))
+                if not isinstance(unlock, list) or len(unlock) != 3 or not all(isinstance(v, str) for v in unlock):
+                    raise ValueError()
+                password, key, secret = unlock
+            except (ValueError, TypeError):
+                self.send_plain(400, "Invalid unlock request.")
+                return False
         stored = self.config["users"].get(user)
         # Always run one scrypt verification to avoid a user-enumeration timing gap.
         reference = stored if stored is not None else self.config["dummy_hash"]
@@ -230,6 +273,38 @@ class WebDavHandler(BaseHTTPRequestHandler):
                             {"WWW-Authenticate": 'Basic realm="Mega Vault Network"'})
             return False
         self.user = user
+        if not self.config.get("admin"):
+            return True
+        if urlsplit(self.path).path == management.PANEL and self.command in ("GET", "POST"):
+            return True
+        with self.server.quota_lock:
+            records = management.catalog(self.config)
+        if not records:
+            if unlock is not None:
+                self.send_plain(409, "Vault management is not configured.")
+                return False
+            return True
+        if unlock is None:
+            if self.command == "PROPFIND":
+                self.catalogue = {k: v["name"] for k, v in records.items() if not v.get("removed")}
+                return True
+            self.send_plain(403, "Unlock a vault first.")
+            return False
+        record = records.get(key)
+        if not record or record.get("removed") or not verify_password(secret, record["hash"]):
+            self.send_plain(403, "Incorrect vault password.")
+            return False
+        with self.server.quota_lock:
+            if management.catalog(self.config).get(key) != record:
+                self.send_plain(409, "Vault changed. Open it again.")
+                return False
+            self.vault_key = key
+            self._scope = management.scope(self.config, key)
+            self.unlock_token = "mvp-session." + secrets.token_urlsafe(32)
+            sessions = self.server.sessions
+            if len(sessions) >= 2048:
+                sessions.pop(next(iter(sessions)))
+            sessions[self.unlock_token] = (user, key, time.monotonic() + 43200)
         return True
 
     def target(self) -> tuple[Path, str] | None:
@@ -243,6 +318,11 @@ class WebDavHandler(BaseHTTPRequestHandler):
         def fail(error):
             raise error
 
+        if directory is None and self.server.config.get("admin"):
+            cfg = self.server.config
+            return self.used_bytes(cfg["root"]) + sum(
+                self.used_bytes(management.scope(cfg, key)["root"])
+                for key in management.catalog(cfg) if key != "library")
         total = 0
         for parent, dirs, names in os.walk(directory or self.config["root"], onerror=fail):
             dirs[:] = [d for d in dirs if not management.hidden(d)]
@@ -275,6 +355,8 @@ class WebDavHandler(BaseHTTPRequestHandler):
             pass
         if self.config.get("admin") and self.user == self.config["admin"]:
             props.append('<M:manage xmlns:M="urn:mega-vault">trash-v1</M:manage>')
+        if self.unlock_token and path == self.config["root"]:
+            props.append(f'<M:session xmlns:M="urn:mega-vault">{self.unlock_token}</M:session>')
         if FFMPEG_PATH:
             props.append('<M:thumbs xmlns:M="urn:mega-vault">ffmpeg</M:thumbs>')
         if quota is not None:
@@ -314,6 +396,22 @@ class WebDavHandler(BaseHTTPRequestHandler):
 
     def do_PROPFIND(self) -> None:
         if not self.authorized():
+            return
+        if self.catalogue is not None:
+            self.close_connection = True
+            admin = '<M:manage>trash-v1</M:manage>' if self.user == self.config["admin"] else ""
+            data = escape(json.dumps(self.catalogue))
+            body = ('<D:multistatus xmlns:D="DAV:" xmlns:M="urn:mega-vault"><D:response>'
+                    '<D:href>/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype>'
+                    f'{admin}<M:vaults>{data}</M:vaults></D:prop><D:status>HTTP/1.1 200 OK</D:status>'
+                    '</D:propstat></D:response></D:multistatus>').encode()
+            self.send_response(207)
+            self.send_header("Content-Type", "application/xml; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
             return
         target = self.target()
         if target is None:
@@ -386,8 +484,8 @@ class WebDavHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/xml; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("DAV", "1")
-        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -508,6 +606,12 @@ class WebDavHandler(BaseHTTPRequestHandler):
                 return
 
     def do_GET(self) -> None:
+        if self.config.get("admin") and urlsplit(self.path).path == "/":
+            self.send_response(303)
+            self.send_header("Location", management.PANEL)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if self.config.get("admin") and urlsplit(self.path).path == management.PANEL:
             management.dispatch(self)
             return
@@ -760,6 +864,8 @@ class NetworkDavServer(ThreadingHTTPServer):
     def __init__(self, *args, **kwargs):
         self.quota_lock = threading.Lock()
         self.reserved_bytes = 0
+        self.sessions = {}
+        self.web_sessions = {}
         self.active_uploads = 0
         super().__init__(*args, **kwargs)
 
@@ -809,6 +915,8 @@ def serve(args: argparse.Namespace) -> int:
         if not args.cert and not is_loopback(args.bind):
             raise SystemExit("Server administration requires HTTPS outside loopback")
         management.enable(server.config, args.admin_user)
+    elif (root / management.PRIVATE / "vaults.json").exists():
+        raise SystemExit("Managed vaults require --admin-user")
     scheme = "http"
     if args.cert and args.key:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

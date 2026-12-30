@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QDateTime>
+#include <QMap>
 #include <QDialog>
 #include <QFuture>
 #include <QImage>
@@ -82,6 +83,9 @@ struct CloudDocument {
 };
 
 struct RemoteListing {
+    QMap<QString, QString> vaultNames;
+    bool vaultManager{false};
+    QString vaultSession;
     QString path;
     QVector<RemoteEntry> entries;
     bool canManage{false};
@@ -303,6 +307,7 @@ signals:
     void statusChanged(const QString& text, bool error);
     void signInRequested();
     void connected();
+    void vaultsAvailable(const QMap<QString, QString>& vaults);
 
 private:
     void finishTransfer(const RemoteTransfer& transfer);
