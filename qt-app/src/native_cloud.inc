@@ -13,6 +13,7 @@ struct NativeCloud {
     QHash<QString, qint64> ids;
     QMap<QString, RemoteEntry> files;
     QSet<QString> published;
+    QHash<QByteArray,std::shared_ptr<std::mutex>> packageLocks;
     QByteArray revision;
     QByteArray password;
     QString failure;
@@ -111,7 +112,8 @@ struct NativeCloud {
         return rebuild();
     }
 
-    bool publish() {
+    bool publish(const TransferControl* control=nullptr, const std::function<void(qint64)>& onSent={},
+                 qint64 plainBytes=0) {
         auto records = vault->list_videos();
         if (!records) return fail(QObject::tr("Vault locked."));
         vault->lock();
@@ -122,15 +124,24 @@ struct NativeCloud {
             const auto localPath = local("vault-data/" + path);
             QFile source(localPath);
             if (!source.open(QIODevice::ReadOnly) || !source.size()) return fail(QObject::tr("Missing encrypted package."));
-            QCryptographicHash sha(QCryptographicHash::Sha256);
-            if (!sha.addData(&source) || sha.result().toHex()+".vvp" != object.toLatin1())
-                return fail(QObject::tr("Encrypted package verification failed."));
+            const auto length=source.size();
             source.close();
-            const auto upload = createRemote(remote,transport,object,localPath);
+            QByteArray receipt;
+            const auto upload = createRemote(remote,transport,object,localPath,nullptr,false,{},nullptr,
+                control,[&](qint64 sent) {
+                    if (onSent) onSent(qint64(plainBytes * (0.1 + 0.89 * double(sent) / length)));
+                },&receipt);
             if (!upload.ok) return fail(upload.error);
+            if (!receipt.isEmpty()) {
+                if (receipt + ".vvp" != object.toLatin1())
+                    return fail(QObject::tr("Server checksum mismatch. The previous catalog is still active."));
+                published.insert(object);
+                continue;
+            }
+            // Older servers provide no digest. Verify their copy by reading it back.
             QTemporaryFile verified(local("check-XXXXXX"));
             if (!verified.open()) return fail(verified.errorString());
-            const auto fetched=downloadRemoteFileEx(remote,transport,object,{},&verified,nullptr,nullptr,{},{},nullptr);
+            const auto fetched=downloadRemoteFileEx(remote,transport,object,{},&verified,nullptr,control,{},{},nullptr);
             QCryptographicHash digest(QCryptographicHash::Sha256);
             if (!fetched.ok || !verified.seek(0) || !digest.addData(&verified)
                     || digest.result().toHex()+".vvp"!=object.toLatin1())
@@ -152,9 +163,17 @@ struct NativeCloud {
         }
         if (!index.flush() || !index.seek(0)) return fail(index.errorString());
         QByteArray next;
-        const auto reply = createRemote(remote,transport,"index.mvp",{},&index,false,revision,&next);
+        QByteArray receipt;
+        const auto reply = createRemote(remote,transport,"index.mvp",{},&index,false,revision,&next,control,{},&receipt);
         if (!reply.ok) return fail(reply.error);
         if (next.isEmpty()) return fail(QObject::tr("The server did not confirm the catalog version. Lock and reopen."));
+        if (!receipt.isEmpty()) {
+            QCryptographicHash sha(QCryptographicHash::Sha256);
+            if (!index.seek(0) || !sha.addData(&index) || sha.result().toHex()!=receipt)
+                return fail(QObject::tr("Catalog verification failed. Keep your original and reopen the vault."));
+            revision=next;
+            return open();
+        }
         QTemporaryFile check(local("confirm-XXXXXX"));
         if (!check.open()) return fail(check.errorString());
         const auto readback=downloadRemoteFileEx(remote,transport,"index.mvp",{},&check,nullptr,nullptr,{},next,nullptr);
@@ -195,14 +214,7 @@ struct NativeCloud {
             const auto hash = version(file).mid(1,64);
             if (object.toLatin1()!=hash+".vvp" || rel!=object.left(2)+"/"+object.mid(2,2)+"/"+object)
                 return fail(QObject::tr("Invalid encrypted object reference."));
-            const auto dest = local("vault-data/" + rel);
-            if (!QDir().mkpath(QFileInfo(dest).absolutePath())) return fail(QObject::tr("Cannot create the encrypted cache."));
-            const auto get = downloadRemoteFile(remote,object,transport,dest);
-            if (!get.ok) return fail(get.error);
-            QFile data(dest);
-            QCryptographicHash check(QCryptographicHash::Sha256);
-            if (!data.open(QIODevice::ReadOnly) || !check.addData(&data) || check.result().toHex()!=hash)
-                return fail(QObject::tr("Encrypted object is corrupt or incomplete."));
+            // The catalog already references these objects. Keep uncached files off the upload queue.
             published.insert(object);
         }
         return true;
@@ -224,10 +236,34 @@ struct NativeCloud {
         return result;
     }
 
-    RangeRead range(const QString& path,qint64 start,qint64 count,const QByteArray& expected) {
+    QString cachePackage(const QByteArray& tag, const TransferControl* control,
+                         const std::function<void(qint64,qint64)>& progress) {
+        const auto hash=tag.mid(1,64);
+        if (hash.size()!=64 || QByteArray::fromHex(hash).toHex()!=hash)
+            return QObject::tr("Invalid encrypted package identifier.");
+        const auto object=QString::fromLatin1(hash)+".vvp";
+        const auto dest=local("vault-data/"+object.left(2)+"/"+object.mid(2,2)+"/"+object);
+        if (QFileInfo::exists(dest)) return {};
+        if (!QDir().mkpath(QFileInfo(dest).absolutePath())) return QObject::tr("Cannot create encrypted cache.");
+        QTemporaryFile staged(dest+".XXXXXX");
+        if (!staged.open()) return staged.errorString();
+        const auto get=downloadRemoteFileEx(remote,transport,object,{},&staged,nullptr,control,progress,{},nullptr);
+        if (!get.ok) return get.error;
+        QCryptographicHash digest(QCryptographicHash::Sha256);
+        if (!staged.seek(0) || !digest.addData(&staged) || digest.result().toHex()!=hash)
+            return QObject::tr("Encrypted package is corrupt or incomplete.");
+        staged.close();
+        if (!staged.rename(dest)) return staged.errorString();
+        staged.setAutoRemove(false);
+        return {};
+    }
+
+    RangeRead range(const QString& path,qint64 start,qint64 count,const QByteArray& expected,
+                    const TransferControl* control=nullptr,
+                    const std::function<void(qint64,qint64)>& progress={}) {
         RangeRead result;
-        std::lock_guard lock(guard);
-        auto file=files.value(path);
+        std::unique_lock lock(guard);
+        const auto file=files.value(path);
         if (!failure.isEmpty() || !files.contains(path) || file.directory || start<0 || count<0
                 || (!expected.isEmpty() && file.version!=expected)) {
             result.error=QObject::tr("File changed or vault locked. Reopen the vault.");
@@ -239,6 +275,22 @@ struct NativeCloud {
         result.status=206;
         auto length=std::min<qint64>(count,std::max<qint64>(0,file.size-start));
         if (length>0) {
+            // Never hold the vault lock during a network read. Only two reads of
+            // the same package need to wait for one another.
+            auto& slot=packageLocks[file.version];
+            if (!slot) slot=std::make_shared<std::mutex>();
+            auto packageLock=slot;
+            lock.unlock();
+            {
+                std::lock_guard fetching(*packageLock);
+                result.error=cachePackage(file.version,control,progress);
+            }
+            if (!result.error.isEmpty()) return result;
+            lock.lock();
+            if (!failure.isEmpty() || files.value(path).version!=file.version) {
+                result.error=QObject::tr("File changed or vault locked. Reopen the vault.");
+                return result;
+            }
             auto data=vault->read_video_range(ids.value(path),start,length);
             if (!data) { result.error=QObject::tr("Cannot authenticate encrypted file."); return result; }
             result.body=QByteArray(reinterpret_cast<const char*>(data.value().data()),int(data.value().size()));
@@ -257,6 +309,7 @@ struct NativeCloud {
         const auto id=ids.value(path);
         if (!validTransferName(name) || !ids.contains(folder) || ids.value(folder)>0)
             return {false,false,QObject::tr("Invalid encrypted destination.")};
+        qint64 plainBytes=0;
         if (trash) {
             if (!id) return {false,false,QObject::tr("This item no longer exists.")};
             auto done=id<0?vault->remove_folder(-id):vault->remove_video(id);
@@ -272,6 +325,7 @@ struct NativeCloud {
                 if (!localFile.open(QIODevice::ReadOnly)) return {false,false,localFile.errorString()};
                 input=&localFile;
             }
+            plainBytes=input->size();
             if (id) {
                 if (input->size()>128LL*1024*1024) return {false,false,QObject::tr("Document is too large to edit.")};
                 auto data=input->readAll();
@@ -286,12 +340,13 @@ struct NativeCloud {
                     const auto chunk=input->read(256*1024);
                     if (chunk.isEmpty() || !stream.value().append({reinterpret_cast<const unsigned char*>(chunk.constData()),size_t(chunk.size())}))
                         return {false,false,QObject::tr("Encrypted import interrupted.")};
-                    if (onSent) onSent(input->pos());
+                    if (onSent) onSent(input->pos()/10);
                 }
                 if (!stream.value().commit()) return {false,false,QObject::tr("Could not finish encrypting the file.")};
             }
         }
-        if (!publish()) return {false,false,failure};
+        if (!publish(control,onSent,plainBytes)) return {false,false,failure};
+        if (onSent) onSent(plainBytes);
         if (revisionOut) *revisionOut=files.value(path).version;
         return {true};
     }
@@ -328,15 +383,23 @@ RemoteTransfer nativeDownload(const QString& token,const QString& path,const QSt
     if (!sink && !file.open(QIODevice::WriteOnly)) return {false,false,file.errorString()};
     qint64 pos=0;
     QByteArray validator=expected;
+    bool fetching=false;
+    const auto fileSize=state->range(path,0,0,expected).total;
     for (;;) {
         if (control && !control->waitIfPaused()) return {false,false,QObject::tr("Canceled.")};
-        const auto chunk=state->range(path,pos,1024*1024,validator);
+        const auto chunk=state->range(path,pos,1024*1024,validator,control,
+            [&](qint64 done,qint64 total) {
+                if (report && total>0) {
+                    fetching=true;
+                    report(qint64(double(done)/total * 0.90 * fileSize),fileSize);
+                }
+            });
         if (!chunk.ok) return {false,false,chunk.error};
         validator=chunk.validator;
         if (chunk.body.size() && (sink?sink:static_cast<QIODevice*>(&file))->write(chunk.body)!=chunk.body.size())
             return {false,false,QObject::tr("Could not write decrypted bytes.")};
         pos+=chunk.body.size();
-        if (report) report(pos,chunk.total);
+        if (report) report(fetching ? chunk.total-(chunk.total-pos)/10 : pos,chunk.total);
         if (pos>=chunk.total) break;
         if (chunk.body.isEmpty()) return {false,false,QObject::tr("Incomplete encrypted file.")};
     }

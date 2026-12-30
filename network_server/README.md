@@ -102,8 +102,11 @@ desktop client. The web manager supports rename, archive and restore.
 Archived vaults still count toward quota.
 
 In Network, select a vault under the server and unlock it locally. Each
-unlocked vault uses a temporary encrypted mirror on the PC. Allow space
-and time to download the encrypted objects at unlock. Switching vaults
+unlock fetches the encrypted catalog. The PC caches encrypted packages when
+read, including small image previews. Allow room for opened files until lock.
+The server hashes incoming ciphertext during upload. The client checks the
+SHA-256 receipt against the package identifier before committing the catalog.
+Older servers use full read-back verification. Switching vaults
 preserves the session. Locking the library clears sessions. Older versions
 of encrypted packages can continue to occupy storage after edits or deletes.
 

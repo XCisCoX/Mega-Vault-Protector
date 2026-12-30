@@ -754,14 +754,23 @@ class WebDavHandler(BaseHTTPRequestHandler):
                     staged = Path(tmp.name)
                     try:
                         self.connection.settimeout(60)
+                        digest = hashlib.sha256() if self.sealed else None
                         while remaining:
                             block = self.rfile.read(min(CHUNK, remaining))
                             if not block:
                                 self.send_plain(400, "Incomplete upload.")
                                 return
                             tmp.write(block)
+                            if digest is not None:
+                                digest.update(block)
                             remaining -= len(block)
                         tmp.close()
+                        if digest is not None:
+                            checksum = digest.hexdigest()
+                            if path.suffix == ".vvp" and path.stem != checksum:
+                                self.send_plain(422, "Encrypted package checksum mismatch.")
+                                return
+                            response["Vault-SHA256"] = checksum
                         with self.server.quota_lock:
                             if expected is not None:
                                 if not path.is_file() or file_version(path.stat()) != expected:

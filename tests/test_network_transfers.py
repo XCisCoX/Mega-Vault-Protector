@@ -108,19 +108,27 @@ class TransferTests(unittest.TestCase):
         record = management.catalog(self.server.config)["library"]
         self.assertEqual(record, {"name":"Sealed", "sealed":True})
         password = "mvp-objects." + base64.b64encode(json.dumps(["demo", "library"]).encode()).decode()
-        def request(method, path, body=b""):
+        def request(method, path, body=b"", receipt=None):
             conn = http.client.HTTPConnection(*self.server.server_address, timeout=5)
             try:
                 auth = base64.b64encode(("test:" + password).encode()).decode()
                 conn.request(method, path, body, {"Authorization":"Basic " + auth})
                 reply = conn.getresponse()
+                if receipt is not None:
+                    self.assertEqual(reply.getheader("Vault-SHA256"), receipt)
                 return reply.status, reply.read()
             finally:
                 conn.close()
         self.assertIn(b"native-v1", request("PROPFIND", "/")[1])
         self.assertEqual(request("PUT","/private.txt",b"never")[0],403)
         self.assertEqual(request("MKCOL","/folder")[0],403)
-        self.assertEqual(request("PUT","/index.mvp", b"fixture")[0],201)
+        import hashlib
+        digest = hashlib.sha256(b"fixture").hexdigest()
+        path = "/" + digest + ".vvp"
+        self.assertEqual(request("PUT",path,b"corrupt")[0],422)
+        self.assertEqual(request("GET",path)[0],404)
+        self.assertEqual(request("PUT",path,b"fixture",digest)[0],201)
+        self.assertEqual(request("PUT","/index.mvp", b"fixture",digest)[0],201)
         self.assertEqual(request("GET","/index.mvp"),(200,b"fixture"))
         self.assertEqual(self.request("GET","/index.mvp")[0],403)
         self.assertEqual(request("GET","/../.mvp-private/settings.json")[0],403)

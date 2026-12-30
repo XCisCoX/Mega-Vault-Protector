@@ -496,37 +496,32 @@ DWORD readWinHttpResponse(HINTERNET request, QByteArray* body, QIODevice* file, 
                           QString* error, const TransferControl* control = nullptr,
                           const std::function<void(qint64)>& onBytes = {}) {
     qint64 total = 0;
+    QByteArray chunk(256 * 1024, Qt::Uninitialized);
     for (;;) {
         if (control != nullptr && !control->waitIfPaused()) {
             if (error) *error = QStringLiteral("Canceled.");
             return ERROR_CANCELLED;
         }
-        DWORD available = 0;
-        if (!WinHttpQueryDataAvailable(request, &available)) {
-            if (error) *error = winHttpErrorText(GetLastError());
-            return GetLastError();
-        }
-        if (available == 0) return 0;
-        QByteArray chunk(static_cast<int>(available), '\0');
         DWORD read = 0;
-        if (!WinHttpReadData(request, chunk.data(), available, &read)) {
-            if (error) *error = winHttpErrorText(GetLastError());
-            return GetLastError();
+        if (!WinHttpReadData(request, chunk.data(), DWORD(chunk.size()), &read)) {
+            const auto code = GetLastError();
+            if (error) *error = winHttpErrorText(code);
+            return code;
         }
-        chunk.resize(static_cast<int>(read));
+        if (read == 0) return 0;
         if (file != nullptr) {
-            if (file->write(chunk) != chunk.size()) {
+            if (file->write(chunk.constData(), read) != read) {
                 if (error) *error = QStringLiteral("Could not write the downloaded file.");
                 return ERROR_WRITE_FAULT;
             }
         } else if (body != nullptr) {
-            if (body->size() + chunk.size() > limit) {
+            if (qint64(body->size()) + read > limit) {
                 if (error) *error = QStringLiteral("The server listing is too large.");
                 return ERROR_BUFFER_OVERFLOW;
             }
-            body->append(chunk);
+            body->append(chunk.constData(), int(read));
         }
-        total += chunk.size();
+        total += read;
         if (onBytes) onBytes(total);
     }
 }
@@ -1681,6 +1676,13 @@ RemoteProbe probeRemoteEntry(const NetworkLocation& location, const QString& pas
     const bool isAudio = audioSuffix(suffix);
     const bool isPdf = suffix == QStringLiteral("pdf");
 
+    // A media probe reads just a prefix on DAV, but native packages must be
+    // authenticated as a whole. Avoid silently fetching movies during browsing.
+    if (localToken(password) && (!isImage || entry.size > 2LL*1024*1024)) {
+        probe.rangeSupported=true;
+        return probe;
+    }
+
     if (isImage) {
         const qint64 cap = 64LL * 1024 * 1024;
         const qint64 want = entry.size > 0 ? std::min(entry.size, cap) : cap;
@@ -2545,7 +2547,8 @@ RemoteTransfer createRemote(const NetworkLocation& location, const QString& pass
                             const QString& path, const QString& source, QIODevice* stream = nullptr,
                             bool trash = false, const QByteArray& expected = {}, QByteArray* revision = nullptr,
                             const TransferControl* control = nullptr,
-                            const std::function<void(qint64)>& onSent = {}) {
+                            const std::function<void(qint64)>& onSent = {}, QByteArray* receipt = nullptr) {
+    if (receipt) receipt->clear();
     if (control != nullptr && !control->waitIfPaused()) return {false, false, QObject::tr("Canceled.")};
     if (localToken(password))
         return nativePut(password,path,source,stream,trash,expected,revision,control,onSent);
@@ -2654,10 +2657,18 @@ RemoteTransfer createRemote(const NetworkLocation& location, const QString& pass
     loop.exec();
     if (canceled) return {false, false, QObject::tr("Canceled.")};
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    if (receipt) *receipt = reply->rawHeader("Vault-SHA256");
     if (revision) *revision = reply->rawHeader("ETag");
     if (!status) return {false, false, reply->errorString()};
 #endif
 #ifdef Q_OS_WIN
+    if (receipt) {
+        wchar_t digest[65]{};
+        DWORD length = sizeof(digest);
+        if (WinHttpQueryHeaders(request.value, WINHTTP_QUERY_CUSTOM, L"Vault-SHA256",
+                                digest, &length, WINHTTP_NO_HEADER_INDEX))
+            *receipt = QString::fromWCharArray(digest, int(length / sizeof(wchar_t))).toLatin1();
+    }
     if (revision) *revision = responseVersion(request.value);
 #endif
     if (status == 412 && !expected.isEmpty())
