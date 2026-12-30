@@ -7715,8 +7715,17 @@ void MainWindow::renderNetworkGallery() {
         if (galleryListing_) message = tr("Loading…");
         emptyState_->setText(message);
     }
-    setFooterSummary(galleryListing_ ? tr("Loading…") :
-        tr("%1 items · %2").arg(count).arg(compactSize(bytes)));
+    QString summary = tr("%1 items · %2").arg(count).arg(compactSize(bytes));
+    const auto used = networkBrowser_->usedBytes();
+    const auto freeBytes = networkBrowser_->availableBytes();
+    if (used >= 0 && freeBytes >= 0 && used <= std::numeric_limits<qint64>::max() - freeBytes) {
+        const auto size = [](qint64 n) {
+            return QLocale().formattedDataSize(n, 2, QLocale::DataSizeSIFormat);
+        };
+        summary = tr("%1 items · %2 of %3 used · %4 free")
+            .arg(count).arg(size(used), size(used + freeBytes), size(freeBytes));
+    }
+    setFooterSummary(galleryListing_ ? tr("Loading…") : summary);
     iconList_->doItemsLayout();
     detailsTree_->doItemsLayout();
     layoutLibraryChrome();

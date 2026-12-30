@@ -28,6 +28,20 @@ as ordinary files on the server. Use TLS and keep sensitive files in an encrypte
 vault when server-side access is a concern. Interrupted batches can leave
 completed files and folders in place.
 
+### Limit storage
+
+Add `--quota-gb 5` to the server command for a 5 GB limit shared across all
+accounts and folders under the configured root. Use a positive whole number
+of decimal GB (1 GB = 1,000,000,000 bytes). Omit the option for no application
+limit. With systemd, change the value in the service's ExecStart line, reload
+systemd and restart the service. Only the server administrator sets this limit.
+
+The Library footer shows used, total and free storage after a directory refresh.
+Usage counts regular file contents, including existing files. Reducing the limit
+does not delete files. Writes outside the server are not constrained by this
+option. Uploads over the limit get HTTP 507. WebDAV clients can request
+`quota-used-bytes` and `quota-available-bytes` on any folder.
+
 ## Quick start on Ubuntu
 
 ```bash

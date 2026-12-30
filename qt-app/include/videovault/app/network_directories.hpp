@@ -53,6 +53,8 @@ struct RemoteEntry {
 struct RemoteListing {
     QString path;
     QVector<RemoteEntry> entries;
+    qint64 used{-1};
+    qint64 available{-1};
     QString error;
     bool authRequired{false};
 };
@@ -136,6 +138,8 @@ public:
     enum class TransferKind { Open, Save };
     void startTransfer(TransferKind kind, const RemoteEntry& entry);
     const QVector<RemoteEntry>& entries() const { return entries_; }
+    qint64 usedBytes() const { return used_; }
+    qint64 availableBytes() const { return available_; }
     bool loading() const { return listing_; }
     QString error() const { return error_; }
 
@@ -151,6 +155,8 @@ private:
     QString password_;
     QVector<RemoteEntry> entries_;
     QString error_;
+    qint64 used_{-1};
+    qint64 available_{-1};
     bool listing_{false};
     bool transferring_{false};
     int listGeneration_{0};

@@ -25,6 +25,7 @@ import ssl
 import sys
 import time
 import tempfile
+import threading
 from email.utils import formatdate
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -210,7 +211,21 @@ class WebDavHandler(BaseHTTPRequestHandler):
             return None
         return result
 
-    def prop_entry(self, path: Path, href: str, display_name: str) -> str:
+    def used_bytes(self) -> int:
+        def fail(error):
+            raise error
+
+        total = 0
+        for parent, _, names in os.walk(self.config["root"], onerror=fail):
+            for name in names:
+                if name.startswith(".mvp-part-"):
+                    continue
+                path = Path(parent) / name
+                if not path.is_symlink():
+                    total += path.stat().st_size
+        return total
+
+    def prop_entry(self, path: Path, href: str, display_name: str, quota=None) -> str:
         is_dir = path.is_dir()
         try:
             stat = path.stat()
@@ -225,6 +240,12 @@ class WebDavHandler(BaseHTTPRequestHandler):
             f"<D:resourcetype>{resource_type}</D:resourcetype>",
             f"<D:getlastmodified>{escape(modified)}</D:getlastmodified>",
         ]
+        if quota is not None:
+            used, limit = quota
+            props.extend([
+                f"<D:quota-used-bytes>{used}</D:quota-used-bytes>",
+                f"<D:quota-available-bytes>{max(0, limit - used)}</D:quota-available-bytes>",
+            ])
         if not is_dir:
             props.append(f"<D:getcontentlength>{length}</D:getcontentlength>")
             content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
@@ -281,7 +302,14 @@ class WebDavHandler(BaseHTTPRequestHandler):
         dir_href = href if path.is_dir() else href
         if path.is_dir() and not dir_href.endswith("/"):
             dir_href += "/"
-        entries.append(self.prop_entry(path, dir_href, display))
+        quota = None
+        if self.config.get("quota_bytes"):
+            try:
+                quota = self.used_bytes(), self.config["quota_bytes"]
+            except OSError:
+                self.send_plain(500, "Could not read storage usage.")
+                return
+        entries.append(self.prop_entry(path, dir_href, display, quota))
         if path.is_dir() and depth == "1":
             try:
                 children = sorted(
@@ -403,7 +431,16 @@ class WebDavHandler(BaseHTTPRequestHandler):
         if path.exists():
             self.send_plain(412, "Destination already exists.")
             return
+        reserved = 0
         try:
+            limit = self.config.get("quota_bytes")
+            if limit and not directory:
+                with self.server.quota_lock:
+                    if self.used_bytes() + self.server.reserved_bytes + remaining > limit:
+                        self.send_plain(507, "Share storage limit exceeded.")
+                        return
+                    reserved = remaining
+                    self.server.reserved_bytes += reserved
             if directory:
                 path.mkdir()
             else:
@@ -422,7 +459,10 @@ class WebDavHandler(BaseHTTPRequestHandler):
                             tmp.write(block)
                             remaining -= len(block)
                         tmp.close()
-                        os.link(staged, path)
+                        with self.server.quota_lock:
+                            os.link(staged, path)
+                            self.server.reserved_bytes -= reserved
+                            reserved = 0
                     finally:
                         tmp.close()
                         staged.unlink(missing_ok=True)
@@ -438,6 +478,10 @@ class WebDavHandler(BaseHTTPRequestHandler):
         except OSError:
             self.send_plain(507, "Could not store the upload.")
             return
+        finally:
+            if reserved:
+                with self.server.quota_lock:
+                    self.server.reserved_bytes -= reserved
         self.send_plain(201, "Created.", {"Connection": "close"})
 
     def do_PUT(self) -> None:
@@ -468,12 +512,32 @@ class WebDavHandler(BaseHTTPRequestHandler):
 class NetworkDavServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    tls_context: ssl.SSLContext | None = None
+
+    def __init__(self, *args, **kwargs):
+        self.quota_lock = threading.Lock()
+        self.reserved_bytes = 0
+        super().__init__(*args, **kwargs)
+
+    def process_request_thread(self, request, client_address):
+        # A slow TLS handshake must never block the listener's accept loop.
+        request.settimeout(15)
+        if self.tls_context is not None:
+            try:
+                request = self.tls_context.wrap_socket(request, server_side=True)
+            except OSError:
+                request.close()
+                return
+        request.settimeout(60)
+        super().process_request_thread(request, client_address)
 
 
 def serve(args: argparse.Namespace) -> int:
     root = Path(args.root).expanduser().resolve()
     if not root.is_dir():
         raise SystemExit(f"Root folder does not exist: {root}")
+    if args.quota_gb is not None and args.quota_gb <= 0:
+        raise SystemExit("--quota-gb must be a positive whole number")
     if args.writable and args.anonymous:
         raise SystemExit("--writable requires authentication. Remove --anonymous.")
     users = load_users(args.users_file)
@@ -494,6 +558,7 @@ def serve(args: argparse.Namespace) -> int:
         "users": users,
         "anonymous": args.anonymous,
         "writable": args.writable,
+        "quota_bytes": (args.quota_gb or 0) * 1_000_000_000,
         "dummy_hash": dummy_hash,
     }
     scheme = "http"
@@ -501,7 +566,7 @@ def serve(args: argparse.Namespace) -> int:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(certfile=args.cert, keyfile=args.key)
-        server.socket = context.wrap_socket(server.socket, server_side=True)
+        server.tls_context = context
         scheme = "https"
     host_for_url = "127.0.0.1" if args.bind in {"0.0.0.0", "::"} else args.bind
     print(f"{PROTOCOL_NAME} WebDAV server (uploads {'enabled' if args.writable else 'disabled'})", flush=True)
@@ -528,6 +593,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     serve_parser = sub.add_parser("serve", help="Run the WebDAV server")
     serve_parser.add_argument("--root", required=True, help="Folder to expose")
+    serve_parser.add_argument("--quota-gb", type=int, help="Total file storage limit in decimal GB for the entire share")
     serve_parser.add_argument("--writable", action="store_true", help="Allow authenticated users to create files and folders")
     serve_parser.add_argument("--bind", default="0.0.0.0", help="Bind address (default 0.0.0.0)")
     serve_parser.add_argument("--port", type=int, default=8443, help="Port (default 8443)")

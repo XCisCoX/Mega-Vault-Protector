@@ -45,6 +45,19 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(self.request("MKCOL", "/folder/")[0], 412)
         self.assertFalse(list(self.root.rglob(".mvp-part-*")))
 
+    def test_quota_across_folders(self):
+        self.server.config["quota_bytes"] = 5
+        self.assertEqual(self.request("MKCOL", "/sub/")[0], 201)
+        self.assertEqual(self.request("PUT", "/sub/file", b"123")[0], 201)
+        self.assertEqual(self.request("PUT", "/too-big", b"456")[0], 507)
+        self.assertFalse((self.root / "too-big").exists())
+        self.assertEqual(self.request("PUT", "/fits", b"45")[0], 201)
+        for folder in ("/", "/sub/"):
+            status, xml = self.request("PROPFIND", folder)
+            self.assertEqual(status, 207)
+            self.assertIn(b"<D:quota-used-bytes>5<", xml)
+            self.assertIn(b"<D:quota-available-bytes>0<", xml)
+
     def test_access_and_paths(self):
         for method in ("MKCOL", "PUT"):
             self.assertEqual(self.request(method, "/item", auth=False)[0], 401)

@@ -311,6 +311,7 @@ QString httpStatusError(const int status, bool* authRequired) {
 RemoteListing parseDavMultistatus(const QUrl& requestUrl, const QUrl& baseUrl, const QByteArray& body) {
     RemoteListing listing;
     QXmlStreamReader xml(body);
+    qint64 used = -1, available = -1;
     bool inResponse = false;
     bool isDirectory = false;
     QString href;
@@ -322,6 +323,7 @@ RemoteListing parseDavMultistatus(const QUrl& requestUrl, const QUrl& baseUrl, c
         if (xml.isStartElement()) {
             const QString name = xml.name().toString();
             if (name == QStringLiteral("response")) {
+                used = available = -1;
                 inResponse = true;
                 isDirectory = false;
                 href.clear();
@@ -335,6 +337,13 @@ RemoteListing parseDavMultistatus(const QUrl& requestUrl, const QUrl& baseUrl, c
                     href = xml.readElementText();
                 } else if (name == QStringLiteral("displayname")) {
                     displayName = xml.readElementText();
+                } else if (name == "quota-used-bytes" || name == "quota-available-bytes") {
+                    bool ok = false;
+                    const auto value = xml.readElementText().toLongLong(&ok);
+                    if (ok && value >= 0) {
+                        if (name == "quota-used-bytes") used = value;
+                        else available = value;
+                    }
                 } else if (name == QStringLiteral("getcontentlength")) {
                     lengthText = xml.readElementText();
                 } else if (name == QStringLiteral("getlastmodified")) {
@@ -344,6 +353,11 @@ RemoteListing parseDavMultistatus(const QUrl& requestUrl, const QUrl& baseUrl, c
         } else if (xml.isEndElement() && xml.name().toString() == QStringLiteral("response")) {
             if (!inResponse) continue;
             inResponse = false;
+            if (used >= 0 && available >= 0 && requestUrl.resolved(QUrl(href)).adjusted(QUrl::StripTrailingSlash)
+                    == requestUrl.adjusted(QUrl::StripTrailingSlash)) {
+                listing.used = used;
+                listing.available = available;
+            }
             const QString relative = relativePathFromHref(requestUrl, baseUrl, href);
             if (relative.isEmpty()) continue;
             RemoteEntry entry;
@@ -503,7 +517,7 @@ RemoteListing qtDavList(const NetworkLocation& location, const QString& path, co
     static const QByteArray body =
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
         "<d:propfind xmlns:d=\"DAV:\"><d:prop><d:displayname/><d:resourcetype/>"
-        "<d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>";
+        "<d:getcontentlength/><d:getlastmodified/><d:quota-used-bytes/><d:quota-available-bytes/></d:prop></d:propfind>";
     auto* reply = manager.sendCustomRequest(request, QByteArrayLiteral("PROPFIND"), body);
     QEventLoop loop;
     QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
@@ -618,7 +632,7 @@ RemoteListing winDavList(const NetworkLocation& location, const QString& path, c
     static const QByteArray body =
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
         "<d:propfind xmlns:d=\"DAV:\"><d:prop><d:displayname/><d:resourcetype/>"
-        "<d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>";
+        "<d:getcontentlength/><d:getlastmodified/><d:quota-used-bytes/><d:quota-available-bytes/></d:prop></d:propfind>";
     const wchar_t* headerPtr = wideHeaders.empty() ? nullptr : wideHeaders.c_str();
     const DWORD headerLength = wideHeaders.empty() ? 0 : static_cast<DWORD>(-1L);
     if (!WinHttpSendRequest(request.value, headerPtr, headerLength,
@@ -1270,6 +1284,7 @@ NetworkBrowser::NetworkBrowser(QWidget* parent) : QObject(parent) {}
 
 void NetworkBrowser::clear() {
     ++listGeneration_;
+    used_ = available_ = -1;
     location_ = {};
     password_.clear();
     entries_.clear();
@@ -1292,6 +1307,8 @@ void NetworkBrowser::setLocation(const NetworkLocation& location, const QString&
         watcher->deleteLater();
         if (generation != listGeneration_) return;
         listing_ = false;
+        used_ = result.used;
+        available_ = result.available;
         entries_ = result.entries;
         error_ = result.error;
         emit listingChanged();
@@ -1371,6 +1388,7 @@ RemoteTransfer createRemote(const NetworkLocation& location, const QString& pass
     if (!status) return {false, false, reply->errorString()};
 #endif
     if (status == 200 || status == 201 || status == 204) return {true};
+    if (status == 507) return {false, false, QObject::tr("Not enough storage on the server for %1.").arg(path)};
     if (status == 412) return {false, false, QObject::tr("Already exists: %1").arg(path)};
     if (status == 403 || status == 405)
         return {false, false, QObject::tr("Cannot create %1. Check write access or an existing folder. For Mega Vault Server enable --writable.").arg(path)};
@@ -1380,7 +1398,8 @@ RemoteTransfer createRemote(const NetworkLocation& location, const QString& pass
 
 QFuture<NetworkImport> NetworkBrowser::upload(QString parent, QStringList paths, QString newFolder,
         std::shared_ptr<std::atomic_bool> canceled) const {
-    return QtConcurrent::run([location = location_, password = password_, parent, paths, newFolder, canceled] {
+    return QtConcurrent::run([location = location_, password = password_, parent, paths, newFolder, canceled, available = available_] {
+        auto remaining = available;
         NetworkImport result;
         for (const auto& part : parent.split('/', Qt::SkipEmptyParts)) {
             if (!validTransferName(part)) {
@@ -1406,6 +1425,13 @@ QFuture<NetworkImport> NetworkBrowser::upload(QString parent, QStringList paths,
                     result.error = tr("Cannot copy a folder into itself.");
                     return false;
                 }
+            }
+            if (!folder && remaining >= 0) {
+                if (info.size() > remaining) {
+                    result.error = tr("Not enough space in this vault for %1.").arg(name);
+                    return false;
+                }
+                remaining -= info.size();
             }
             const auto transfer = createRemote(location, password, target, folder ? QString() : local);
             if (!transfer.ok) {
