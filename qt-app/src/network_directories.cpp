@@ -2513,7 +2513,7 @@ QFuture<NetworkImport> NetworkBrowser::upload(QString parent, QStringList paths,
     return QtConcurrent::run([location = location_, password = password_, parent, paths, newFolder, canceled, available = available_] {
         auto remaining = available;
         NetworkImport result;
-        for (const auto& part : parent.split('/', Qt::SkipEmptyParts)) {
+        for (const auto& part : parent.split('/', QString::SkipEmptyParts)) {
             if (!validTransferName(part)) {
                 result.error = tr("Invalid destination.");
                 return result;
