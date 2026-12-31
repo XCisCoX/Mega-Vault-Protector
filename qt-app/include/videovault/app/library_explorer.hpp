@@ -968,13 +968,18 @@ public:
     // Drop/middle-click target: open a folder in a fresh tab without touching
     // the current tab's back/forward history.
     void openInNewTab(Id id) {
-        if (w.pluginFolder_ || !exists(id)) return;
+        if (!exists(id)) return;
+        openPlaceInNewTab({id, {}, {}, {}});
+    }
+
+    void openPlaceInNewTab(const Place& place) {
+        if (w.pluginFolder_) return;
         saveTab();
         Tab next;
-        next.folder = id;
+        static_cast<Place&>(next) = place;
         next.view = locations[active].view;
         locations.append(next);
-        tabs->addTab(folderIcon, name(id));
+        tabs->addTab(folderIcon, placeName(place));
         tabs->setCurrentIndex(tabs->count() - 1);
     }
     void refreshColumns() {

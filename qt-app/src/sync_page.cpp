@@ -10,7 +10,7 @@
 #include "videovault/core/vault.hpp"
 
 #include <QDir>
-#include <QFileDialog>
+#include "videovault/app/window_file_picker.hpp"
 #include <QFontMetrics>
 #include <QFrame>
 #include <QCheckBox>
@@ -683,7 +683,7 @@ void SyncPage::chooseFolder() {
     const QString start = engine_->localFolder().isEmpty()
         ? pathText(vault_ != nullptr ? vault_->root_path() : std::filesystem::path())
         : engine_->localFolder();
-    const QString chosen = QFileDialog::getExistingDirectory(
+    const QString chosen = WindowFilePicker::getExistingDirectory(
         this, QStringLiteral("Choose the folder this vault syncs into"), start);
     if (chosen.isEmpty()) {
         return;

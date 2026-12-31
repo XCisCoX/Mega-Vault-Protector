@@ -15,7 +15,7 @@
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
-#include <QFileDialog>
+#include "videovault/app/window_file_picker.hpp"
 #include <QFutureWatcher>
 #include <QHostAddress>
 #include <QHostInfo>
@@ -728,7 +728,7 @@ QWidget *PluginHost::manager(const std::shared_ptr<core::Vault> &vault, QWidget 
     installButton->setObjectName("installPlugin");
     layout->addWidget(installButton, 0, Qt::AlignLeft);
     connect(installButton, &QPushButton::clicked, page, [this, page, status, rebuild] {
-        const auto path = QFileDialog::getOpenFileName(page, "Install extension", {},
+        const auto path = WindowFilePicker::getOpenFileName(page, "Install extension", {},
                                                        "Extension manifest (*.json)");
         if (path.isEmpty())
             return;

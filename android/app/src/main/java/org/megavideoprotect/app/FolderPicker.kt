@@ -28,7 +28,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import java.io.File
 
 /**
@@ -93,7 +92,7 @@ fun FolderPickerDialog(
     var dir by remember { mutableStateOf(FolderPicker.roots().firstOrNull()) }
     var granted by remember { mutableStateOf(FolderPicker.hasAccess()) }
 
-    Dialog(onDismissRequest = onDismiss) {
+    WindowOverlay(onDismissRequest = onDismiss) {
         BlurredDialogWindow()
         MvpCard(Modifier.fillMaxWidth()) {
             MvpTitle("Choose vault folder")

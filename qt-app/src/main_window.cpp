@@ -66,7 +66,7 @@
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QEvent>
-#include <QFileDialog>
+#include "videovault/app/window_file_picker.hpp"
 #include <QFile>
 #include <QFileInfo>
 #include <QRegularExpression>
@@ -195,6 +195,7 @@ struct MainWindow::CloudState {
         bool firstVault{false};
     };
     QMap<QString, Server> servers;
+    bool showingVaults{false};
     QString vaultKey;
     QString copiedVaultKey;
     QString copiedVaultName;
@@ -2437,39 +2438,36 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
     if (handleExplorerDrag(watched, event)) {
         return true;
     }
-    if (event->type() == QEvent::MouseButtonRelease && explorer_ != nullptr
+    if ((event->type() == QEvent::MouseButtonRelease || event->type() == QEvent::MouseButtonDblClick)
+        && explorer_ != nullptr
         && vault_ && vault_->is_unlocked() && !pluginFolder_) {
         auto* mouse = static_cast<QMouseEvent*>(event);
-        if (mouse->button() == Qt::MiddleButton) {
+        const bool middle = event->type() == QEvent::MouseButtonRelease && mouse->button() == Qt::MiddleButton;
+        const bool ctrlDouble = event->type() == QEvent::MouseButtonDblClick
+            && mouse->button() == Qt::LeftButton && mouse->modifiers().testFlag(Qt::ControlModifier);
+        if (middle || ctrlDouble) {
             std::int64_t folderId = -1;
+            QModelIndex target;
             const QPoint global = mouse->globalPos();
-            if (detailsTree_ != nullptr
-                && (watched == detailsTree_ || watched == detailsTree_->viewport())) {
-                auto* item = detailsTree_->itemAt(
-                    detailsTree_->viewport()->mapFromGlobal(global));
-                if (item != nullptr) {
-                    const int kind = item->data(0, Qt::UserRole + 12).toInt();
-                    const auto role = item->data(0, Qt::UserRole).toLongLong();
-                    if (kind == 1) folderId = -role;
-                    else if (kind == 2) folderId = role;
-                }
-            } else if (iconList_ != nullptr
-                && (watched == iconList_ || watched == iconList_->viewport())) {
-                auto* item = iconList_->itemAt(
-                    iconList_->viewport()->mapFromGlobal(global));
-                if (item != nullptr) {
-                    const int kind = item->data(Qt::UserRole + 12).toInt();
-                    const auto role = item->data(Qt::UserRole).toLongLong();
-                    if (kind == 1) folderId = -role;
-                    else if (kind == 2) folderId = role;
-                }
-            } else if (folderTree_ != nullptr
-                && (watched == folderTree_ || watched == folderTree_->viewport())) {
-                auto* item = folderTree_->itemAt(
-                    folderTree_->viewport()->mapFromGlobal(global));
-                if (item != nullptr) {
-                    folderId = item->data(0, Qt::UserRole).toLongLong();
-                }
+            for (auto* view : {static_cast<QAbstractItemView*>(detailsTree_),
+                               static_cast<QAbstractItemView*>(iconList_),
+                               static_cast<QAbstractItemView*>(folderTree_)}) {
+                if (!view || (watched != view && watched != view->viewport())) continue;
+                target = view->indexAt(view->viewport()->mapFromGlobal(global));
+                if (target.isValid()) target = target.siblingAtColumn(0);
+                break;
+            }
+            if (!target.isValid()) return false;
+            const int kind = target.data(Qt::UserRole + 12).toInt();
+            const auto role = target.data(Qt::UserRole).toLongLong();
+            if (target.model() == folderTree_->model()) folderId = role;
+            else if (kind == 1) folderId = -role;
+            else if (kind == 2) folderId = role;
+            else if (kind == kKindRemoteFolder || kind == kKindNetwork) {
+                const auto server = kind == kKindNetwork ? target.data(kNetworkIdRole).toString() : vaultNavigationId();
+                const auto path = target.data(kRemotePathRole).toString();
+                explorer_->openPlaceInNewTab({currentFolderId_, server, path, target.data(Qt::UserRole + 1).toString()});
+                return true;
             }
             if (folderId >= 0) {
                 explorer_->openInNewTab(folderId);
@@ -3479,7 +3477,7 @@ QWidget* MainWindow::buildUnlockedPage() {
         const auto location = networkBrowser_->location();
         const bool owner = networkBrowser_->canManage();
         const auto sealedKeys = networkBrowser_->property("encryptedKeys").toStringList();
-        leaveNetworkMode();
+        cloudState_->showingVaults = true;
         auto& server = cloudState_->servers[location.id];
         server.location = location;
         server.names = names;
@@ -3490,9 +3488,7 @@ QWidget* MainWindow::buildUnlockedPage() {
             if (!names.contains(key)) revokeVaultSession(location, server.sessions.take(key));
         }
         updateVaultList(location.id);
-        refreshGallery();
-        showStatus(names.isEmpty() ? tr("Choose New vault under the server, or restore one in Manage vaults.")
-            : tr("Choose a vault under %1 in Network.").arg(location.name), false);
+        renderNetworkGallery();
     });
     connect(networkBrowser_, &NetworkBrowser::signInRequested, this, [this] {
         if (!cloudState_->vaultKey.isEmpty()) {
@@ -3692,6 +3688,7 @@ QWidget* MainWindow::buildUnlockedPage() {
             if (item == nullptr) {
                 return;
             }
+            if (QApplication::keyboardModifiers().testFlag(Qt::ControlModifier)) return;
             const auto id = item->data(0, Qt::UserRole).toLongLong();
             if (networkMode_ || id != currentFolderId_) {
                 openFolder(id);
@@ -4783,6 +4780,13 @@ void MainWindow::showGalleryContextMenu(const QPoint& global_position) {
             || kind == kKindPluginEntry)) {
         return;
     }
+    if (networkMode_ && cloudState_->showingVaults) {
+        if (on_item && kind == kKindNetwork) {
+            menu.row(tr("Open vault"), 1, QStringLiteral("folder-open"));
+            if (menu.execAt(global_position) == 1) openNetworkById(networkId);
+        }
+        return;
+    }
     if (networkMode_) {
         const auto generation = galleryGeneration_;
         const bool folder = kind == kKindRemoteFolder;
@@ -5078,7 +5082,7 @@ void MainWindow::selectSetupLocation() {
         start = QDir::homePath();
     }
 #endif
-    const QString selected = QFileDialog::getExistingDirectory(
+    const QString selected = WindowFilePicker::getExistingDirectory(
         this, QStringLiteral("Choose vault storage location"), start, options);
     if (!selected.isEmpty()) {
         setupLocation_->setText(QDir::toNativeSeparators(selected));
@@ -5086,7 +5090,7 @@ void MainWindow::selectSetupLocation() {
 }
 
 void MainWindow::selectLoginLocation() {
-    const QString selected = QFileDialog::getExistingDirectory(
+    const QString selected = WindowFilePicker::getExistingDirectory(
         this, QStringLiteral("Choose existing vault"), loginLocation_->text(),
         QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
     if (!selected.isEmpty()) {
@@ -5298,6 +5302,10 @@ void MainWindow::networkMenu(QWidget* anchor) {
 
 void MainWindow::networkTransfer(int command, QStringList sources) {
     if (!networkMode_ || !vault_ || !vault_->is_unlocked()) return;
+    if (cloudState_->showingVaults) {
+        showStatus(tr("Open a vault first."), false);
+        return;
+    }
     const auto location = networkBrowser_->location();
     const QString password = activeNetworkPassword_;
     const QString remoteLabel = activeNetworkPath_.isEmpty()
@@ -5311,15 +5319,15 @@ void MainWindow::networkTransfer(int command, QStringList sources) {
     case 5:
         selected = networkSelection();
         if (selected.isEmpty()) return;
-        destination = QFileDialog::getExistingDirectory(this, tr("Download to"));
+        destination = WindowFilePicker::getExistingDirectory(this, tr("Download to"));
         if (destination.isEmpty()) return;
         break;
     case 6:
-        if (sources.isEmpty()) sources = QFileDialog::getOpenFileNames(this, tr("Upload files"));
+        if (sources.isEmpty()) sources = WindowFilePicker::getOpenFileNames(this, tr("Upload files"));
         if (sources.isEmpty()) return;
         break;
     case 7: {
-        const auto path = QFileDialog::getExistingDirectory(this, tr("Upload folder"));
+        const auto path = WindowFilePicker::getExistingDirectory(this, tr("Upload folder"));
         if (path.isEmpty()) return;
         sources.append(path);
         break;
@@ -5490,7 +5498,7 @@ void MainWindow::beginImport() {
         return;
     }
     setError(galleryStatus_, {});
-    const QStringList selected = QFileDialog::getOpenFileNames(
+    const QStringList selected = WindowFilePicker::getOpenFileNames(
         this, QStringLiteral("Import files"), {},
         QStringLiteral("All files (*)"));
     if (selected.isEmpty()) {
@@ -5510,7 +5518,7 @@ void MainWindow::beginImportFolder() {
         return;
     }
     setError(galleryStatus_, {});
-    const QString selected = QFileDialog::getExistingDirectory(
+    const QString selected = WindowFilePicker::getExistingDirectory(
         this, QStringLiteral("Import a folder"), {},
         QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
     if (selected.isEmpty()) {
@@ -5790,7 +5798,7 @@ void MainWindow::openMusicLibrary() {
             if (batchBusy_ || !vault_ || !vault_->is_unlocked()) return;
             const auto session = vault_;
             const auto destination = currentFolderId_;
-            const auto paths = QFileDialog::getOpenFileNames(this, tr("Import music"), {},
+            const auto paths = WindowFilePicker::getOpenFileNames(this, tr("Import music"), {},
                 tr("Audio files (*.mp3 *.m4a *.flac *.ogg *.wav *.opus *.aac *.wma);;All files (*)"));
             if (paths.isEmpty() || batchBusy_ || vault_ != session || !vault_->is_unlocked()) return;
             std::vector<std::filesystem::path> inputs;
@@ -6788,7 +6796,7 @@ void MainWindow::beginRestoreSelected() {
         setError(galleryStatus_, QStringLiteral("Select one or more items to restore."));
         return;
     }
-    const QString target = QFileDialog::getExistingDirectory(
+    const QString target = WindowFilePicker::getExistingDirectory(
         this, QStringLiteral("Restore selected items"), {},
         QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
     if (target.isEmpty()) {
@@ -7145,7 +7153,7 @@ void MainWindow::beginExportPackage(const std::int64_t only_folder_id) {
     if (!prompt.accepted) {
         return;
     }
-    QString destination = QFileDialog::getSaveFileName(
+    QString destination = WindowFilePicker::getSaveFileName(
         this, QStringLiteral("Export package"),
         suggestion + QStringLiteral(".mvpk"),
         QStringLiteral("Mega Vault package (*.mvpk)"));
@@ -7196,7 +7204,7 @@ void MainWindow::beginImportPackage() {
     if (!vault_ || !vault_->is_unlocked() || batchBusy_) {
         return;
     }
-    const QString selected = QFileDialog::getOpenFileName(
+    const QString selected = WindowFilePicker::getOpenFileName(
         this, QStringLiteral("Import package"), {},
         QStringLiteral("Mega Vault package (*.mvpk)"));
     if (selected.isEmpty()) {
@@ -7860,7 +7868,8 @@ void MainWindow::applyCutDimming() {
 
 void MainWindow::goUpFolder() {
     if (networkMode_) {
-        if (activeNetworkPath_.isEmpty()) openFolder(0);
+        if (activeNetworkPath_.isEmpty() && !cloudState_->vaultKey.isEmpty()) openNetworkById(activeNetworkId_);
+        else if (activeNetworkPath_.isEmpty()) openFolder(0);
         else openNetworkFolder(activeNetworkPath_.left(std::max(0, activeNetworkPath_.lastIndexOf('/'))));
         return;
     }
@@ -7882,11 +7891,10 @@ void MainWindow::rebuildFolderTree() {
         return;
     }
     const bool unlocked = vault_ && vault_->is_unlocked();
-    folderTree_->blockSignals(true);
+    const QSignalBlocker blocker(folderTree_);
     folderTree_->clear();
     folderPane_->setVisible(unlocked);
     if (!unlocked) {
-        folderTree_->blockSignals(false);
         layoutLibraryChrome();
         return;
     }
@@ -7958,7 +7966,10 @@ void MainWindow::rebuildFolderTree() {
             open = hit;
         }
     }
-    if (networkMode_) return;
+    if (networkMode_) {
+        layoutLibraryChrome();
+        return;
+    }
     QColor selectedColor = accentColor();
     selectedColor.setAlpha(70);
     const QBrush mark(selectedColor);
@@ -7973,7 +7984,6 @@ void MainWindow::rebuildFolderTree() {
         open->setFont(0, font);
         folderTree_->scrollToItem(open, QAbstractItemView::PositionAtCenter);
     }
-    folderTree_->blockSignals(false);
     layoutLibraryChrome();
 }
 
@@ -8105,7 +8115,71 @@ bool MainWindow::handleExplorerDrag(QObject* watched, QEvent* event) {
         return false;
     }
     auto* drop = static_cast<QDropEvent*>(event);
+    const bool internal = drop->source() == detailsTree_ || drop->source() == iconList_;
+    const bool external = drop->mimeData()->hasUrls();
+    const QByteArray folderMime = drop->mimeData()->data(QString::fromLatin1(kFolderDragMime));
+    const bool folderDrag = !folderMime.isEmpty();
+    if (!internal && !external && !folderDrag) {
+        return false;
+    }
+    if (on_tabs) {
+        // Dropping a folder row on the tab strip opens it in a fresh tab, like
+        // a browser. Nothing moves, so the drop action is Copy.
+        std::int64_t folderId = -1;
+        if (internal && networkMode_) {
+            const auto& entries = networkBrowser_->entries();
+            const auto folder = std::find_if(entries.cbegin(), entries.cend(), [this](const auto& entry) {
+                return entry.directory && cloudDragPaths_.contains(entry.path);
+            });
+            if (folder == entries.cend()) {
+                drop->ignore();
+                return true;
+            }
+            drop->setDropAction(Qt::CopyAction);
+            drop->accept();
+            if (event->type() == QEvent::Drop) {
+                const auto path = folder->path;
+                clearDragPayload();
+                explorer_->openPlaceInNewTab({currentFolderId_, vaultNavigationId(), path, activeNetworkName_});
+            }
+            return true;
+        }
+        if (internal && explorer_ != nullptr) {
+            const auto rows = dragPayloadValid_ ? dragPayload_ : selectedRows();
+            for (const auto& row : rows) {
+                if (row.first == 1 && row.second < 0) {
+                    folderId = -row.second;
+                    break;
+                }
+                if (row.first == 2 && row.second > 0) {
+                    folderId = row.second;
+                    break;
+                }
+            }
+        } else if (folderDrag) {
+            bool ok = false;
+            const auto parsed = folderMime.toLongLong(&ok);
+            if (ok) {
+                folderId = parsed;
+            }
+        }
+        if (folderId < 0 || explorer_ == nullptr) {
+            drop->ignore();
+            return true;
+        }
+        drop->setDropAction(Qt::CopyAction);
+        drop->accept();
+        if (event->type() == QEvent::Drop) {
+            clearDragPayload();
+            explorer_->openInNewTab(folderId);
+        }
+        return true;
+    }
     if (networkMode_) {
+        if (cloudState_->showingVaults) {
+            drop->ignore();
+            return true;
+        }
         if (on_tree && (drop->source() == iconList_ || drop->source() == detailsTree_) && !cloudDragPaths_.isEmpty()) {
             auto* target = folderTree_->itemAt(folderTree_->viewport()->mapFromGlobal(QCursor::pos()));
             if (!target || !target->data(0, Qt::UserRole).isValid()) {
@@ -8132,8 +8206,6 @@ bool MainWindow::handleExplorerDrag(QObject* watched, QEvent* event) {
             drop->ignore();
             return true;
         }
-        const bool internal = drop->source() == detailsTree_ || drop->source() == iconList_;
-        const bool external = drop->mimeData()->hasUrls();
         if (event->type() == QEvent::Drop) {
             if (external) {
                 dropEvent(drop);
@@ -8191,48 +8263,6 @@ bool MainWindow::handleExplorerDrag(QObject* watched, QEvent* event) {
         } else {
             drop->ignore();
         }
-        return true;
-    }
-    const bool internal = drop->source() == detailsTree_ || drop->source() == iconList_;
-    const bool external = drop->mimeData()->hasUrls();
-    const QByteArray folderMime = drop->mimeData()->data(QString::fromLatin1(kFolderDragMime));
-    const bool folderDrag = !folderMime.isEmpty();
-    if (!internal && !external && !folderDrag) {
-        return false;
-    }
-    if (on_tabs) {
-        // Dropping a folder row on the tab strip opens it in a fresh tab, like
-        // a browser. Nothing moves, so the drop action is Copy.
-        std::int64_t folderId = -1;
-        if (internal && explorer_ != nullptr) {
-            const auto rows = dragPayloadValid_ ? dragPayload_ : selectedRows();
-            for (const auto& row : rows) {
-                if (row.first == 1 && row.second < 0) {
-                    folderId = -row.second;
-                    break;
-                }
-                if (row.first == 2 && row.second > 0) {
-                    folderId = row.second;
-                    break;
-                }
-            }
-        } else if (folderDrag) {
-            bool ok = false;
-            const auto parsed = folderMime.toLongLong(&ok);
-            if (ok) {
-                folderId = parsed;
-            }
-        }
-        if (folderId < 0 || explorer_ == nullptr) {
-            drop->ignore();
-            return true;
-        }
-        if (event->type() == QEvent::Drop) {
-            clearDragPayload();
-            explorer_->openInNewTab(folderId);
-        }
-        drop->setDropAction(Qt::CopyAction);
-        drop->accept();
         return true;
     }
     if (folderDrag) {
@@ -8379,6 +8409,7 @@ void MainWindow::dragEnterEvent(QDragEnterEvent* event) {
 
 void MainWindow::dropEvent(QDropEvent* event) {
     if (networkMode_) {
+        if (cloudState_->showingVaults) { event->ignore(); return; }
         QStringList paths;
         for (const auto& url : event->mimeData()->urls())
             if (url.isLocalFile()) paths.append(url.toLocalFile());
@@ -8406,8 +8437,11 @@ void MainWindow::dropEvent(QDropEvent* event) {
 void MainWindow::openFolder(const std::int64_t folder_id) {
     if (pluginFolder_) return;
     if (explorer_) explorer_->visit(std::max<std::int64_t>(0, folder_id));
-    if (networkMode_) leaveNetworkMode();
-    else ++cloudState_->unlockGeneration;
+    if (networkMode_) {
+        leaveNetworkMode();
+        tagFilterButton_->setSelectedTags({});
+        searchTimer_->stop();
+    } else ++cloudState_->unlockGeneration;
     currentFolderId_ = folder_id < 0 ? 0 : folder_id;
     refreshGallery();
 }
@@ -8416,7 +8450,7 @@ bool MainWindow::promptNetworkSignIn(NetworkLocation& location, QString* passwor
     QString seeded;
     lookupNetworkPassword(location, &seeded);
     NetworkLocationDialog dialog(NetworkLocationDialog::Mode::SignIn, location, seeded, this);
-    if (dialog.exec() != QDialog::Accepted) return false;
+    if (!dialog.run()) return false;
     location = dialog.location();
     *password = dialog.password();
     setNetworkSessionPassword(location.id, *password);
@@ -9483,6 +9517,17 @@ void MainWindow::renderNetworkGallery() {
     static const QPixmap audio(QStringLiteral(":/arke/place-music.png"));
     int count = 0;
     qint64 bytes = 0;
+    if (cloudState_->showingVaults) {
+        const auto& server = cloudState_->servers[activeNetworkId_];
+        const QPixmap cloud(QStringLiteral(":/arke/place-cloud.png"));
+        for (auto it = server.names.cbegin(); it != server.names.cend(); ++it) {
+            if (!it.value().contains(searchText_, Qt::CaseInsensitive)) continue;
+            addLibraryEntry(iconList_, detailsTree_, 0, kKindNetwork, it.value(),
+                server.sessions.contains(it.key()) ? tr("Unlocked vault") : tr("Locked vault"),
+                cloud, activeNetworkId_ + "/" + it.key());
+            ++count;
+        }
+    }
     for (const auto& entry : networkBrowser_->entries()) {
         if (!entry.name.contains(searchText_, Qt::CaseInsensitive)) continue;
         const auto size = entry.directory ? tr("Folder") : QLocale().formattedDataSize(entry.size);
@@ -9517,12 +9562,15 @@ void MainWindow::renderNetworkGallery() {
     emptyState_->setVisible(!count);
     if (!count) {
         QString message = searchText_.isEmpty() ? tr("Drop files or folders here to upload, or use +") : tr("No matches");
+        if (cloudState_->showingVaults && searchText_.isEmpty())
+            message = cloudState_->servers.value(activeNetworkId_).owner
+                ? tr("Choose New vault under the server in the sidebar.") : tr("No vaults available.");
         if (!error.isEmpty()) message = error;
         if (galleryListing_) message = tr("Loading…");
         emptyState_->setText(message);
     }
     const auto itemCount = count == 1 ? tr("1 item") : tr("%1 items").arg(count);
-    QString summary = tr("%1 · %2").arg(itemCount, compactSize(bytes));
+    QString summary = cloudState_->showingVaults ? itemCount : tr("%1 · %2").arg(itemCount, compactSize(bytes));
     const auto used = networkBrowser_->usedBytes();
     const auto freeBytes = networkBrowser_->availableBytes();
     if (used >= 0 && freeBytes >= 0 && used <= std::numeric_limits<qint64>::max() - freeBytes) {
@@ -9536,7 +9584,7 @@ void MainWindow::renderNetworkGallery() {
     iconList_->doItemsLayout();
     detailsTree_->doItemsLayout();
     layoutLibraryChrome();
-    if (!galleryListing_ && count > 0) decorateCloudVisible();
+    if (!cloudState_->showingVaults && !galleryListing_ && count > 0) decorateCloudVisible();
 }
 
 void MainWindow::leaveNetworkMode() {
@@ -9556,6 +9604,7 @@ void MainWindow::leaveNetworkMode() {
         cloudState_->loadedOrder.clear();
     }
     networkMode_ = false;
+    cloudState_->showingVaults = false;
     searchEdit_->clear();
     searchTimer_->stop();
     if (auto* locations = networkPanel_->findChild<QListWidget*>(QStringLiteral("networkList")))
@@ -11096,6 +11145,7 @@ void MainWindow::refreshGallery() {
             if (location.id != activeNetworkId_) continue;
             rebuildBreadcrumb();
             rebuildFolderTree();
+            cloudState_->showingVaults = false;
             networkBrowser_->setLocation(location, activeNetworkPassword_, activeNetworkPath_);
             renderNetworkGallery();
             return;
@@ -12435,7 +12485,7 @@ void MainWindow::beginCloudRename(const RemoteEntry& entry) {
 
 void MainWindow::beginCloudSaveAs(const RemoteEntry& entry) {
     if (!networkMode_ || entry.directory) return;
-    const QString destination = QFileDialog::getSaveFileName(this, tr("Save file"), entry.name);
+    const QString destination = WindowFilePicker::getSaveFileName(this, tr("Save file"), entry.name);
     if (destination.isEmpty()) return;
     const auto location = networkBrowser_->location();
     const QString password = activeNetworkPassword_;

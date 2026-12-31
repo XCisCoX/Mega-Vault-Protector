@@ -120,6 +120,7 @@ private fun fetchRelease(current: String, includeBeta: Boolean): Pair<Boolean, A
  * the Settings screen's Check now.
  */
 fun checkForUpdate(context: Context, force: Boolean = false): AppRelease? {
+    if (context.packageName.endsWith(".preview")) return null
     val beta = ThemePrefs.includeBeta(context)
     val installed = installedVersion(context)
     if (!force) {

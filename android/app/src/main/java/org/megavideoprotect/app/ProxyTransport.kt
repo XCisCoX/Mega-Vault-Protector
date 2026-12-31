@@ -16,7 +16,7 @@ object ProxyTransport {
         return Connection(url, proxy)
     }
 
-    private fun builder(proxy: ProxyProfile?): OkHttpClient.Builder {
+    internal fun builder(proxy: ProxyProfile?): OkHttpClient.Builder {
         val b = OkHttpClient.Builder().proxy(Proxy.NO_PROXY).authenticator(Authenticator.NONE)
             .proxyAuthenticator(Authenticator.NONE).retryOnConnectionFailure(false)
             .connectionPool(ConnectionPool(0, 1, java.util.concurrent.TimeUnit.SECONDS))

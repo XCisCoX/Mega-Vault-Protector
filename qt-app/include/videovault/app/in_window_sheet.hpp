@@ -20,7 +20,7 @@ namespace videovault::app {
 
 // A prompt drawn on top of the window that owns `host`. It is a child of that
 // window, so it cannot appear as its own Windows dialog.
-class InWindowSheet final : public QWidget {
+class InWindowSheet : public QWidget {
 public:
     explicit InWindowSheet(QWidget* host);
 

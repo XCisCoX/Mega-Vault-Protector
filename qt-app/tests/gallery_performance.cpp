@@ -8,6 +8,11 @@
 #include "videovault/app/music_window.hpp"
 #include <QByteArray>
 #include <QMouseEvent>
+#include <QDragEnterEvent>
+#include <QMimeData>
+#include <QTcpServer>
+#include <QTcpSocket>
+#include "videovault/app/network_directories.hpp"
 #include <QKeyEvent>
 #include <QPointer>
 #include <cstdint>
@@ -229,8 +234,9 @@ struct GalleryPerformanceTestAccess {
 #if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
             if (!QDir().mkpath(root)) return 51;
             QTimer::singleShot(0, &window, [&] {
-                auto* picker = qobject_cast<QFileDialog*>(QApplication::activeModalWidget());
-                if (picker == nullptr) return;
+                auto* picker = window.findChild<QFileDialog*>();
+                if (!picker || picker->isWindow() || picker->window() != &window)
+                    qFatal("The file picker must be embedded in the main window");
                 picker->setDirectory(root);
                 static_cast<QDialog*>(picker)->accept();
             });
@@ -1395,6 +1401,90 @@ struct GalleryPerformanceTestAccess {
         if (tabs->isVisible() || !measure("classic layout") || !window.searchEdit_->isVisible()) return 26;
         if (!chooseLayout(0)) return 39;
         if (!tabs->isVisible() || !measure("explorer layout")) return 27;
+        // A Ctrl-double-click must preserve the original tab and its location.
+        window.openFolder(0);
+        drain(window);
+        const auto sessionFolder = [&]() -> QTreeWidgetItem* {
+            auto* root = window.folderTree_->topLevelItem(0);
+            for (int i = 0; root && i < root->childCount(); ++i)
+                if (root->child(i)->data(0, Qt::UserRole).toLongLong() == createdFolder.value())
+                    return root->child(i);
+            return nullptr;
+        };
+        auto* folder = sessionFolder();
+        if (!folder) return 110;
+        auto* viewport = window.folderTree_->viewport();
+        const auto point = window.folderTree_->visualItemRect(folder).center();
+        QMouseEvent doubleClick(QEvent::MouseButtonDblClick, point, viewport->mapToGlobal(point),
+            Qt::LeftButton, Qt::LeftButton, Qt::ControlModifier);
+        const auto oldCount = tabs->count();
+        QApplication::sendEvent(viewport, &doubleClick);
+        drain(window);
+        if (tabs->count() != oldCount + 1 || window.currentFolderId_ != createdFolder.value()) return 111;
+        tabs->setCurrentIndex(0);
+        drain(window);
+        if (window.currentFolderId_ != 0) return 112;
+
+        NetworkLocationDialog signIn(NetworkLocationDialog::Mode::Add, {}, {}, &window);
+        InWindowSheet::setTestDriver([&window](InWindowSheet* sheet) {
+            if (sheet->window() != &window || sheet->isWindow()) return;
+            sheet->findChild<QLineEdit*>("networkAddress")->setText("https://example.test/");
+            sheet->findChild<QLineEdit*>("networkUsername")->setText("user");
+            sheet->findChild<QLineEdit*>("networkPassword")->setText("test");
+            sheet->findChild<QPushButton*>("networkConnect")->click();
+        });
+        const auto connected = signIn.run();
+        InWindowSheet::setTestDriver({});
+        if (!connected || signIn.location().username != "user") return 118;
+
+        QMimeData mime;
+        mime.setData("application/x-mvpvault-folder-id", QByteArray::number(static_cast<qlonglong>(createdFolder.value())));
+        QDragEnterEvent enter(QPoint(5, 5), Qt::CopyAction, &mime, Qt::LeftButton, {});
+        QApplication::sendEvent(tabs, &enter);
+        if (!enter.isAccepted()) return 119;
+        QDropEvent drop(QPointF(5, 5), Qt::CopyAction, &mime, Qt::LeftButton, {});
+        QApplication::sendEvent(tabs, &drop);
+        drain(window);
+        if (!drop.isAccepted() || tabs->count() != oldCount + 2 ||
+            window.currentFolderId_ != createdFolder.value()) return 120;
+        tabs->setCurrentIndex(0);
+        drain(window);
+
+        // Serve a real WebDAV catalog locally so the UI takes the same async
+        // path as a saved cloud connection without using external credentials.
+        QTcpServer server;
+        if (!server.listen(QHostAddress::LocalHost)) return 113;
+        QObject::connect(&server, &QTcpServer::newConnection, &server, [&server] {
+            auto* socket = server.nextPendingConnection();
+            QObject::connect(socket, &QTcpSocket::readyRead, socket, [socket] {
+                const auto request = socket->peek(socket->bytesAvailable());
+                const int end = request.indexOf("\r\n\r\n");
+                if (end < 0) return;
+                for (const auto& line : request.left(end).split('\n'))
+                    if (line.toLower().startsWith("content-length:") &&
+                        request.size() < end + 4 + line.mid(15).trimmed().toInt()) return;
+                socket->readAll();
+                const QByteArray xml = R"(<multistatus xmlns="DAV:" xmlns:m="urn:mega-vault"><m:vaults>{"key":"Cloud fixture"}</m:vaults></multistatus>)";
+                socket->write("HTTP/1.1 207 Multi-Status\r\nConnection: close\r\nContent-Type: application/xml\r\nContent-Length: "
+                    + QByteArray::number(xml.size()) + "\r\n\r\n" + xml);
+                socket->disconnectFromHost();
+            });
+        });
+        NetworkLocation location{"fixture", "Cloud", "webdav",
+            QStringLiteral("http://127.0.0.1:%1/").arg(server.serverPort()), "test"};
+        if (!saveNetworkLocations({location})) return 114;
+        setNetworkSessionPassword(location.id, "test");
+        window.openNetworkById(location.id);
+        drain(window);
+        auto* list = window.findChild<QListWidget*>("networkList");
+        if (!window.networkMode_ || window.detailsTree_->topLevelItemCount() != 1
+            || window.detailsTree_->topLevelItem(0)->text(0) != "Cloud fixture"
+            || !list || list->findItems("Cloud fixture", Qt::MatchExactly).isEmpty()) return 115;
+        auto* local = sessionFolder();
+        if (!local || window.folderTree_->signalsBlocked()) return 116;
+        window.folderTree_->itemClicked(local, 0);
+        drain(window);
+        if (window.networkMode_ || window.currentFolderId_ != createdFolder.value()) return 117;
         auto* overlay = showPicker(QKeySequence("Ctrl+Shift+P"));
         if (!overlay || !overlay->isVisible()) return 58;
         QPointer<QWidget> guard(overlay);

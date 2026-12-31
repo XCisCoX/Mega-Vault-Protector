@@ -26,6 +26,9 @@ object CoreBridge {
     external fun nativeMoveFolder(id: Long, parentId: Long): String
     external fun nativeRenameVideo(id: Long, name: String): String
     external fun nativeMoveVideo(id: Long, folderId: Long): String
+    external fun nativeCloudCatalog(directory: String, passphrase: String): String
+    external fun nativeSaveDocument(id: Long, original: ByteArray?, data: ByteArray,
+        name: String, folder: Long, root: String): String
     external fun nativeImportBytes(data: ByteArray, name: String, folderId: Long): String
     external fun nativeImportBytesForVault(data: ByteArray, name: String, folderId: Long, expectedRoot: String): String
     external fun nativeFindProviderTrack(provider: String, track: String, expectedRoot: String): String

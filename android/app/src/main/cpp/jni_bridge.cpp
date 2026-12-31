@@ -999,7 +999,8 @@ JNI_METHOD(nativeImportFile)(JNIEnv* env, jobject, jstring path) {
 
 // Pin both the Java bytes and the current vault identity until import completes.
 // g_mutex prevents open/lock/close from replacing or locking this vault mid-import.
-static jstring import_bytes_for_vault(JNIEnv* env, jbyteArray data, jstring name, jlong folder_id, jstring expected_root) {
+static jstring import_bytes_for_vault(JNIEnv* env, jbyteArray data, jstring name, jlong folder_id, jstring expected_root,
+        jlong edit_id = 0, jbyteArray original = nullptr) {
     if (data == nullptr || name == nullptr || folder_id < 0)
         return to_jstring(env, err_msg("Invalid memory import"));
     const jsize size = env->GetArrayLength(data);
@@ -1028,6 +1029,32 @@ static jstring import_bytes_for_vault(JNIEnv* env, jbyteArray data, jstring name
         }
     } release{env, data, raw, size, copied};
     try {
+        if (edit_id > 0) {
+            const auto original_size = env->GetArrayLength(original);
+            const auto rows = g_vault->list_videos();
+            if (!rows) return to_jstring(env, err_json(rows.error()));
+            const auto item = std::find_if(rows.value().begin(), rows.value().end(),
+                [edit_id](const auto& row) { return row.id == edit_id; });
+            if (item == rows.value().end() || item->display_name != display_name)
+                return to_jstring(env, err_msg("File moved or renamed. Reopen before saving."));
+            const auto size_on_disk = lookup_size(*g_vault, edit_id);
+            if (!size_on_disk || *size_on_disk != static_cast<std::uint64_t>(original_size))
+                return to_jstring(env, err_msg("File changed. Reopen before saving."));
+            auto previous = g_vault->read_video_range(edit_id, 0, original_size);
+            if (!previous || previous.value().size() != static_cast<std::size_t>(original_size))
+                return to_jstring(env, err_msg("Cannot check the previous content."));
+            jbyte* expected = env->GetByteArrayElements(original, nullptr);
+            if (!expected) return nullptr;
+            const bool changed = std::memcmp(previous.value().data(), expected, original_size) != 0;
+            env->ReleaseByteArrayElements(original, expected, JNI_ABORT);
+            sodium_memzero(previous.value().data(), previous.value().size());
+            if (changed) return to_jstring(env, err_msg("File changed. Reopen before saving."));
+            auto saved = g_vault->replace_video_content(edit_id,
+                {reinterpret_cast<const unsigned char*>(raw), static_cast<std::size_t>(size)}, display_name);
+            if (!saved) return to_jstring(env, err_json(saved.error()));
+            forget_plain(edit_id);
+            return to_jstring(env, ok_json("\"id\":" + std::to_string(edit_id)));
+        }
         auto result = g_vault->import_bytes(
             std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(raw),
                 static_cast<std::size_t>(size)), display_name,
@@ -1037,6 +1064,50 @@ static jstring import_bytes_for_vault(JNIEnv* env, jbyteArray data, jstring name
     } catch (...) {
         return to_jstring(env, err_msg("Memory import failed"));
     }
+}
+
+// A remote catalog has its own temporary engine. Never replace the unlocked
+// phone vault or borrow its media caches while switching sources.
+JNI_METHOD(nativeCloudCatalog)(JNIEnv* env, jobject, jstring directory, jstring passphrase) {
+    auto password = secret_from_jstring(env, passphrase);
+    if (!password) return to_jstring(env, err_msg("Missing vault password"));
+    try {
+        auto opened = Vault::open(jstring_to_string(env, directory), *password);
+        if (!opened) return to_jstring(env, err_json(opened.error()));
+        auto folders = opened.value().list_folders();
+        auto videos = opened.value().list_videos();
+        if (!folders) return to_jstring(env, err_json(folders.error()));
+        if (!videos) return to_jstring(env, err_json(videos.error()));
+        std::string json = "\"folders\":[";
+        bool first = true;
+        for (const auto& folder : folders.value()) {
+            if (!first) json += ",";
+            first = false;
+            json += "{\"id\":" + std::to_string(folder.id)
+                + ",\"parentId\":" + std::to_string(folder.parent_id)
+                + ",\"name\":\"" + json_escape(folder.name) + "\"}";
+        }
+        json += "],\"files\":[";
+        first = true;
+        for (const auto& file : videos.value()) {
+            if (!first) json += ",";
+            first = false;
+            json += "{\"id\":" + std::to_string(file.id)
+                + ",\"folderId\":" + std::to_string(file.folder_id)
+                + ",\"size\":" + std::to_string(file.original_size)
+                + ",\"name\":\"" + json_escape(file.display_name) + "\"}";
+        }
+        return to_jstring(env, ok_json(json + "]"));
+    } catch (...) {
+        return to_jstring(env, err_msg("Could not open the encrypted catalog"));
+    }
+}
+
+JNI_METHOD(nativeSaveDocument)(JNIEnv* env, jobject, jlong id, jbyteArray original,
+        jbyteArray data, jstring name, jlong folder, jstring root) {
+    if (!root || id < 0 || (id > 0 && !original))
+        return to_jstring(env, err_msg("Missing document or destination vault"));
+    return import_bytes_for_vault(env, data, name, folder, root, id, original);
 }
 
 JNI_METHOD(nativeImportBytes)(JNIEnv* env, jobject, jbyteArray data, jstring name, jlong folder_id) {

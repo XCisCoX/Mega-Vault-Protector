@@ -63,14 +63,32 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -117,7 +135,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import dev.chrisbanes.haze.HazeStyle
 import dev.chrisbanes.haze.HazeTint
 import dev.chrisbanes.haze.hazeEffect
@@ -145,6 +162,8 @@ object GalleryCache {
     var videos: List<VideoEntry> = emptyList()
     var tags: List<TagEntry> = emptyList()
     var folders: List<FolderEntry> = emptyList()
+    var tabs by mutableStateOf(ExplorerTabs())
+    var refreshId = 0L
     var currentFolderId = 0L
     var loaded = false
     // Toolbar state — deliberately *not* reset by clear(): which view you were
@@ -189,6 +208,10 @@ object GalleryCache {
 
     fun clear() {
         generation++
+        refreshId++
+        tabs = ExplorerTabs()
+        search = ""
+        filterTagIds = emptySet()
         FileKinds.clear()
         vaultLocation = null
         videos = emptyList()
@@ -322,11 +345,12 @@ private fun rememberMediaInfo(id: Long): MediaInfo? {
  *  visible rows on demand. Probing every row up front made a large vault take
  *  seconds to appear. */
 /** The swapped PC's library, shown as a folder at the top of the library root. */
-private const val PEER_FOLDER_ID = -1L
+internal const val PEER_FOLDER_ID = -1L
 
 @Composable
 fun VaultScreen(
     vaultLocation: String,
+    onDocument: (Boolean, Long) -> Unit,
     onLock: () -> Unit,
     onPlay: (Long, String, List<VideoEntry>) -> Unit,
     onOpenMusic: () -> Unit = {},
@@ -391,6 +415,7 @@ fun VaultScreen(
     var actionMessage by remember { mutableStateOf<String?>(null) }
 
     fun refresh() {
+        val request = ++GalleryCache.refreshId
         scope.launch {
             val (v, t, f) = withContext(Dispatchers.Default) {
                 val list = runCatching {
@@ -402,8 +427,16 @@ fun VaultScreen(
                 val folderList = runCatching {
                     if (RemoteVault.connected()) RemoteVault.getText("/v1/folders") else CoreBridge.nativeListFolders()
                 }.getOrNull()
-                Triple(Json.videos(list ?: "[]"), Json.tags(tagList ?: "[]"), Json.folders(folderList ?: "[]"))
+                if (list == null || tagList == null || folderList == null ||
+                    !list.trimStart().startsWith("[") || !tagList.trimStart().startsWith("[") ||
+                    !folderList.trimStart().startsWith("[")) return@withContext null
+                runCatching { Triple(Json.videos(list), Json.tags(tagList), Json.folders(folderList)) }.getOrNull()
+            } ?: run {
+                if (request == GalleryCache.refreshId) error = "Could not load this library. Check the connection and refresh."
+                return@launch
             }
+            if (request != GalleryCache.refreshId) return@launch
+            GalleryCache.tabs = GalleryCache.tabs.reconcile(f.mapTo(hashSetOf()) { it.id })
             videos = v
             tags = t
             folders = f
@@ -434,7 +467,7 @@ fun VaultScreen(
             folders = GalleryCache.folders
             currentFolderId = GalleryCache.currentFolderId
         } else {
-            GalleryCache.clear()
+            if (GalleryCache.vaultLocation != vaultLocation) GalleryCache.clear()
             refresh()
         }
     }
@@ -980,10 +1013,13 @@ fun VaultScreen(
         noiseFactor = 0.03f,
     )
 
+    val wide = LocalConfiguration.current.screenWidthDp >= 840
+    var showServer by remember { mutableStateOf(false) }
+    var sidebar by remember(wide) { mutableStateOf(wide) }
     var folderForward by remember { mutableStateOf(true) }
     // Selection per folder, so stepping into a subfolder and pressing Back puts
     // you back in front of the rows you had picked, not a blank toolbar.
-    val selectionByFolder = remember { mutableStateMapOf<Long, Set<Long>>() }
+    val selectionByFolder = remember(GalleryCache.tabs.current.id) { mutableStateMapOf<Long, Set<Long>>() }
     fun openFolder(id: Long) {
         if (id == PEER_FOLDER_ID) {
             selectedIds = emptySet()
@@ -997,12 +1033,36 @@ fun VaultScreen(
             id == 0L && currentFolderId != 0L -> false
             else -> true
         }
+        GalleryCache.tabs = GalleryCache.tabs.visit(id)
         currentFolderId = id
         GalleryCache.currentFolderId = id
         // Only rows that still live in the folder being opened can come back
         // selected; anything moved or removed in the meantime drops out.
         selectedIds = selectionByFolder[id].orEmpty()
             .filterTo(HashSet()) { videoId -> videos.any { it.id == videoId && it.folderId == id } }
+    }
+
+    fun navigateTabs(change: (ExplorerTabs) -> ExplorerTabs) {
+        val tabs = GalleryCache.tabs
+        val saved = tabs.update(tabs.current.copy(
+            folder = currentFolderId, query = search, filters = filterTagIds,
+            view = viewMode, sort = GalleryCache.sortKey, ascending = GalleryCache.sortAscending,
+        ))
+        val next = change(saved)
+        GalleryCache.tabs = next
+        val tab = next.current
+        selectionByFolder.clear()
+        selectedIds = emptySet()
+        currentFolderId = tab.folder
+        GalleryCache.currentFolderId = tab.folder
+        search = tab.query
+        GalleryCache.search = search
+        filterTagIds = tab.filters
+        GalleryCache.filterTagIds = filterTagIds
+        viewMode = tab.view
+        GalleryCache.viewMode = viewMode
+        GalleryCache.sortKey = tab.sort
+        GalleryCache.sortAscending = tab.ascending
     }
 
     // Every change of the selection is remembered for the folder it was made
@@ -1037,6 +1097,15 @@ fun VaultScreen(
         if (selectedIds.isNotEmpty()) {
             lastExitPress = 0L
             selectedIds = emptySet()
+            return@BackHandler
+        }
+        if (sidebar && !wide) {
+            sidebar = false
+            return@BackHandler
+        }
+        if (GalleryCache.tabs.current.back.isNotEmpty()) {
+            lastExitPress = 0L
+            navigateTabs { it.step(true) }
             return@BackHandler
         }
         if (currentFolderId != 0L) {
@@ -1187,11 +1256,20 @@ fun VaultScreen(
         return
     }
 
-    Box(
-        Modifier
-            .fillMaxSize()
-            .background(Mvp.window),
-    ) {
+    val keyboard = remember { FocusRequester() }
+    LaunchedEffect(Unit) { keyboard.requestFocus() }
+    Box(Modifier.fillMaxSize()) {
+        Box(Modifier.fillMaxSize().padding(start = if (wide && sidebar) 250.dp else 0.dp).background(Mvp.window).onPreviewKeyEvent { event ->
+            if (!event.isCtrlPressed || event.type != KeyEventType.KeyDown || actionBusy ||
+                showSettings || showTransfers || showMusic || PluginLibrary.folderOpen) return@onPreviewKeyEvent false
+            when (event.key) {
+                Key.T -> navigateTabs { it.open(0L) }
+                Key.W -> navigateTabs { it.close(it.active) }
+                Key.Tab -> navigateTabs { it.copy(active = (it.active + if (event.isShiftPressed) it.pages.lastIndex else 1) % it.pages.size) }
+                else -> return@onPreviewKeyEvent false
+            }
+            true
+        }.focusRequester(keyboard).focusable()) {
         if (showTransfers) {
             TransferPage(onClose = { showTransfers = false })
         }
@@ -1443,7 +1521,7 @@ fun VaultScreen(
                     openItem, pressItem, openActions, { openFolder(it) }, { folderMenu = it },
                     contentPad, dropHere, { event, id -> handleDrop(event, id) }, dragVideo,
                     videoPlace, folderPlace,
-                    currentFolderId.toString(), { chooseSort(it) }, refusalOn,
+                    "${GalleryCache.tabs.current.id}:$currentFolderId", { chooseSort(it) }, refusalOn,
                     discoverProviders, search, searchProvider,
                 )
                 1 -> IconGridView(
@@ -1451,7 +1529,7 @@ fun VaultScreen(
                     openItem, pressItem, openActions, { openFolder(it) }, { folderMenu = it },
                     contentPad, dropHere, { event, id -> handleDrop(event, id) }, dragVideo,
                     videoPlace, folderPlace,
-                    currentFolderId.toString(), { chooseSort(it) }, refusalOn,
+                    "${GalleryCache.tabs.current.id}:$currentFolderId", { chooseSort(it) }, refusalOn,
                     discoverProviders, search, searchProvider,
                 )
                 else -> ListView(
@@ -1459,7 +1537,7 @@ fun VaultScreen(
                     openItem, pressItem, openActions, { openFolder(it) }, { folderMenu = it },
                     contentPad, dropHere, { event, id -> handleDrop(event, id) }, dragVideo,
                     videoPlace, folderPlace,
-                    currentFolderId.toString(), { chooseSort(it) }, refusalOn,
+                    "${GalleryCache.tabs.current.id}:$currentFolderId", { chooseSort(it) }, refusalOn,
                     discoverProviders, search, searchProvider,
                 )
             }
@@ -1473,6 +1551,16 @@ fun VaultScreen(
                 .hazeEffect(state = haze, style = glass)
                 .statusBarsPadding(),
         ) {
+            if (!PluginLibrary.folderOpen && selectedIds.isEmpty()) {
+                ExplorerStrip(
+                    GalleryCache.tabs, folders, { sidebar = !sidebar },
+                    { index -> navigateTabs { it.copy(active = index) } },
+                    { index -> navigateTabs { it.close(index) } },
+                    { navigateTabs { it.open(0L) } },
+                    { previous -> navigateTabs { it.step(previous) } },
+                    { folder -> navigateTabs { it.open(folder) } },
+                )
+            }
             GalleryHeader(
                 viewMode = viewMode,
                 tags = tags,
@@ -1724,6 +1812,23 @@ fun VaultScreen(
             )
         }
 
+    }
+        if (sidebar && !showSettings && !showMusic && !showTransfers) {
+            LibrarySidebar(
+                compact = !wide,
+                folders, currentFolderId, RemoteVault.label() ?: "Local vault",
+                onDismiss = { sidebar = false },
+                onFolder = { if (!wide) sidebar = false; openFolder(it) },
+                onNewTab = { id -> if (!wide) sidebar = false; navigateTabs { it.open(id) } },
+                onNewFolder = { sidebar = false; namePrompt = NamePrompt.NewFolder(currentFolderId) },
+                onTransfers = { sidebar = false; showTransfers = true },
+                onSettings = { sidebar = false; showSettings = true },
+                onLock = onLock,
+                onCloud = { if (!wide) sidebar = false; showServer = true },
+            )
+        }
+        if (showServer) ManagedCloud { showServer = false }
+
         error?.let { message ->
             LaunchedEffect(message) {
                 delay(4200)
@@ -1748,7 +1853,7 @@ fun VaultScreen(
 
     if (showTags) {
         val chosen = videos.filter { it.id in selectedIds }
-        Dialog(onDismissRequest = { if (!actionBusy) showTags = false }) {
+        WindowOverlay(onDismissRequest = { if (!actionBusy) showTags = false }) {
             BlurredDialogWindow()
             MvpCard(Modifier.fillMaxWidth()) {
                 MvpTitle("Tag")
@@ -1798,7 +1903,7 @@ fun VaultScreen(
     }
 
     if (confirmRemove) {
-        Dialog(onDismissRequest = { if (!actionBusy) confirmRemove = false }) {
+        WindowOverlay(onDismissRequest = { if (!actionBusy) confirmRemove = false }) {
             BlurredDialogWindow()
             MvpCard(Modifier.fillMaxWidth()) {
                 MvpTitle("Remove ${selectedIds.size} item(s)?")
@@ -1821,7 +1926,7 @@ fun VaultScreen(
 
     // Per-item action sheet: remove (permanent) or export a plaintext copy.
     actionTarget?.let { target ->
-        Dialog(onDismissRequest = { if (!actionBusy) actionTarget = null }) {
+        WindowOverlay(onDismissRequest = { if (!actionBusy) actionTarget = null }) {
             BlurredDialogWindow()
             MvpCard(Modifier.fillMaxWidth()) {
                 MvpTitle(target.name)
@@ -1897,7 +2002,7 @@ fun VaultScreen(
     }
 
     folderMenu?.takeIf { it.id == PEER_FOLDER_ID }?.let { folder ->
-        Dialog(onDismissRequest = { folderMenu = null }) {
+        WindowOverlay(onDismissRequest = { folderMenu = null }) {
             BlurredDialogWindow()
             MvpCard(Modifier.fillMaxWidth()) {
                 MvpTitle(folder.name)
@@ -1916,12 +2021,16 @@ fun VaultScreen(
     }
 
     folderMenu?.takeIf { it.id != PEER_FOLDER_ID }?.let { folder ->
-        Dialog(onDismissRequest = { folderMenu = null }) {
+        WindowOverlay(onDismissRequest = { folderMenu = null }) {
             BlurredDialogWindow()
             MvpCard(Modifier.fillMaxWidth()) {
                 MvpTitle(folder.name)
                 MvpDescription("Removing a folder deletes the files and folders inside it.")
                 MvpButton("Open", onClick = { folderMenu = null; openFolder(folder.id) }, modifier = Modifier.fillMaxWidth())
+                MvpButton("Open in new tab", onClick = {
+                    folderMenu = null
+                    navigateTabs { it.open(folder.id) }
+                }, modifier = Modifier.fillMaxWidth())
                 MvpButton("Rename", onClick = {
                     folderMenu = null
                     if (RemoteVault.connected()) error = "This vault is open on your PC. Rename the folder on the PC."
@@ -1953,7 +2062,7 @@ fun VaultScreen(
     folderDelete?.let { folder ->
         val tree = folderSubtree(folders, folder.id)
         val inside = videos.count { it.folderId in tree }
-        Dialog(onDismissRequest = { if (!actionBusy) folderDelete = null }) {
+        WindowOverlay(onDismissRequest = { if (!actionBusy) folderDelete = null }) {
             BlurredDialogWindow()
             MvpCard(Modifier.fillMaxWidth()) {
                 MvpTitle("Remove \"${folder.name}\"?")
@@ -2006,10 +2115,23 @@ fun VaultScreen(
 
     var mediaPick by remember { mutableStateOf<DevicePick?>(null) }
     if (showAdd) {
-        Dialog(onDismissRequest = { showAdd = false }) {
+        WindowOverlay(onDismissRequest = { showAdd = false }) {
             BlurredDialogWindow()
             MvpCard(Modifier.fillMaxWidth()) {
                 MvpTitle("Add")
+                if (!RemoteVault.connected()) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        MvpButton("New note", onClick = {
+                            showAdd = false
+                            onDocument(false, currentFolderId)
+                        }, modifier = Modifier.weight(1f))
+                        MvpButton("New record", onClick = {
+                            showAdd = false
+                            onDocument(true, currentFolderId)
+                        }, modifier = Modifier.weight(1f))
+                    }
+                }
+
                 MvpButton("Gallery", onClick = {
                     showAdd = false
                     mediaPick = DevicePick.Gallery
@@ -2077,7 +2199,7 @@ fun VaultScreen(
     }
 
     if (linkingPc) {
-        Dialog(onDismissRequest = {}) {
+        WindowOverlay(onDismissRequest = {}) {
             BlurredDialogWindow()
             MvpCard(Modifier.fillMaxWidth()) {
                 MvpTitle("Swap with PC")
@@ -2101,7 +2223,7 @@ fun VaultScreen(
         var confirm by remember { mutableStateOf("") }
         var compress by remember { mutableStateOf(true) }
         var problem by remember { mutableStateOf<String?>(null) }
-        Dialog(onDismissRequest = { packagePlan = null; packagePassword = "" }) {
+        WindowOverlay(onDismissRequest = { packagePlan = null; packagePassword = "" }) {
             BlurredDialogWindow()
             MvpCard(Modifier.fillMaxWidth()) {
                 MvpTitle("Export package")
@@ -2139,7 +2261,7 @@ fun VaultScreen(
     packageImportUri?.let { uri ->
         var password by remember { mutableStateOf("") }
         var problem by remember { mutableStateOf<String?>(null) }
-        Dialog(onDismissRequest = { packageImportUri = null }) {
+        WindowOverlay(onDismissRequest = { packageImportUri = null }) {
             BlurredDialogWindow()
             MvpCard(Modifier.fillMaxWidth()) {
                 MvpTitle("Import package")
@@ -2162,7 +2284,7 @@ fun VaultScreen(
 
     namePrompt?.let { prompt ->
         var draft by remember(prompt) { mutableStateOf(prompt.initial) }
-        Dialog(onDismissRequest = { namePrompt = null }) {
+        WindowOverlay(onDismissRequest = { namePrompt = null }) {
             BlurredDialogWindow()
             MvpCard(Modifier.fillMaxWidth()) {
                 MvpTitle(prompt.title)
@@ -2197,7 +2319,7 @@ fun VaultScreen(
         val choices = remember(request, folders, currentFolderId) {
             moveChoices(folders, currentFolderId, request.folders)
         }
-        Dialog(onDismissRequest = { moveTarget = null }) {
+        WindowOverlay(onDismissRequest = { moveTarget = null }) {
             BlurredDialogWindow()
             MvpCard(Modifier.fillMaxWidth()) {
                 MvpTitle("Move to")
@@ -2692,7 +2814,7 @@ private fun TagFilterButton(
     Box {
         ViewModeButton(R.drawable.ic_lucide_list, "Filter by tags", selected.isNotEmpty()) { open = true }
         if (open) {
-            Dialog(onDismissRequest = { open = false }) {
+            WindowOverlay(onDismissRequest = { open = false }) {
                 BlurredDialogWindow()
                 Column(
                     Modifier
@@ -2902,7 +3024,7 @@ private fun moveChoices(
 }
 
 /** The payload of an in-flight drag, from this app or from another one. */
-private fun dragPayload(event: DragAndDropEvent): VaultDrag? {
+internal fun dragPayload(event: DragAndDropEvent): VaultDrag? {
     val drag = event.toAndroidDragEvent()
     (drag.localState as? VaultDrag)?.let { return it }
     val clip = drag.clipData ?: return null
@@ -2981,7 +3103,7 @@ private fun folderPathFrom(folders: List<FolderEntry>, folderId: Long, stopAt: L
     return parts.joinToString(" / ")
 }
 
-private data class VaultDrag(val videos: List<Long>, val folders: List<Long>)
+internal data class VaultDrag(val videos: List<Long>, val folders: List<Long>)
 
 private fun vaultDragData(drag: VaultDrag): DragAndDropTransferData {
     val text = "v:" + drag.videos.joinToString(",") + ";f:" + drag.folders.joinToString(",")
@@ -3025,7 +3147,7 @@ private fun acceptsVaultDrop(event: DragAndDropEvent): Boolean {
 }
 
 @OptIn(ExperimentalFoundationApi::class)
-private fun Modifier.vaultDropTarget(
+internal fun Modifier.vaultDropTarget(
     onActive: (Boolean) -> Unit,
     onDrop: (DragAndDropEvent) -> Boolean,
 ): Modifier = this.dragAndDropTarget(

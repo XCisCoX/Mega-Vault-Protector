@@ -5,6 +5,7 @@
 #include <QNetworkReply>
 #include <QNetworkProxy>
 #include <QSslError>
+#include "webdav_tls.hpp"
 #include <QSslSocket>
 #include <QNetworkRequest>
 #include <QRegularExpression>
@@ -100,8 +101,8 @@ void RemoteStreamSource::start() {
     network_ = new QNetworkAccessManager(this);
     configureNetworkProxy(network_);
     connect(network_, &QNetworkAccessManager::sslErrors, this,
-        [this](QNetworkReply* reply, const QList<QSslError>&) {
-            if (limits_.allow_self_signed && reply != nullptr) reply->ignoreSslErrors();
+        [](QNetworkReply* reply, const QList<QSslError>& errors) {
+            WebDavTrust::session().check(reply, errors);
         });
     timer_ = new QTimer(this);
     timer_->setInterval(10);

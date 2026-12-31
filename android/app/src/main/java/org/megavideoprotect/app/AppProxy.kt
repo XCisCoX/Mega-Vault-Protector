@@ -84,11 +84,12 @@ object AppProxy {
         store!!.save(value) // Publish only after durable encryption succeeded.
         current = value
     }
-    fun open(url: URL): HttpURLConnection {
+    internal fun routeForRequest(): ProxyProfile? {
         if (!initialized || blocked) throw IOException("Proxy settings unavailable; network access blocked")
         val value = current
         val route = if (value.enabled) value.profiles.firstOrNull { it.id == value.selected }
             ?: throw IOException("Use proxy is enabled; select or add a proxy") else null
-        return ProxyTransport.open(url, route)
+        return route
     }
+    fun open(url: URL): HttpURLConnection = ProxyTransport.open(url, routeForRequest())
 }

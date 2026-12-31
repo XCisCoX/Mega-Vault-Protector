@@ -33,7 +33,7 @@
 #include <QDir>
 #include <QEventLoop>
 #include <QFile>
-#include <QFileDialog>
+#include "videovault/app/window_file_picker.hpp"
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QCheckBox>
@@ -49,7 +49,7 @@
 #include <QListWidget>
 #include <QLocale>
 #include <QMenu>
-#include <QMessageBox>
+
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
@@ -76,6 +76,7 @@
 #ifndef Q_OS_WIN
 #include <QEventLoop>
 #include <QSslError>
+#include "webdav_tls.hpp"
 #endif
 
 #include <algorithm>
@@ -640,9 +641,9 @@ RemoteListing qtDavList(const NetworkLocation& location, const QString& path, co
     auto* reply = manager.sendCustomRequest(request, QByteArrayLiteral("PROPFIND"), body);
     QEventLoop loop;
     QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
-    QObject::connect(&manager, &QNetworkAccessManager::sslErrors, &loop,
-        [reply, allow = location.allowSelfSigned](QNetworkReply*, const QList<QSslError>&) {
-            if (allow) reply->ignoreSslErrors();
+    QObject::connect(reply, &QNetworkReply::sslErrors, &loop,
+        [reply, &listing](const QList<QSslError>& errors) {
+            WebDavTrust::session().check(reply, errors, &listing.unverifiedCertificate);
         });
     loop.exec();
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
@@ -694,9 +695,9 @@ RemoteTransfer qtDavDownload(const NetworkLocation& location, const QString& rem
     bool canceled = false;
     qint64 written = 0;
     QEventLoop loop;
-    QObject::connect(&manager, &QNetworkAccessManager::sslErrors, &loop,
-        [reply, allow = location.allowSelfSigned](QNetworkReply*, const QList<QSslError>&) {
-            if (allow) reply->ignoreSslErrors();
+    QObject::connect(reply, &QNetworkReply::sslErrors, &loop,
+        [reply](const QList<QSslError>& errors) {
+            WebDavTrust::session().check(reply, errors);
         });
     QObject::connect(reply, &QNetworkReply::readyRead, &loop, [&] {
         if (control != nullptr && !control->waitIfPaused()) {
@@ -1064,9 +1065,9 @@ RangeRead qtRangeRead(const NetworkLocation& location, const QString& password,
     bool bounded = true;
     bool readFinished = false;
     QEventLoop loop;
-    QObject::connect(&manager, &QNetworkAccessManager::sslErrors, &loop,
-        [reply, allow = location.allowSelfSigned](QNetworkReply*, const QList<QSslError>&) {
-            if (allow) reply->ignoreSslErrors();
+    QObject::connect(reply, &QNetworkReply::sslErrors, &loop,
+        [reply](const QList<QSslError>& errors) {
+            WebDavTrust::session().check(reply, errors);
         });
     QObject::connect(reply, &QNetworkReply::readyRead, &loop, [&] {
         if (readFinished) { reply->readAll(); return; }
@@ -1841,19 +1842,34 @@ RemoteProbe probeRemoteEntry(const NetworkLocation& location, const QString& pas
 // Dialog
 // ---------------------------------------------------------------------------
 
+namespace {
+bool confirmNetwork(QWidget* host, const QString& title, const QString& message) {
+    InWindowSheet sheet(host->window());
+    sheet.setTitle(title);
+    sheet.setMessage(message, true);
+    auto* no = sheet.addButton(QObject::tr("No"), 0, false);
+    sheet.addButton(QObject::tr("Yes"), 1, true);
+    sheet.setDefaultAction(no);
+    return sheet.run() == 1;
+}
+
+void networkError(QWidget* host, const QString& error) {
+    InWindowSheet sheet(host->window());
+    sheet.setTitle(QObject::tr("Network location"));
+    sheet.setMessage(error, true);
+    sheet.addButton(QObject::tr("OK"), 1, true);
+    sheet.run();
+}
+} // namespace
+
 NetworkLocationDialog::NetworkLocationDialog(const Mode mode, const NetworkLocation& initial,
     const QString& password, QWidget* parent)
-    : QDialog(parent), mode_(mode), initial_(initial) {
+    : InWindowSheet(parent ? parent->window() : qApp->activeWindow()), mode_(mode), initial_(initial) {
     setObjectName(QStringLiteral("networkDialog"));
-    setWindowTitle(mode == Mode::Add ? tr("Connect to server")
+    setTitle(mode == Mode::Add ? tr("Connect to server")
         : mode == Mode::Edit ? tr("Edit connected vault")
         : QStringLiteral("Sign in"));
-    setModal(true);
-    setMinimumWidth(460);
-    auto* outer = new QVBoxLayout(this);
-    outer->setContentsMargins(18, 16, 18, 16);
-    outer->setSpacing(10);
-
+    auto* outer = body();
     auto* form = new QFormLayout;
     form->setSpacing(10);
     form->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
@@ -1902,24 +1918,22 @@ NetworkLocationDialog::NetworkLocationDialog(const Mode mode, const NetworkLocat
     error_->hide();
     outer->addWidget(error_);
 
-    auto* buttons = new QHBoxLayout;
-    buttons->addStretch();
-    auto* cancel = new QPushButton(QStringLiteral("Cancel"), this);
+    auto* cancel = addButton(tr("Cancel"), 0, false);
     cancel->setObjectName(QStringLiteral("networkCancel"));
-    auto* connectButton = new QPushButton(mode == Mode::Add ? QStringLiteral("Connect")
-        : mode == Mode::Edit ? QStringLiteral("Save") : QStringLiteral("Sign in"), this);
+    auto* connectButton = new QPushButton(mode == Mode::Add ? tr("Connect")
+        : mode == Mode::Edit ? tr("Save") : tr("Sign in"));
     connectButton->setObjectName(QStringLiteral("networkConnect"));
-    connectButton->setProperty("primary", true);
-    buttons->addWidget(cancel);
-    buttons->addWidget(connectButton);
-    outer->addLayout(buttons);
-    connect(cancel, &QPushButton::clicked, this, &QDialog::reject);
+    connectButton->setProperty("sheetPrimary", true);
+    addButtonWidget(connectButton);
+    setDefaultAction(connectButton);
     connect(connectButton, &QPushButton::clicked, this, [this] { accept(); });
     connect(address_, &QLineEdit::returnPressed, this, [this] { username_->setFocus(); });
     connect(password_, &QLineEdit::returnPressed, this, [this] { accept(); });
     connect(username_, &QLineEdit::returnPressed, password_, [this] { password_->setFocus(); });
-    if (mode_ == Mode::SignIn && !username_->text().isEmpty()) password_->setFocus();
-    else address_->setFocus();
+    QTimer::singleShot(0, this, [this] {
+        if (mode_ == Mode::SignIn && !username_->text().isEmpty()) password_->setFocus();
+        else address_->setFocus();
+    });
 }
 
 NetworkLocation NetworkLocationDialog::location() const {
@@ -1989,10 +2003,9 @@ void NetworkLocationDialog::accept() {
         }
         if (expected.isEmpty()) {
             const auto display = QByteArray::fromHex(fingerprint).toHex(':').toUpper();
-            if (QMessageBox::question(this, tr("Verify server certificate"),
+            if (!confirmNetwork(this, tr("Verify server certificate"),
                 tr("Check this SHA-256 fingerprint with the administrator of %1 before trusting it on this PC.\n\n%2")
-                    .arg(endpoint.authority(),QString::fromLatin1(display)),
-                QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes) return;
+                    .arg(endpoint.authority(),QString::fromLatin1(display)))) return;
             settings.setValue(setting, QString::fromLatin1(fingerprint));
         }
     }
@@ -2000,7 +2013,7 @@ void NetworkLocationDialog::accept() {
     if (sameServer) result_.name = initial_.name;
     if (result_.name.isEmpty()) result_.name = defaultLocationName(result_);
     passwordValue_ = password_->text();
-    QDialog::accept();
+    finish(1);
 }
 
 // ---------------------------------------------------------------------------
@@ -2335,13 +2348,13 @@ void NetworkPanel::reload() {
 
 void NetworkPanel::addLocation() {
     NetworkLocationDialog dialog(NetworkLocationDialog::Mode::Add, NetworkLocation{}, {}, this);
-    if (dialog.exec() != QDialog::Accepted) return;
+    if (!dialog.run()) return;
     const auto location = dialog.location();
     auto locations = loadNetworkLocations();
     locations.append(location);
     QString error;
     if (!saveNetworkLocations(locations, &error)) {
-        QMessageBox::warning(this, QStringLiteral("Network location"), error);
+        networkError(this, error);
         return;
     }
     setNetworkSessionPassword(location.id, dialog.password());
@@ -2354,7 +2367,7 @@ void NetworkPanel::editLocation(const NetworkLocation& location) {
     QString existingPassword;
     lookupNetworkPassword(location, &existingPassword);
     NetworkLocationDialog dialog(NetworkLocationDialog::Mode::Edit, location, existingPassword, this);
-    if (dialog.exec() != QDialog::Accepted) return;
+    if (!dialog.run()) return;
     const auto edited = dialog.location();
     auto locations = loadNetworkLocations();
     bool found = false;
@@ -2368,7 +2381,7 @@ void NetworkPanel::editLocation(const NetworkLocation& location) {
     if (!found) locations.append(edited);
     QString error;
     if (!saveNetworkLocations(locations, &error)) {
-        QMessageBox::warning(this, QStringLiteral("Network location"), error);
+        networkError(this, error);
         return;
     }
     if (edited.address != location.address || edited.username != location.username)
@@ -2379,17 +2392,17 @@ void NetworkPanel::editLocation(const NetworkLocation& location) {
 }
 
 void NetworkPanel::removeLocation(const NetworkLocation& location) {
-    const auto answer = QMessageBox::question(this, QStringLiteral("Remove network location"),
+    const bool answer = confirmNetwork(this, QStringLiteral("Remove network location"),
         QStringLiteral("Remove \"%1\" from the list? Saved credentials for it are forgotten.")
             .arg(location.name));
-    if (answer != QMessageBox::Yes) return;
+    if (!answer) return;
     auto locations = loadNetworkLocations();
     for (int i = locations.size() - 1; i >= 0; --i) {
         if (locations.at(i).id == location.id) locations.removeAt(i);
     }
     QString error;
     if (!saveNetworkLocations(locations, &error)) {
-        QMessageBox::warning(this, tr("Network location"), error);
+        networkError(this, error);
         return;
     }
     forgetNetworkCredential(location.id);
@@ -2475,11 +2488,32 @@ void NetworkBrowser::setLocation(const NetworkLocation& location, const QString&
     listing_ = true;
     const int generation = listGeneration_;
     auto* watcher = new QFutureWatcher<RemoteListing>(this);
-    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, generation] {
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, generation, path] {
         const RemoteListing result = watcher->result();
         watcher->deleteLater();
         if (generation != listGeneration_) return;
         listing_ = false;
+        if (!result.unverifiedCertificate.isEmpty()) {
+            const QUrl server(location_.address);
+            const auto fingerprint = result.unverifiedCertificate.toHex(':').toUpper();
+            const bool answer = confirmNetwork(qobject_cast<QWidget*>(parent()), tr("Unverified site"),
+                tr("This site is unverified. Do you want to continue?\n\n"
+                   "Server: %1\nSHA-256: %2\n\n"
+                   "Choose Yes only if the fingerprint matches your server. "
+                   "This trusts the certificate until you close the app.")
+                    .arg(server.host() + ':' + QString::number(server.port(443)), QString::fromLatin1(fingerprint)));
+            if (generation != listGeneration_) return;
+            if (answer) {
+                WebDavTrust::session().accept(server, result.unverifiedCertificate);
+                const auto retryLocation = location_;
+                const auto retryPassword = password_;
+                setLocation(retryLocation, retryPassword, path);
+                return;
+            }
+            error_ = tr("Connection canceled. The server certificate was not verified.");
+            emit listingChanged();
+            return;
+        }
         if (result.vaultManager && result.error.isEmpty()) {
             setProperty("firstVault",result.firstVault);
             setProperty("encryptedKeys", QStringList(result.encryptedKeys.values()));
@@ -2642,7 +2676,10 @@ RemoteTransfer createRemote(const NetworkLocation& location, const QString& pass
     else if (!trash) request.setRawHeader("If-None-Match", "*");
     if (!auth.isEmpty()) request.setRawHeader("Authorization", auth);
     auto* reply = manager.sendCustomRequest(request, verb, (trash || directory) ? nullptr : &file);
-    if (location.allowSelfSigned) reply->ignoreSslErrors();
+    QObject::connect(reply, &QNetworkReply::sslErrors, reply,
+        [reply](const QList<QSslError>& errors) {
+            WebDavTrust::session().check(reply, errors);
+        });
     QEventLoop loop;
     bool canceled = false;
     QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
@@ -3140,7 +3177,7 @@ void NetworkBrowser::startTransfer(TransferKind kind, const RemoteEntry& file) {
     const int generation = listGeneration_;
     QString destination;
     if (kind == TransferKind::Save) {
-        destination = QFileDialog::getSaveFileName(qobject_cast<QWidget*>(parent()), QStringLiteral("Save file"), entry.name);
+        destination = WindowFilePicker::getSaveFileName(qobject_cast<QWidget*>(parent()), QStringLiteral("Save file"), entry.name);
         if (generation != listGeneration_ || destination.isEmpty()) return;
     } else {
         QString base = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
@@ -3405,7 +3442,10 @@ int qtWebDavVerb(const NetworkLocation& location, const QString& password, const
             line.mid(colon + 1).trimmed().toLatin1());
     }
     auto* reply = manager.sendCustomRequest(request, verb.toLatin1());
-    if (location.allowSelfSigned) reply->ignoreSslErrors();
+    QObject::connect(reply, &QNetworkReply::sslErrors, reply,
+        [reply](const QList<QSslError>& errors) {
+            WebDavTrust::session().check(reply, errors);
+        });
     QEventLoop loop;
     QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
     loop.exec();

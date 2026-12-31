@@ -116,7 +116,7 @@ sealed interface Screen {
     /** A PDF: paged reading, not the video player. */
     data class Pdf(val videoId: Long, val name: String) : Screen
     /** Plain text: a reader in the same window, not an external editor. */
-    data class Text(val videoId: Long, val name: String) : Screen
+    data class Text(val videoId: Long, val name: String, val folder: Long = 0L) : Screen
     /** Audio: a now-playing page, not the video feed. */
     data class Music(
         val videoId: Long,

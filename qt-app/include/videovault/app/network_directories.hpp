@@ -3,7 +3,7 @@
 #include <QDateTime>
 #include <QMap>
 #include <QSet>
-#include <QDialog>
+#include "in_window_sheet.hpp"
 #include <QFuture>
 #include <QImage>
 #include <QTemporaryDir>
@@ -85,6 +85,7 @@ struct CloudDocument {
 };
 
 struct RemoteListing {
+    QByteArray unverifiedCertificate;
     QMap<QString, QString> vaultNames;
     bool vaultManager{false};
     bool nativeObjects{false};
@@ -240,7 +241,7 @@ RemoteTransfer downloadRemoteFile(const NetworkLocation& location, const QString
 
 // Add / Edit / Sign-in dialog. In SignIn mode protocol/address are fixed and
 // only the user name, password, trust and remember options are editable.
-class NetworkLocationDialog final : public QDialog {
+class NetworkLocationDialog final : public InWindowSheet {
 public:
     enum class Mode { Add, Edit, SignIn };
     explicit NetworkLocationDialog(Mode mode, const NetworkLocation& initial,
@@ -249,7 +250,7 @@ public:
     [[nodiscard]] QString password() const;
 
 private:
-    void accept() override;
+    void accept();
 
     Mode mode_;
     NetworkLocation initial_;

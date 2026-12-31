@@ -52,7 +52,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -520,7 +519,7 @@ private fun CopyTargetDialog(onPick: (Long) -> Unit, onDismiss: () -> Unit) {
             runCatching { Json.folders(CoreBridge.nativeListFolders()) }.getOrDefault(emptyList())
         }
     }
-    Dialog(onDismissRequest = onDismiss) {
+    WindowOverlay(onDismissRequest = onDismiss) {
         BlurredDialogWindow()
         MvpCard(Modifier.fillMaxWidth()) {
             MvpTitle("Copy into")

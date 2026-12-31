@@ -69,6 +69,7 @@ class MainActivity : ComponentActivity() {
 
     private fun openedRemoteVault() {
         SyncV4Auto.detach()
+        GalleryCache.clear()
         AppSession.vaultIdentity = AppSession.vaultIdentity.connectedRemote()
         shareHoldsVault = false
         show(Screen.Vault)
@@ -287,6 +288,9 @@ class MainActivity : ComponentActivity() {
                                 else AppSession.vaultIdentity.activeLocalRoot
                             if (location != null) VaultScreen(
                             vaultLocation = location,
+                            onDocument = { record, folder ->
+                                show(Screen.Text(0L, if (record) "Record.json" else "Note.txt", folder))
+                            },
                             onLock = { requestLock() },
                             onOpenPeer = { show(Screen.Peer) },
                             onOpenSync = { if (!RemoteVault.connected()) show(Screen.Sync) },
@@ -392,6 +396,8 @@ class MainActivity : ComponentActivity() {
                             onBack = { show(Screen.Vault) },
                         )
                         is Screen.Text -> TextScreen(
+                            folderId = current.folder,
+                            root = AppSession.vaultIdentity.activeLocalRoot,
                             videoId = current.videoId,
                             name = current.name,
                             onBack = { show(Screen.Vault) },
